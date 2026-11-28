@@ -91,6 +91,21 @@ cargo build --release --no-default-features
 cargo build --release
 ```
 
+## Releases
+
+Release tarballs (`wytunnel-linux-amd64-musl.tar.gz`, `wytunnel-linux-arm64-musl.tar.gz`) and `SHA256SUMS` are built by `ci-templates/workflows/release.yml` whenever a `v*` tag is pushed.
+
+1. Activate workflows once (GitHub requires the `workflow` OAuth scope to push `.github/workflows/`):
+   ```bash
+   gh auth refresh -s workflow
+   mkdir -p .github/workflows && cp ci-templates/workflows/*.yml .github/workflows/
+   git add .github/workflows && git commit -m "ci: enable CI and release workflows" && git push origin main
+   ```
+2. Cut and push a release tag:
+   ```bash
+   ./scripts/release.sh v0.1.0 --push
+   ```
+
 ## Credits & License
 
 Dual-licensed under `MIT OR Apache-2.0`. See [`CREDITS.md`](./CREDITS.md) for full upstream attribution to Datong Sun (`dndx/phantun`) and community fork authors (`oexi`, `sagan`, `b1gbr0`, `mYmNeo`).
