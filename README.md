@@ -7,7 +7,7 @@
 - **Unified FakeTCP Engine (`oexi` + `sagan` + `b1gbr0` + `mYmNeo`):**
   - **eBPF `clsact` NIC offload + GSO/GRO batching** (with automatic userspace fallback) and `4 MiB` UDP receive buffers (`oexi/phantun`).
   - **SIMD Reed-Solomon FEC** (`--fec K:M`, `x86_64` + `aarch64`) for lossy links, zero extra latency when packets arrive intact (`oexi/phantun`).
-  - **DPI Hardening:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), optional post-handshake first-packet payload (`--handshake-packet` / `--handshake-packet-data` + `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
+  - **DPI Hardening:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), customizable post-FakeTCP handshake mimicry (`--handshake-mode none|tls13|http-ws|custom` with optional `--handshake-sni` / `--handshake-path`, plus legacy `--handshake-packet` / `--handshake-packet-data` and `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
   - **eBPF-aware Keepalive & Session Lifecycle:** generation-tracked sessions and incoming-packet-anchored keepalive probes that read BPF `last_rx_ns` / `rx` counters so active offloaded connections are never closed as idle (`b1gbr0/phantun` coordinated with `oexi` BPF maps).
   - **Multi-Client Server Safety:** ephemeral per-client UDP sockets without `SO_REUSEPORT` (`mYmNeo/phantun`), preventing 4-tuple collisions under concurrent client load.
 - **Optional Persistent Multi-Stream Pool (`--pool-size N` / `--pool-mode`):**

@@ -1,6 +1,5 @@
 use clap::{Arg, ArgAction, Command, crate_version, value_parser};
 use log::{debug, error, info, warn};
-use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
@@ -8,14 +7,15 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use wytunnel::fec::{self, Fec, FecConfig, HEADROOM};
 use wytunnel::forward::{self, ForwardOptions, InitialHandshakeStatus, forward};
+use wytunnel::handshake::{self, HandshakeConfig, PeerRole};
 use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ClientPoolConfig};
 use wytunnel::session::Connections;
 use wytunnel::utils::{
-    assign_address, connect_udp_marked, decode_base64_lenient, new_udp_listener, raise_fd_limit,
-    shutdown_signal, udp_recv_pktinfo,
+    assign_address, connect_udp_marked, new_udp_listener, raise_fd_limit, shutdown_signal,
+    udp_recv_pktinfo,
 };
 use wytunnel_faketcp::packet::MAX_PACKET_LEN;
 use wytunnel_faketcp::tun::Tun;
@@ -94,30 +94,7 @@ async fn main() -> io::Result<()> {
                 .help("TUN interface IPv6 peer address (WyTunnel Client side)")
                 .default_value("fcc8::2"),
         )
-        .arg(
-            Arg::new("handshake_packet")
-                .long("handshake-packet")
-                .required(false)
-                .value_name("PATH")
-                .conflicts_with("handshake_packet_data")
-                .help("File whose bytes are sent as the first data packet after FakeTCP handshake"),
-        )
-        .arg(
-            Arg::new("handshake_packet_data")
-                .long("handshake-packet-data")
-                .required(false)
-                .value_name("BASE64")
-                .conflicts_with("handshake_packet")
-                .allow_hyphen_values(true)
-                .help("Base64-encoded bytes sent as the first data packet after FakeTCP handshake"),
-        )
-        .arg(
-            Arg::new("filter_handshake")
-                .long("filter-handshake")
-                .required(false)
-                .action(ArgAction::SetTrue)
-                .help("Drop the first incoming data packet from the server after handshake"),
-        )
+        .args(handshake::args())
         .arg(
             Arg::new("legacy_seq")
                 .long("legacy-seq")
@@ -186,18 +163,14 @@ async fn main() -> io::Result<()> {
     };
 
     let tun_name = matches.get_one::<String>("tun").unwrap();
-    let handshake_packet: Option<Vec<u8>> = if let Some(path) =
-        matches.get_one::<String>("handshake_packet")
-    {
-        Some(fs::read(path)?)
-    } else {
-        matches
-            .get_one::<String>("handshake_packet_data")
-            .map(|b64| {
-                decode_base64_lenient(b64).expect("failed to decode base64 --handshake-packet-data")
-            })
-    };
-    let filter_handshake = matches.get_flag("filter_handshake") || handshake_packet.is_some();
+    let handshake_cfg = HandshakeConfig::from_matches(&matches)?;
+    if handshake_cfg.spec.mode_name() != "none" || handshake_cfg.filter_handshake {
+        info!(
+            "Handshake mimicry: mode={}, filter_incoming={}",
+            handshake_cfg.spec.mode_name(),
+            handshake_cfg.filter_handshake
+        );
+    }
     let legacy_seq = matches.get_flag("legacy_seq");
     let fwmark = matches.get_one::<u32>("fwmark").copied();
 
@@ -231,8 +204,8 @@ async fn main() -> io::Result<()> {
         &matches,
         fec_config,
         keepalive,
-        handshake_packet.clone(),
-        filter_handshake,
+        handshake_cfg.spec.clone(),
+        handshake_cfg.filter_handshake,
         gro,
     );
     let pool_enabled = pool_cfg.pool_size > 0;
@@ -341,12 +314,17 @@ async fn main() -> io::Result<()> {
             // Strict handshake ordering (sagan × oexi):
             // 1) 3-way random-ISN FakeTCP handshake (completed above)
             // 2) Optional handshake packet in userspace BEFORE eBPF offload and FEC
-            if let Some(ref p) = handshake_packet {
+            if let Some(ref p) = handshake_cfg.spec.build_outgoing(PeerRole::Client) {
                 if sock.send(p).await.is_none() {
                     error!("Failed to send handshake packet to remote, closing connection");
                     continue;
                 }
-                debug!("Sent handshake packet to: {}", sock);
+                debug!(
+                    "Sent {} handshake packet ({} bytes) to: {}",
+                    handshake_cfg.spec.mode_name(),
+                    p.len(),
+                    sock
+                );
             }
 
             let fec = fec_config.map(|c| Arc::new(Fec::new(c, sock.to_string())));
@@ -391,14 +369,15 @@ async fn main() -> io::Result<()> {
                 }
             };
 
-            let mut eff_filter_handshake = filter_handshake;
+            let handshake_matcher = handshake_cfg.matcher(PeerRole::Client);
+            let mut eff_filter_handshake = handshake_cfg.filter_handshake;
             let mut allow_offload = offload.is_some();
             if offload.is_some() && eff_filter_handshake {
                 match forward::consume_initial_handshake(
                     &sock,
                     &udp_sock,
                     fec.as_deref(),
-                    handshake_packet.as_deref(),
+                    handshake_matcher.as_ref(),
                     Duration::from_secs(2),
                 )
                 .await
@@ -437,7 +416,7 @@ async fn main() -> io::Result<()> {
                 gso,
                 keepalive,
                 filter_handshake: eff_filter_handshake,
-                expected_handshake: handshake_packet.clone(),
+                handshake_matcher,
                 metrics: Some(metrics.clone()),
             };
             tokio::spawn(async move {

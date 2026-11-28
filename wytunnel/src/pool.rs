@@ -13,6 +13,7 @@
 //!   `--pool-rotate-drain` seconds (default 5 s), then closes the old stream with zero user pause.
 
 use crate::fec::{self, Fec, FecConfig, HEADROOM};
+use crate::handshake::{HandshakeMatcher, HandshakeSpec, PeerRole};
 use crate::keepalive::{KeepaliveConfig, KeepaliveTimer};
 use crate::metrics::Metrics;
 use crate::mux::{self, FrameKind, MUX_HEADER_LEN};
@@ -49,7 +50,7 @@ pub struct ClientPoolConfig {
     pub client_ttl: Duration,
     pub fec: Option<FecConfig>,
     pub keepalive: KeepaliveConfig,
-    pub handshake_packet: Option<Vec<u8>>,
+    pub handshake: HandshakeSpec,
     pub filter_handshake: bool,
     pub merges: bool,
 }
@@ -114,7 +115,7 @@ impl ClientPoolConfig {
         matches: &ArgMatches,
         fec: Option<FecConfig>,
         keepalive: KeepaliveConfig,
-        handshake_packet: Option<Vec<u8>>,
+        handshake: HandshakeSpec,
         filter_handshake: bool,
         merges: bool,
     ) -> Self {
@@ -142,7 +143,7 @@ impl ClientPoolConfig {
             ),
             fec,
             keepalive,
-            handshake_packet,
+            handshake,
             filter_handshake,
             merges,
         }
@@ -704,12 +705,16 @@ async fn connect_pool_stream(
         s.connect_merging(remote_addr, cfg.merges).await?
     };
 
-    if let Some(ref p) = cfg.handshake_packet {
+    if let Some(ref p) = cfg.handshake.build_outgoing(PeerRole::Client) {
         if sock.send(p).await.is_none() {
             error!("Failed to send handshake packet on new pool stream");
             return None;
         }
-        debug!("Sent handshake packet on new pool stream: {sock}");
+        debug!(
+            "Sent {} handshake packet ({} bytes) on new pool stream: {sock}",
+            cfg.handshake.mode_name(),
+            p.len()
+        );
     }
 
     let id = state.next_stream_id.fetch_add(1, Ordering::Relaxed);
@@ -760,9 +765,16 @@ async fn connect_pool_stream(
         let st = state.clone();
         let udp = udp_sock.clone();
         let filter_hs = cfg.filter_handshake;
-        let expected_hs = cfg.handshake_packet.clone();
+        let matcher = if filter_hs {
+            Some(HandshakeMatcher::new(
+                cfg.handshake.clone(),
+                PeerRole::Client,
+            ))
+        } else {
+            None
+        };
         tokio::spawn(async move {
-            pool_client_rx_loop(s, st, udp, filter_hs, expected_hs).await;
+            pool_client_rx_loop(s, st, udp, filter_hs, matcher).await;
         });
     }
 
@@ -784,7 +796,7 @@ async fn pool_client_rx_loop(
     state: Arc<PoolState>,
     udp_sock: Arc<UdpSocket>,
     mut filter_handshake: bool,
-    expected_handshake: Option<Vec<u8>>,
+    handshake_matcher: Option<HandshakeMatcher>,
 ) {
     let mut recovered = Vec::new();
     let mut prev_fec_recovered = 0u64;
@@ -809,8 +821,11 @@ async fn pool_client_rx_loop(
         }
 
         let skip_first = if filter_handshake {
-            let first_matches = match expected_handshake.as_deref() {
-                Some(exp) => datagrams.iter().next() == Some(exp),
+            let first_matches = match handshake_matcher.as_ref() {
+                Some(matcher) => datagrams
+                    .iter()
+                    .next()
+                    .is_some_and(|pkt| matcher.matches(pkt)),
                 None => true,
             };
             filter_handshake = false;
@@ -1258,7 +1273,7 @@ pub async fn run_server_pool(
     remote_addr: SocketAddr,
     fec_config: Option<FecConfig>,
     keepalive: KeepaliveConfig,
-    handshake_packet: Option<Vec<u8>>,
+    handshake: HandshakeSpec,
     filter_handshake: bool,
     fwmark: Option<u32>,
     client_ttl: Duration,
@@ -1311,15 +1326,19 @@ pub async fn run_server_pool(
         info!("Accepted pool stream #{id}: {sock}");
 
         let ss = server_state.clone();
-        let expected_hs = handshake_packet.clone();
+        let hs_spec = handshake.clone();
         let shutdown_child = shutdown.clone();
         tokio::spawn(async move {
-            if let Some(ref p) = expected_hs {
+            if let Some(ref p) = hs_spec.build_outgoing(PeerRole::Server) {
                 if sock.send(p).await.is_none() {
                     error!("Failed to send server handshake packet on pool stream #{id}");
                     return;
                 }
-                debug!("Sent server handshake packet on pool stream #{id}");
+                debug!(
+                    "Sent {} server handshake packet ({} bytes) on pool stream #{id}",
+                    hs_spec.mode_name(),
+                    p.len()
+                );
             }
 
             let fec = fec_config.map(|c| Arc::new(Fec::new(c, format!("srv-pool#{id} {sock}"))));
@@ -1349,13 +1368,18 @@ pub async fn run_server_pool(
                 });
             }
 
+            let matcher = if filter_handshake {
+                Some(HandshakeMatcher::new(hs_spec, PeerRole::Server))
+            } else {
+                None
+            };
             server_pool_stream_rx(
                 handle.clone(),
                 ss.clone(),
                 remote_addr,
                 fwmark,
                 filter_handshake,
-                expected_hs,
+                matcher,
                 stream_idle_secs,
                 shutdown_child,
             )
@@ -1372,7 +1396,7 @@ async fn server_pool_stream_rx(
     remote_addr: SocketAddr,
     fwmark: Option<u32>,
     mut filter_handshake: bool,
-    expected_handshake: Option<Vec<u8>>,
+    handshake_matcher: Option<HandshakeMatcher>,
     stream_idle_secs: u64,
     shutdown: CancellationToken,
 ) {
@@ -1426,8 +1450,11 @@ async fn server_pool_stream_rx(
         }
 
         let skip_first = if filter_handshake {
-            let first_matches = match expected_handshake.as_deref() {
-                Some(exp) => datagrams.iter().next() == Some(exp),
+            let first_matches = match handshake_matcher.as_ref() {
+                Some(matcher) => datagrams
+                    .iter()
+                    .next()
+                    .is_some_and(|pkt| matcher.matches(pkt)),
                 None => true,
             };
             filter_handshake = false;

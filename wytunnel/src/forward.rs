@@ -4,6 +4,7 @@
 
 use crate::UDP_TTL;
 use crate::fec::{self, Fec, HEADROOM};
+use crate::handshake::HandshakeMatcher;
 use crate::keepalive::{KeepaliveConfig, KeepaliveTimer};
 use crate::metrics::Metrics;
 use crate::offload;
@@ -41,10 +42,10 @@ pub fn gso(matches: &ArgMatches) -> bool {
 pub struct ForwardOptions {
     pub gso: bool,
     pub keepalive: KeepaliveConfig,
-    /// When `true`, drops the very first incoming payload matching `expected_handshake` (or the
-    /// first non-empty payload if `expected_handshake` is `None`) before forwarding to UDP.
+    /// When `true`, drops the very first incoming payload matching `handshake_matcher` (or the
+    /// first non-empty payload if `handshake_matcher` is `None`) before forwarding to UDP.
     pub filter_handshake: bool,
-    pub expected_handshake: Option<Vec<u8>>,
+    pub handshake_matcher: Option<HandshakeMatcher>,
     pub metrics: Option<Arc<Metrics>>,
 }
 
@@ -53,7 +54,7 @@ pub struct ForwardOptions {
 pub enum InitialHandshakeStatus {
     /// Consumed the matching handshake packet (and flushed any coalesced data datagrams).
     Consumed,
-    /// First packet was real data (mismatching `expected`), flushed to `udp_sock` intact.
+    /// First packet was real data (mismatching `matcher`), flushed to `udp_sock` intact.
     PassThrough,
     /// No packet arrived before `timeout`; caller may keep `filter_handshake` for userspace fallback.
     TimedOut,
@@ -68,7 +69,7 @@ pub async fn consume_initial_handshake(
     sock: &Socket,
     udp_sock: &UdpSocket,
     fec: Option<&Fec>,
-    expected: Option<&[u8]>,
+    matcher: Option<&HandshakeMatcher>,
     timeout: std::time::Duration,
 ) -> InitialHandshakeStatus {
     let deadline = Instant::now() + timeout;
@@ -86,8 +87,8 @@ pub async fn consume_initial_handshake(
         if datagrams.payload().is_empty() {
             continue;
         }
-        let first_matches = match expected {
-            Some(exp) => datagrams.iter().next() == Some(exp),
+        let first_matches = match matcher {
+            Some(m) => datagrams.iter().next().is_some_and(|pkt| m.matches(pkt)),
             None => true,
         };
         let skip = usize::from(first_matches);
@@ -166,7 +167,7 @@ pub async fn forward(
         active.clone(),
         incoming_notify.clone(),
         opts.filter_handshake,
-        opts.expected_handshake,
+        opts.handshake_matcher,
         opts.metrics.clone(),
         quit.clone(),
     ));
@@ -386,7 +387,7 @@ async fn tcp_to_udp(
     active: Arc<AtomicBool>,
     incoming_notify: Arc<Notify>,
     mut filter_handshake: bool,
-    expected_handshake: Option<Vec<u8>>,
+    handshake_matcher: Option<HandshakeMatcher>,
     metrics: Option<Arc<Metrics>>,
     quit: CancellationToken,
 ) {
@@ -412,8 +413,11 @@ async fn tcp_to_udp(
         }
 
         let skip_first = if filter_handshake {
-            let first_matches = match expected_handshake.as_deref() {
-                Some(expected) => datagrams.iter().next() == Some(expected),
+            let first_matches = match handshake_matcher.as_ref() {
+                Some(matcher) => datagrams
+                    .iter()
+                    .next()
+                    .is_some_and(|pkt| matcher.matches(pkt)),
                 None => true,
             };
             filter_handshake = false;
