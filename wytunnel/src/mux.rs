@@ -4,9 +4,9 @@
 //! Wire layout inside each FakeTCP payload (before optional FEC):
 //! ```text
 //! [0..4] client_session_id (u32 big-endian; 0 for stream-level control frames)
-//! [4]    flags: 0x01 = DATA, 0x02 = PING, 0x03 = PONG, 0x04 = DRAIN_NOTICE
+//! [4]    flags: 0x01 = DATA, 0x02 = PING, 0x03 = PONG, 0x04 = DRAIN_NOTICE, 0x05 = POOL_HELLO
 //! [5]    version: 0x01
-//! [6..]  payload (UDP datagram for DATA; 8-byte u64 BE timestamp_us for PING/PONG; empty for DRAIN)
+//! [6..]  payload (UDP datagram for DATA; 8-byte u64 BE timestamp_us for PING/PONG or pool_id for POOL_HELLO; empty for DRAIN)
 //! ```
 
 use std::net::SocketAddr;
@@ -21,6 +21,7 @@ pub enum FrameKind {
     Ping = 0x02,
     Pong = 0x03,
     DrainNotice = 0x04,
+    PoolHello = 0x05,
 }
 
 impl FrameKind {
@@ -30,6 +31,7 @@ impl FrameKind {
             0x02 => Some(Self::Ping),
             0x03 => Some(Self::Pong),
             0x04 => Some(Self::DrainNotice),
+            0x05 => Some(Self::PoolHello),
             _ => None,
         }
     }
@@ -81,6 +83,11 @@ pub fn encode_drain_notice(headroom: usize) -> Vec<u8> {
     encode_with_headroom(headroom, 0, FrameKind::DrainNotice, &[])
 }
 
+/// Encodes a stream-level `POOL_HELLO` frame binding this stream to a client pool instance ID.
+pub fn encode_pool_hello(headroom: usize, pool_id: u64) -> Vec<u8> {
+    encode_with_headroom(headroom, 0, FrameKind::PoolHello, &pool_id.to_be_bytes())
+}
+
 /// Decodes a mux frame. Returns `None` if truncated, wrong version, or unknown frame kind.
 pub fn decode(frame: &[u8]) -> Option<MuxFrame<'_>> {
     if frame.len() < MUX_HEADER_LEN || frame[5] != MUX_VERSION {
@@ -95,10 +102,15 @@ pub fn decode(frame: &[u8]) -> Option<MuxFrame<'_>> {
     })
 }
 
-/// Extracts the 8-byte big-endian timestamp from a `PING` or `PONG` payload.
-pub fn decode_timestamp_us(payload: &[u8]) -> Option<u64> {
+/// Extracts an 8-byte big-endian `u64` from `PING`, `PONG`, or `POOL_HELLO` payloads.
+pub fn decode_u64(payload: &[u8]) -> Option<u64> {
     let bytes: [u8; 8] = payload.get(..8)?.try_into().ok()?;
     Some(u64::from_be_bytes(bytes))
+}
+
+/// Extracts the 8-byte big-endian timestamp from a `PING` or `PONG` payload.
+pub fn decode_timestamp_us(payload: &[u8]) -> Option<u64> {
+    decode_u64(payload)
 }
 
 /// Deterministic FNV-1a sticky hash selecting one stream ID from `healthy_streams` for a client

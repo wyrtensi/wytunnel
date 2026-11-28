@@ -48,13 +48,13 @@ use log::{error, info, trace, warn};
 use packet::*;
 use pnet::packet::{Packet, tcp};
 use rand::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::io::IoSlice;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -86,6 +86,11 @@ const ACK_HOLD: u32 = 32 * 1024;
 /// end sees as [`FLAG_MERGE`]. Any other window, such as [`WINDOW`] from older versions, means
 /// that it does not. It is the usual window of a SYN from Linux.
 pub const MERGE_WINDOW: u16 = 64240;
+/// Window advertised solely by FakeTCP keepalive probes so peers can still respond after tail
+/// packet loss/reordering, while remaining valid scaled receive window bytes (~1 GiB).
+pub const KEEPALIVE_WINDOW: u16 = 0xfffe;
+const MAX_HALF_OPEN: usize = 256;
+const KEEPALIVE_REPLY_COOLDOWN: time::Duration = time::Duration::from_millis(200);
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
 struct AddrTuple {
@@ -108,8 +113,17 @@ struct Shared {
     tun: Vec<Arc<Tun>>,
     ready: mpsc::Sender<Socket>,
     tuples_purge: broadcast::Sender<AddrTuple>,
+    half_open: Arc<AtomicUsize>,
     merge: Merge,
     legacy_seq: bool,
+}
+
+struct HalfOpenGuard(Arc<AtomicUsize>);
+
+impl Drop for HalfOpenGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// When an end tells the other end that it takes packets merged by GRO, see [`MERGE_WINDOW`]
@@ -231,8 +245,12 @@ pub struct Socket {
     /// Whether this end said it takes packets merged by GRO
     merges: bool,
     incoming: flume::Receiver<Received>,
+    /// Optional out-of-band first data packet that closed an incomplete 3-way handshake, preserved
+    /// ahead of `incoming` to guarantee FIFO delivery.
+    first_packet: Mutex<Option<Received>>,
     /// Datagrams received but not returned yet by [`Socket::recv`]
     leftover: Mutex<Option<Datagrams>>,
+    last_keepalive_reply: Mutex<Option<time::Instant>>,
     local_addr: SocketAddr,
     remote_addr: SocketAddr,
     numbers: NumbersStorage,
@@ -269,7 +287,9 @@ impl Socket {
                 tun,
                 merges,
                 incoming: incoming_rx,
+                first_packet: Mutex::new(None),
                 leftover: Mutex::new(None),
+                last_keepalive_reply: Mutex::new(None),
                 local_addr,
                 remote_addr,
                 numbers: NumbersStorage::Owned(Numbers {
@@ -294,11 +314,29 @@ impl Socket {
     }
 
     fn build_tcp_packet_with_seq(&self, seq: u32, flags: u8, payload: Option<&[u8]>) -> Bytes {
+        self.build_tcp_packet_with_seq_window(seq, flags, WINDOW, payload)
+    }
+
+    fn build_tcp_packet_with_seq_window(
+        &self,
+        seq: u32,
+        flags: u8,
+        window: u16,
+        payload: Option<&[u8]>,
+    ) -> Bytes {
         let numbers = self.numbers();
         let ack = numbers.ack.load(Ordering::Relaxed);
         numbers.last_ack.store(ack, Ordering::Relaxed);
 
-        build_tcp_packet(self.local_addr, self.remote_addr, seq, ack, flags, payload)
+        build_tcp_packet_with_window(
+            self.local_addr,
+            self.remote_addr,
+            seq,
+            ack,
+            flags,
+            window,
+            payload,
+        )
     }
 
     /// The SYN or SYN + ACK of this end
@@ -491,7 +529,12 @@ impl Socket {
             State::Established => {
                 let numbers = self.numbers();
                 let seq = numbers.seq.load(Ordering::Relaxed).wrapping_sub(1);
-                let buf = self.build_tcp_packet_with_seq(seq, tcp::TcpFlags::ACK, None);
+                let buf = self.build_tcp_packet_with_seq_window(
+                    seq,
+                    tcp::TcpFlags::ACK,
+                    KEEPALIVE_WINDOW,
+                    None,
+                );
                 self.tun.send(&buf).await.ok().and(Some(()))
             }
             _ => unreachable!(),
@@ -515,8 +558,16 @@ impl Socket {
         if !datagrams.payload.is_empty() {
             *self.leftover.lock().unwrap() = Some(datagrams);
         }
-        buf[..datagram.len()].copy_from_slice(&datagram);
-        Some(datagram.len())
+        let copy_len = datagram.len().min(buf.len());
+        if copy_len < datagram.len() {
+            warn!(
+                "Truncating oversized datagram from {}B to {}B buffer in Socket::recv",
+                datagram.len(),
+                buf.len()
+            );
+        }
+        buf[..copy_len].copy_from_slice(&datagram[..copy_len]);
+        Some(copy_len)
     }
 
     /// Like [`Socket::recv`], but returns all datagrams that were received at once, which are
@@ -525,8 +576,12 @@ impl Socket {
     pub async fn recv_batch(&self) -> Option<Datagrams> {
         match self.state {
             State::Established => {
-                let received = self.incoming.recv_async().await.ok()?;
-                let (_v4_packet, tcp_packet) = parse_ip_packet(&received.packet).unwrap();
+                let first = self.first_packet.lock().unwrap().take();
+                let received = match first {
+                    Some(pkt) => pkt,
+                    None => self.incoming.recv_async().await.ok()?,
+                };
+                let (_v4_packet, tcp_packet) = parse_ip_packet(&received.packet)?;
 
                 if (tcp_packet.get_flags() & tcp::TcpFlags::RST) != 0 {
                     info!("Connection {} reset by peer", self);
@@ -551,21 +606,39 @@ impl Socket {
                 let numbers = self.numbers();
                 let need_ack = if payload.is_empty() {
                     let current_head = numbers.ack.load(Ordering::Relaxed);
-                    let is_keepalive = tcp_packet.get_sequence() == current_head.wrapping_sub(1);
-                    if is_keepalive {
+                    if tcp_packet.get_sequence() == current_head.wrapping_sub(1) {
                         trace!("{} keepalive packet received", self);
+                        true
+                    } else if tcp_packet.get_window() == KEEPALIVE_WINDOW {
+                        let mut last_reply = self.last_keepalive_reply.lock().unwrap();
+                        let now = time::Instant::now();
+                        let allow = last_reply.is_none_or(|prev| {
+                            now.duration_since(prev) >= KEEPALIVE_REPLY_COOLDOWN
+                        });
+                        if allow {
+                            *last_reply = Some(now);
+                            trace!(
+                                "{} keepalive probe recognized via window after tail loss",
+                                self
+                            );
+                        }
+                        allow
+                    } else {
+                        false
                     }
-                    is_keepalive
                 } else {
                     let new_ack = tcp_packet.get_sequence().wrapping_add(payload.len() as u32);
-                    let last_ask = numbers.last_ack.load(Ordering::Relaxed);
-                    numbers.ack.store(new_ack, Ordering::Relaxed);
+                    let old_ack = numbers.ack.load(Ordering::Relaxed);
+                    if (new_ack.wrapping_sub(old_ack) as i32) > 0 {
+                        numbers.ack.store(new_ack, Ordering::Relaxed);
+                    }
+                    let last_ack = numbers.last_ack.load(Ordering::Relaxed);
                     // only sent once the handshake is complete on the other end, and never to an end
                     // that merges packets
                     if numbers.flags.load(Ordering::Relaxed) & (FLAG_PSH | FLAG_MERGE) == 0 {
                         numbers.flags.fetch_or(FLAG_PSH, Ordering::Relaxed);
                     }
-                    new_ack.overflowing_sub(last_ask).0 > MAX_UNACKED_LEN
+                    (new_ack.wrapping_sub(last_ack) as i32) > MAX_UNACKED_LEN as i32
                 };
 
                 if need_ack {
@@ -585,12 +658,16 @@ impl Socket {
     }
 
     async fn accept(mut self) {
+        let half_open_guard = HalfOpenGuard(self.shared.half_open.clone());
         // The SYN + ACK is sent again when the client repeats its SYN, as it did not get the SYN +
         // ACK then, or when nothing arrives in time
         for _ in 0..RETRIES {
             let buf = self.build_handshake_packet(tcp::TcpFlags::SYN | tcp::TcpFlags::ACK);
             // ACK set by constructor
-            self.tun.send(&buf).await.unwrap();
+            if let Err(e) = self.tun.send(&buf).await {
+                warn!("Unable to send SYN + ACK to {}: {}", self.remote_addr, e);
+                return;
+            }
             self.state = State::SynReceived;
             info!("Sent SYN + ACK to client");
 
@@ -601,8 +678,12 @@ impl Socket {
                     info!("Waiting for client ACK timed out");
                     break;
                 };
-                let received = received.unwrap();
-                let (_v4_packet, tcp_packet) = parse_ip_packet(&received.packet).unwrap();
+                let Ok(received) = received else {
+                    return;
+                };
+                let Some((_v4_packet, tcp_packet)) = parse_ip_packet(&received.packet) else {
+                    continue;
+                };
                 let flags = tcp_packet.get_flags();
 
                 if (flags & tcp::TcpFlags::RST) != 0 {
@@ -639,18 +720,13 @@ impl Socket {
                         warn!("Unable to send ACK to {}: {}", self.remote_addr, e);
                     }
 
-                    // When a data packet replaced the ACK, its datagram is still passed on, after
-                    // the packets queued behind it
+                    // Preserve the first data packet ahead of `incoming` so subsequent packets
+                    // never overtake it.
                     if !tcp_packet.payload().is_empty() {
-                        let tuple = AddrTuple::new(self.local_addr, self.remote_addr);
-                        let incoming = self.shared.tuples.read().unwrap().get(&tuple).cloned();
-                        if let Some(incoming) = incoming
-                            && incoming.try_send(received.clone()).is_err()
-                        {
-                            trace!("Queue of {} full, dropping first packet", self);
-                        }
+                        *self.first_packet.lock().unwrap() = Some(received);
                     }
 
+                    drop(half_open_guard);
                     info!("Connection from {:?} established", self.remote_addr);
                     let ready = self.shared.ready.clone();
                     if let Err(e) = ready.send(self).await {
@@ -667,7 +743,10 @@ impl Socket {
     async fn connect(&mut self) -> Option<()> {
         for _ in 0..RETRIES {
             let buf = self.build_handshake_packet(tcp::TcpFlags::SYN);
-            self.tun.send(&buf).await.unwrap();
+            if let Err(e) = self.tun.send(&buf).await {
+                warn!("Unable to send SYN to {}: {}", self.remote_addr, e);
+                return None;
+            }
             self.state = State::SynSent;
             info!("Sent SYN to server");
 
@@ -678,8 +757,10 @@ impl Socket {
                     info!("Waiting for SYN + ACK timed out");
                     break;
                 };
-                let received = received.unwrap();
-                let (_v4_packet, tcp_packet) = parse_ip_packet(&received.packet).unwrap();
+                let received = received.ok()?;
+                let Some((_v4_packet, tcp_packet)) = parse_ip_packet(&received.packet) else {
+                    continue;
+                };
 
                 if (tcp_packet.get_flags() & tcp::TcpFlags::RST) != 0 {
                     return None;
@@ -700,7 +781,13 @@ impl Socket {
 
                     // send ACK to finish handshake
                     let buf = self.build_tcp_packet(tcp::TcpFlags::ACK, None);
-                    self.tun.send(&buf).await.unwrap();
+                    if let Err(e) = self.tun.send(&buf).await {
+                        warn!(
+                            "Unable to send handshake ACK to {}: {}",
+                            self.remote_addr, e
+                        );
+                        return None;
+                    }
 
                     self.state = State::Established;
 
@@ -812,6 +899,7 @@ impl Stack {
             listening: RwLock::new(HashSet::new()),
             ready: ready_tx,
             tuples_purge: tuples_purge_tx.clone(),
+            half_open: Arc::new(AtomicUsize::new(0)),
             merge,
             legacy_seq,
         });
@@ -852,8 +940,13 @@ impl Stack {
     /// Like [`Stack::connect`], but `merges` says whether the other end is told that this end
     /// takes packets merged by GRO, rather than the `merge` of [`Stack::new`]
     pub async fn connect_merging(&mut self, addr: SocketAddr, merges: bool) -> Option<Socket> {
+        const EPHEMERAL_START: u16 = 32768;
+        const EPHEMERAL_END: u16 = 60999;
+        const EPHEMERAL_LEN: u16 = EPHEMERAL_END - EPHEMERAL_START + 1;
         let mut rng = SmallRng::from_os_rng();
-        for local_port in rng.random_range(32768..=60999)..=60999 {
+        let base = rng.random_range(0..EPHEMERAL_LEN);
+        for offset in 0..EPHEMERAL_LEN {
+            let local_port = EPHEMERAL_START + (base + offset) % EPHEMERAL_LEN;
             let local_addr = SocketAddr::new(
                 if addr.is_ipv4() {
                     IpAddr::V4(self.local_ip)
@@ -908,12 +1001,12 @@ impl Stack {
         let mut tuples: HashMap<AddrTuple, flume::Sender<Received>> = HashMap::new();
         let mut read_buf = BytesMut::new();
         let vnet_hdr_len = if tun.vnet_hdr() { VNET_HDR_LEN } else { 0 };
-        // packets merged by GRO are up to the largest IP packet
+        // packets merged by GRO are up to the largest IP packet; non-GRO must still hold mux + FEC + headers
         let max_len = vnet_hdr_len
             + if tun.gro() {
                 u16::MAX as usize
             } else {
-                MAX_PACKET_LEN
+                (MAX_PACKET_LEN + MAX_HEADER_LEN + 64).max(2048)
             };
 
         loop {
@@ -923,7 +1016,14 @@ impl Stack {
 
             tokio::select! {
                 size = tun.recv(&mut read_buf[..max_len]) => {
-                    let size = size.unwrap();
+                    let size = match size {
+                        Ok(s) => s,
+                        Err(e) => {
+                            warn!("TUN recv error: {e}");
+                            tokio::time::sleep(time::Duration::from_millis(10)).await;
+                            continue;
+                        }
+                    };
                     let mut buf = read_buf.split_to(size);
                     if size < vnet_hdr_len {
                         continue;
@@ -945,15 +1045,20 @@ impl Stack {
 
                             let tuple = AddrTuple::new(local_addr, remote_addr);
                             if let Some(c) = tuples.get(&tuple) {
-                                if c.send_async(received.clone()).await.is_ok() {
-                                    continue;
+                                match c.try_send(received.clone()) {
+                                    Ok(()) => continue,
+                                    Err(flume::TrySendError::Full(_)) => {
+                                        trace!("Queue full for {:?}, dropping incoming packet", tuple);
+                                        continue;
+                                    }
+                                    Err(flume::TrySendError::Disconnected(_)) => {
+                                        // The connection is closed but its purge has not been seen yet, and a
+                                        // new connection may already use the same tuple, so fall through to
+                                        // the slow path below
+                                        trace!("Cache hit, but receiver already closed, removing cached tuple");
+                                        tuples.remove(&tuple);
+                                    }
                                 }
-
-                                // The connection is closed but its purge has not been seen yet, and a
-                                // new connection may already use the same tuple, so fall through to
-                                // the slow path below
-                                trace!("Cache hit, but receiver already closed, removing cached tuple");
-                                tuples.remove(&tuple);
                             }
 
                             trace!("Cache miss, checking the shared tuples table for connection");
@@ -965,8 +1070,8 @@ impl Stack {
                             if let Some(c) = sender {
                                 trace!("Storing connection information into local tuples");
                                 tuples.insert(tuple, c.clone());
-                                if c.send_async(received).await.is_err() {
-                                    trace!("Connection closed while dispatching, dropping packet");
+                                if let Err(flume::TrySendError::Full(_)) = c.try_send(received) {
+                                    trace!("Queue full while dispatching, dropping packet");
                                 }
                                 continue;
                             }
@@ -986,26 +1091,37 @@ impl Stack {
                                 };
                                 if valid_syn {
                                     let peer_merges = tcp_packet.get_window() == MERGE_WINDOW;
-                                    let (sock, incoming) = Socket::new(
-                                        shared.clone(),
-                                        tun.clone(),
-                                        local_addr,
-                                        remote_addr,
-                                        Some(tcp_packet.get_sequence().wrapping_add(1)),
-                                        match shared.merge {
-                                            Merge::Never => false,
-                                            Merge::Always => true,
-                                            Merge::WithPeer => peer_merges,
-                                        },
-                                        peer_merges,
-                                    );
-                                    assert!(shared
-                                        .tuples
-                                        .write()
-                                        .unwrap()
-                                        .insert(tuple, incoming)
-                                        .is_none());
-                                    tokio::spawn(sock.accept());
+                                    let mut shared_tuples = shared.tuples.write().unwrap();
+                                    match shared_tuples.entry(tuple.clone()) {
+                                        Entry::Occupied(_) => {
+                                            trace!("Duplicate SYN for {:?}, ignoring", tuple);
+                                        }
+                                        Entry::Vacant(entry) => {
+                                            if shared.half_open.load(Ordering::Relaxed) >= MAX_HALF_OPEN {
+                                                warn!(
+                                                    "Half-open FakeTCP connection cap ({}) reached; dropping SYN from {}",
+                                                    MAX_HALF_OPEN, remote_addr
+                                                );
+                                            } else {
+                                                shared.half_open.fetch_add(1, Ordering::Relaxed);
+                                                let (sock, incoming) = Socket::new(
+                                                    shared.clone(),
+                                                    tun.clone(),
+                                                    local_addr,
+                                                    remote_addr,
+                                                    Some(tcp_packet.get_sequence().wrapping_add(1)),
+                                                    match shared.merge {
+                                                        Merge::Never => false,
+                                                        Merge::Always => true,
+                                                        Merge::WithPeer => peer_merges,
+                                                    },
+                                                    peer_merges,
+                                                );
+                                                entry.insert(incoming);
+                                                tokio::spawn(sock.accept());
+                                            }
+                                        }
+                                    }
                                 } else {
                                     trace!("Bad TCP SYN packet from {}, sending RST", remote_addr);
                                     let buf = build_tcp_packet(

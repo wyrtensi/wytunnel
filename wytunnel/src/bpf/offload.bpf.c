@@ -606,7 +606,7 @@ static __always_inline int convert_tcp(struct __sk_buff *skb, struct headers *h,
 
 	__u32 ack = bpf_ntohl(tcp->seq) + payload_len;
 	// Too much has not been acknowledged, let user space send an ACK
-	if (ack - *(volatile __u32 *)&s->last_ack > MAX_UNACKED_LEN)
+	if ((__s32)(ack - *(volatile __u32 *)&s->last_ack) > MAX_UNACKED_LEN)
 		return CLS_NO_MATCH;
 
 	struct tuple out = c->out;
@@ -686,7 +686,8 @@ static __always_inline int convert_tcp(struct __sk_buff *skb, struct headers *h,
 
 	if (rec)
 		bpf_ringbuf_submit(rec, 0);
-	*(volatile __u32 *)&s->ack = ack;
+	if ((__s32)(ack - *(volatile __u32 *)&s->ack) > 0)
+		*(volatile __u32 *)&s->ack = ack;
 	// Data from the other end means it has completed the handshake, see Socket::recv_batch
 	if (!(*(volatile __u32 *)&s->flags & (STATE_FLAG_PSH | STATE_FLAG_MERGE)))
 		__sync_fetch_and_or(&s->flags, STATE_FLAG_PSH);

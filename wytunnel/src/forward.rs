@@ -62,15 +62,17 @@ pub enum InitialHandshakeStatus {
 }
 
 /// Waits briefly for the peer's post-handshake first data packet BEFORE registering eBPF offload,
-/// dropping the handshake packet cleanly and forwarding any coalesced trailing datagrams to
-/// `udp_sock`.
+/// dropping the handshake packet cleanly and decoding/forwarding any coalesced trailing datagrams
+/// to `udp_sock`.
 pub async fn consume_initial_handshake(
     sock: &Socket,
     udp_sock: &UdpSocket,
+    fec: Option<&Fec>,
     expected: Option<&[u8]>,
     timeout: std::time::Duration,
 ) -> InitialHandshakeStatus {
     let deadline = Instant::now() + timeout;
+    let mut recovered = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -91,7 +93,11 @@ pub async fn consume_initial_handshake(
         let skip = usize::from(first_matches);
         let mut sender = udp::Sender::new(false);
         for d in datagrams.iter().skip(skip) {
-            sender.push(d);
+            if let Some(fec) = fec {
+                fec::decode(fec, d, &mut recovered, |decoded| sender.push(decoded));
+            } else {
+                sender.push(d);
+            }
         }
         let _ = sender.flush(udp_sock).await;
         return if first_matches {
@@ -182,20 +188,28 @@ pub async fn forward(
         )
     });
 
+    const EBPF_METRICS_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
     loop {
+        let now = Instant::now();
         let idle_deadline = last_activity + UDP_TTL;
-        let next_deadline = match keepalive.as_ref() {
+        let mut next_deadline = match keepalive.as_ref() {
             Some(ka) => ka.next_deadline().min(idle_deadline),
             None => idle_deadline,
         };
+        if offloaded.is_some() {
+            next_deadline = next_deadline.min(now + EBPF_METRICS_SYNC_INTERVAL);
+        }
 
         tokio::select! {
             _ = time::sleep_until(next_deadline) => {}
             _ = incoming_notify.notified() => {
                 let now = Instant::now();
-                last_activity = now;
                 if let Some(ka) = keepalive.as_mut() {
                     ka.on_incoming(now);
+                }
+                if active.swap(false, Ordering::Relaxed) {
+                    last_activity = now;
                 }
                 continue;
             }
@@ -238,9 +252,16 @@ pub async fn forward(
         }
 
         if bpf_rx_seen {
-            last_activity = now;
+            let mono_ns = monotonic_now_ns();
+            let rx_at = if cur_rx_ns != 0 && mono_ns >= cur_rx_ns {
+                now.checked_sub(std::time::Duration::from_nanos(mono_ns - cur_rx_ns))
+                    .unwrap_or(now)
+            } else {
+                now
+            };
+            last_activity = last_activity.max(rx_at);
             if let Some(ka) = keepalive.as_mut() {
-                ka.on_incoming(now);
+                ka.on_incoming(rx_at);
             }
         }
         if active.swap(false, Ordering::Relaxed) || delta_tx > 0 {
@@ -292,6 +313,23 @@ pub async fn forward(
 
     if let Some(ref m) = opts.metrics {
         m.dec_active_sessions();
+    }
+}
+
+fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0
+        && ts.tv_sec >= 0
+        && ts.tv_nsec >= 0
+    {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
     }
 }
 

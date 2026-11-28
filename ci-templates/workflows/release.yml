@@ -42,7 +42,13 @@ jobs:
           clang -O2 -g -Wall -Werror -mcpu=v3 -target bpfel -c wytunnel/src/bpf/offload.bpf.c -o target/bpf/offload.bpfel.o
           clang -O2 -g -Wall -Werror -mcpu=v3 -target bpfeb -c wytunnel/src/bpf/offload.bpf.c -o target/bpf/offload.bpfeb.o
       - name: Build static musl release binaries
-        run: cargo build --release --target ${{ matrix.target }}
+        run: |
+          TARGET="${{ matrix.target }}"
+          TARGET_UNDERSCORE="${TARGET//-/_}"
+          TARGET_UPPER="${TARGET_UNDERSCORE^^}"
+          export "CC_${TARGET_UNDERSCORE}=musl-gcc"
+          export "CARGO_TARGET_${TARGET_UPPER}_LINKER=musl-gcc"
+          cargo build --release --target "$TARGET"
         env:
           WYTUNNEL_BPF_OBJECT_DIR: target/bpf
           WYTUNNEL_REQUIRE_EBPF: 1

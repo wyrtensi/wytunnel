@@ -1,5 +1,5 @@
 use clap::{Arg, ArgAction, Command, crate_version, value_parser};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -237,11 +237,11 @@ async fn main() -> io::Result<()> {
     );
     let pool_enabled = pool_cfg.pool_size > 0;
 
-    // In pool mode, the 6-byte client mux layer runs in userspace (keeping GSO/GRO + SIMD FEC);
+    // In pool mode, the 6-byte client mux layer runs in userspace (keeping TUN GRO + SIMD FEC);
     // in direct mode, eBPF clsact offload converts established flows directly on the NIC.
     let offload = if pool_enabled {
         info!(
-            "Pool mode enabled ({} streams): using userspace mux + GSO/GRO",
+            "Pool mode enabled ({} streams): using userspace mux + TUN GRO",
             pool_cfg.pool_size
         );
         None
@@ -274,7 +274,7 @@ async fn main() -> io::Result<()> {
 
     if pool_enabled {
         let pool_shutdown = shutdown.clone();
-        let pool_task = tokio::spawn(pool::run_client_pool(
+        let mut pool_task = tokio::spawn(pool::run_client_pool(
             stack,
             udp_sock,
             remote_addr,
@@ -282,15 +282,15 @@ async fn main() -> io::Result<()> {
             metrics,
             pool_shutdown,
         ));
-        let result = tokio::select! {
-            res = pool_task => res.unwrap(),
+        return tokio::select! {
+            res = &mut pool_task => res.unwrap(),
             _ = shutdown_signal() => {
                 info!("Exiting");
                 shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
                 Ok(())
             }
         };
-        return result;
     }
 
     // Classic per-client direct mode (with generation-tracked Sessions, random ISN,
@@ -304,11 +304,24 @@ async fn main() -> io::Result<()> {
 
         loop {
             let (size, udp_remote_addr, udp_local_addr) =
-                udp_recv_pktinfo(&udp_sock, &mut buf_r[HEADROOM..]).await?;
+                match udp_recv_pktinfo(&udp_sock, &mut buf_r[HEADROOM..]).await {
+                    Ok(pkt) => pkt,
+                    Err(e) => {
+                        warn!("UDP listener recv error: {e}");
+                        continue;
+                    }
+                };
 
             if let Some(session) = connections.get(&udp_remote_addr).await {
                 let (ref sock, ref fec) = *session.payload();
-                fec::send_datagram(sock, fec.as_deref(), &mut buf_r[..HEADROOM + size]).await;
+                if fec::send_datagram(sock, fec.as_deref(), &mut buf_r[..HEADROOM + size])
+                    .await
+                    .is_none()
+                {
+                    connections.finish(&session).await;
+                } else {
+                    metrics.add_tx_packets(1);
+                }
                 continue;
             }
 
@@ -344,6 +357,7 @@ async fn main() -> io::Result<()> {
             {
                 continue;
             }
+            metrics.add_tx_packets(1);
 
             let bind_addr = match (udp_remote_addr, udp_local_addr) {
                 (SocketAddr::V4(_), IpAddr::V4(udp_local_ipv4)) => {
@@ -358,9 +372,10 @@ async fn main() -> io::Result<()> {
                     ))
                 }
                 (_, _) => {
-                    panic!(
-                        "unexpected family combination for udp_remote_addr={udp_remote_addr} and udp_local_addr={udp_local_addr}"
+                    warn!(
+                        "Unexpected family combination for udp_remote_addr={udp_remote_addr} and udp_local_addr={udp_local_addr}; skipping packet"
                     );
+                    continue;
                 }
             };
 
@@ -377,10 +392,12 @@ async fn main() -> io::Result<()> {
             };
 
             let mut eff_filter_handshake = filter_handshake;
+            let mut allow_offload = offload.is_some();
             if offload.is_some() && eff_filter_handshake {
                 match forward::consume_initial_handshake(
                     &sock,
                     &udp_sock,
+                    fec.as_deref(),
                     handshake_packet.as_deref(),
                     Duration::from_secs(2),
                 )
@@ -389,7 +406,12 @@ async fn main() -> io::Result<()> {
                     InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
                         eff_filter_handshake = false;
                     }
-                    InitialHandshakeStatus::TimedOut => {}
+                    InitialHandshakeStatus::TimedOut => {
+                        debug!(
+                            "Timed out waiting for peer handshake on {sock}; keeping userspace path so filter_handshake stays active"
+                        );
+                        allow_offload = false;
+                    }
                     InitialHandshakeStatus::Closed => {
                         debug!("Peer closed before handshake completion: {sock}");
                         continue;
@@ -398,8 +420,11 @@ async fn main() -> io::Result<()> {
             }
 
             // 3) Register flow in eBPF offload map (inherits post-handshake seq/ack)
-            let offloaded =
-                offload::register(offload.as_ref(), &mut sock, bind_addr, udp_remote_addr);
+            let offloaded = if allow_offload {
+                offload::register(offload.as_ref(), &mut sock, bind_addr, udp_remote_addr)
+            } else {
+                None
+            };
             let sock = Arc::new(sock);
             offload::start_connection(offloaded.as_ref(), &sock, fec.as_ref(), &udp_sock);
 

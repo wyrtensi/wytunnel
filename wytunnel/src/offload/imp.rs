@@ -7,7 +7,7 @@ use aya::{Ebpf, EbpfLoader, Pod};
 use log::{debug, error, info, warn};
 use nix::libc;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::fd::{AsFd, AsRawFd};
 use std::ptr::NonNull;
@@ -227,7 +227,7 @@ pub struct Offload {
     udp_conversions: Mutex<BpfHashMap<MapData, Tuple, Conversion>>,
     tun_conversions: Mutex<BpfHashMap<MapData, Tuple, Conversion>>,
     states: States,
-    free_slots: Mutex<Vec<u32>>,
+    free_slots: Mutex<VecDeque<u32>>,
     tun: String,
     tun_ifindex: u32,
     nic_programs: NicPrograms,
@@ -293,7 +293,7 @@ impl Offload {
             udp_conversions: Mutex::new(udp_conversions),
             tun_conversions: Mutex::new(tun_conversions),
             states,
-            free_slots: Mutex::new((0..MAX_CONNECTIONS).rev().collect()),
+            free_slots: Mutex::new((0..MAX_CONNECTIONS).collect()),
             tun: tun.to_string(),
             tun_ifindex,
             nic_programs,
@@ -593,13 +593,14 @@ impl Offload {
             .free_slots
             .lock()
             .unwrap()
-            .pop()
+            .pop_front()
             .ok_or("too many connections")?;
         let state = self.states.get(slot);
         unsafe {
             std::ptr::write_volatile(state.tx.get(), 0);
             std::ptr::write_volatile(state.rx.get(), 0);
             std::ptr::write_volatile(state.fec_full.get(), 0);
+            std::ptr::write_volatile(state.last_rx_ns.get(), 0);
         }
 
         let conversion = |out, ifindex| Conversion {
@@ -914,7 +915,7 @@ impl Drop for Connection {
             "eBPF converted {tx} datagrams to fake TCP and {rx} fake TCP packets to datagrams for {}",
             self.name
         );
-        self.offload.free_slots.lock().unwrap().push(self.slot);
+        self.offload.free_slots.lock().unwrap().push_back(self.slot);
     }
 }
 

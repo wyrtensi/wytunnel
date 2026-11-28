@@ -8,14 +8,19 @@ use log::{debug, info, warn};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+
+const MAX_METRICS_CONCURRENT_CONNS: usize = 16;
+const METRICS_CONN_TIMEOUT: Duration = Duration::from_secs(2);
+const METRICS_MAX_REQ_BYTES: usize = 4096;
 
 /// Shared atomic runtime metrics updated across direct or pool data paths.
 pub struct Metrics {
@@ -212,6 +217,7 @@ impl Drop for MetricsServerGuard {
 pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<MetricsServerGuard> {
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_METRICS_CONCURRENT_CONNS));
 
     if listen.starts_with('/') || listen.starts_with('.') {
         let path = PathBuf::from(listen);
@@ -220,12 +226,24 @@ pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<Met
         {
             fs::create_dir_all(parent)?;
         }
-        if path.exists() {
-            let _ = fs::remove_file(&path);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !meta.file_type().is_socket() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "refusing to unlink non-socket metrics path {}",
+                            path.display()
+                        ),
+                    ));
+                }
+                fs::remove_file(&path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let listener = UnixListener::bind(&path)?;
-        // Allow read-only local monitoring containers to connect to the status socket.
-        if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o666)) {
+        if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o660)) {
             warn!("Unable to chmod metrics socket {}: {}", path.display(), e);
         }
         info!("Metrics server listening on unix:{}", path.display());
@@ -235,9 +253,18 @@ pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<Met
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _)) => {
+                                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                    debug!("Metrics server busy, rejecting unix connection");
+                                    continue;
+                                };
                                 let m = metrics.clone();
                                 tokio::spawn(async move {
-                                    let _ = handle_http_connection(stream, &m).await;
+                                    let _permit = permit;
+                                    let _ = tokio::time::timeout(
+                                        METRICS_CONN_TIMEOUT,
+                                        handle_http_connection(stream, &m),
+                                    )
+                                    .await;
                                 });
                             }
                             Err(e) => debug!("Metrics unix accept error: {e}"),
@@ -258,6 +285,11 @@ pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<Met
                 format!("invalid --metrics-listen address '{listen}': {e}"),
             )
         })?;
+        if !addr.ip().is_loopback() {
+            warn!(
+                "Metrics server binding to non-loopback address {addr}; metrics are unauthenticated"
+            );
+        }
         let listener = TcpListener::bind(addr).await?;
         info!("Metrics server listening on http://{addr}");
         tokio::spawn(async move {
@@ -266,9 +298,18 @@ pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<Met
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _)) => {
+                                let Ok(permit) = conn_semaphore.clone().try_acquire_owned() else {
+                                    debug!("Metrics server busy, rejecting tcp connection");
+                                    continue;
+                                };
                                 let m = metrics.clone();
                                 tokio::spawn(async move {
-                                    let _ = handle_http_connection(stream, &m).await;
+                                    let _permit = permit;
+                                    let _ = tokio::time::timeout(
+                                        METRICS_CONN_TIMEOUT,
+                                        handle_http_connection(stream, &m),
+                                    )
+                                    .await;
                                 });
                             }
                             Err(e) => debug!("Metrics tcp accept error: {e}"),
@@ -289,16 +330,34 @@ async fn handle_http_connection<S>(mut stream: S, metrics: &Metrics) -> io::Resu
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
-    let mut req_buf = [0u8; 512];
-    let _ =
-        tokio::time::timeout(std::time::Duration::from_secs(1), stream.read(&mut req_buf)).await;
+    let mut req_buf = [0u8; METRICS_MAX_REQ_BYTES];
+    let mut req_len = 0usize;
+    loop {
+        if req_len >= req_buf.len() {
+            break;
+        }
+        let n = stream.read(&mut req_buf[req_len..]).await?;
+        if n == 0 {
+            break;
+        }
+        req_len += n;
+        if req_buf[..req_len].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    if req_len == 0 {
+        return Ok(());
+    }
+    let is_head = req_buf[..req_len].starts_with(b"HEAD ");
     let body = metrics.to_json();
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
+    stream.write_all(header.as_bytes()).await?;
+    if !is_head {
+        stream.write_all(body.as_bytes()).await?;
+    }
     stream.shutdown().await?;
     Ok(())
 }

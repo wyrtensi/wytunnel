@@ -219,7 +219,7 @@ async fn main() -> io::Result<()> {
     info!("Created TUN device {}", tun[0].name());
 
     let offload = if pool_mode {
-        info!("Pool mode enabled: using userspace client-mux + GSO/GRO");
+        info!("Pool mode enabled: using userspace client-mux + TUN GRO");
         None
     } else {
         offload::start(&matches, tun[0].name(), fec_config.is_some(), None)
@@ -250,10 +250,11 @@ async fn main() -> io::Result<()> {
 
     if pool_mode {
         let pool_shutdown = shutdown.clone();
-        let pool_task = tokio::spawn(pool::run_server_pool(
+        let mut pool_task = tokio::spawn(pool::run_server_pool(
             stack,
             remote_addr,
             fec_config,
+            keepalive,
             handshake_packet,
             filter_handshake,
             fwmark,
@@ -261,15 +262,15 @@ async fn main() -> io::Result<()> {
             metrics,
             pool_shutdown,
         ));
-        let result = tokio::select! {
-            res = pool_task => res.unwrap(),
+        return tokio::select! {
+            res = &mut pool_task => res.unwrap(),
             _ = shutdown_signal() => {
                 info!("Exiting");
                 shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
                 Ok(())
             }
         };
-        return result;
     }
 
     // Classic direct mode: plain ephemeral UDP bind (no SO_REUSEPORT, mYmNeo fix 2000986).
@@ -280,62 +281,78 @@ async fn main() -> io::Result<()> {
             let mut sock = stack.accept().await;
             info!("New connection: {}", sock);
 
-            let (udp_sock, udp_local) = match connect_udp_ephemeral(remote_addr, fwmark).await {
-                Ok((sock, udp_local)) => (Arc::new(sock), udp_local),
-                Err(e) => {
-                    error!(
-                        "Unable to connect UDP socket to {}: {}, closing connection",
-                        remote_addr, e
-                    );
-                    continue;
-                }
-            };
-
-            // Send optional handshake packet BEFORE eBPF offload and FEC registration.
-            if let Some(ref p) = handshake_packet {
-                if sock.send(p).await.is_none() {
-                    error!("Failed to send handshake packet to remote, closing connection");
-                    continue;
-                }
-                debug!("Sent handshake packet to: {}", sock);
-            }
-
-            // Consume peer handshake packet BEFORE eBPF offload attaches so SEQ/ACK include it.
-            let mut eff_filter_handshake = filter_handshake;
-            if offload.is_some() && eff_filter_handshake {
-                match forward::consume_initial_handshake(
-                    &sock,
-                    &udp_sock,
-                    handshake_packet.as_deref(),
-                    Duration::from_secs(2),
-                )
-                .await
-                {
-                    InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
-                        eff_filter_handshake = false;
+            let offload = offload.clone();
+            let handshake_packet = handshake_packet.clone();
+            let metrics = metrics.clone();
+            tokio::spawn(async move {
+                let (udp_sock, udp_local) = match connect_udp_ephemeral(remote_addr, fwmark).await {
+                    Ok((sock, udp_local)) => (Arc::new(sock), udp_local),
+                    Err(e) => {
+                        error!(
+                            "Unable to connect UDP socket to {}: {}, closing connection",
+                            remote_addr, e
+                        );
+                        return;
                     }
-                    InitialHandshakeStatus::TimedOut => {}
-                    InitialHandshakeStatus::Closed => {
-                        debug!("Client closed before handshake completion: {sock}");
-                        continue;
+                };
+
+                // Send optional handshake packet BEFORE eBPF offload and FEC registration.
+                if let Some(ref p) = handshake_packet {
+                    if sock.send(p).await.is_none() {
+                        error!("Failed to send handshake packet to remote, closing connection");
+                        return;
+                    }
+                    debug!("Sent handshake packet to: {}", sock);
+                }
+
+                let fec = fec_config.map(|c| Arc::new(Fec::new(c, sock.to_string())));
+
+                // Consume peer handshake packet BEFORE eBPF offload attaches so SEQ/ACK include it.
+                let mut eff_filter_handshake = filter_handshake;
+                let mut allow_offload = offload.is_some();
+                if offload.is_some() && eff_filter_handshake {
+                    match forward::consume_initial_handshake(
+                        &sock,
+                        &udp_sock,
+                        fec.as_deref(),
+                        handshake_packet.as_deref(),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    {
+                        InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
+                            eff_filter_handshake = false;
+                        }
+                        InitialHandshakeStatus::TimedOut => {
+                            debug!(
+                                "Timed out waiting for peer handshake on {sock}; keeping userspace path so filter_handshake stays active"
+                            );
+                            allow_offload = false;
+                        }
+                        InitialHandshakeStatus::Closed => {
+                            debug!("Client closed before handshake completion: {sock}");
+                            return;
+                        }
                     }
                 }
-            }
 
-            let offloaded = offload::register(offload.as_ref(), &mut sock, udp_local, remote_addr);
-            let sock = Arc::new(sock);
+                let offloaded = if allow_offload {
+                    offload::register(offload.as_ref(), &mut sock, udp_local, remote_addr)
+                } else {
+                    None
+                };
+                let sock = Arc::new(sock);
+                offload::start_connection(offloaded.as_ref(), &sock, fec.as_ref(), &udp_sock);
 
-            let fec = fec_config.map(|c| Arc::new(Fec::new(c, sock.to_string())));
-            offload::start_connection(offloaded.as_ref(), &sock, fec.as_ref(), &udp_sock);
-
-            let opts = ForwardOptions {
-                gso,
-                keepalive,
-                filter_handshake: eff_filter_handshake,
-                expected_handshake: handshake_packet.clone(),
-                metrics: Some(metrics.clone()),
-            };
-            tokio::spawn(forward(sock, udp_sock, remote_addr, fec, offloaded, opts));
+                let opts = ForwardOptions {
+                    gso,
+                    keepalive,
+                    filter_handshake: eff_filter_handshake,
+                    expected_handshake: handshake_packet,
+                    metrics: Some(metrics),
+                };
+                forward(sock, udp_sock, remote_addr, fec, offloaded, opts).await;
+            });
         }
     });
 

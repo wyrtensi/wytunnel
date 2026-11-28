@@ -23,6 +23,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Install clang for eBPF build
+        run: command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Clippy (with eBPF)

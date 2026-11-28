@@ -18,9 +18,10 @@ use neli::{
     utils::Groups,
 };
 use nix::sys::socket::{
-    CmsgIterator, ControlMessageOwned, MsgFlags, SockaddrLike, SockaddrStorage, cmsg_space,
+    CmsgIterator, ControlMessage, ControlMessageOwned, MsgFlags, SockaddrLike, SockaddrStorage,
+    cmsg_space, sendmsg,
 };
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::io::AsRawFd;
 use tokio::io::Interest;
@@ -60,6 +61,9 @@ pub fn new_udp_listener(
     if local_addr.is_ipv4() {
         nix::sys::socket::setsockopt(&udp_sock, nix::sys::socket::sockopt::Ipv4PacketInfo, &true)?;
     } else {
+        // Keep IPv6 listener strictly v6-only so dual-stack IPv4-mapped packets do not trigger
+        // missing IPV6_PKTINFO control messages.
+        udp_sock.set_only_v6(true)?;
         nix::sys::socket::setsockopt(
             &udp_sock,
             nix::sys::socket::sockopt::Ipv6RecvPacketInfo,
@@ -203,7 +207,12 @@ pub async fn udp_recv_pktinfo(
             MsgFlags::empty(),
         )?;
 
-        let src_addr = res.address.expect("missing source address");
+        let src_addr = res.address.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing source address in UDP recvmsg",
+            )
+        })?;
         let src_addr: SocketAddr = {
             if let Some(inaddr) = src_addr.as_sockaddr_in() {
                 SocketAddrV4::new(inaddr.ip(), inaddr.port()).into()
@@ -216,15 +225,83 @@ pub async fn udp_recv_pktinfo(
                 )
                 .into()
             } else {
-                panic!("unexpected source address family {:#?}", src_addr.family());
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected source address family {:?}", src_addr.family()),
+                ));
             }
         };
 
-        let dst_addr = dst_addr_from_cmsgs(res.cmsgs()?).expect("didn't receive pktinfo");
+        let dst_addr = dst_addr_from_cmsgs(res.cmsgs()?).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing IP_PKTINFO/IPV6_PKTINFO control message",
+            )
+        })?;
 
         Ok((res.bytes, src_addr, dst_addr))
     })
     .await
+}
+
+/// Sends a UDP datagram to `peer`, pinning the outgoing source IP via `IP_PKTINFO`/`IPV6_PKTINFO`
+/// when `local_src` is a concrete matching-family address (needed on multi-homed listeners bound
+/// to `0.0.0.0` or `[::]`).
+pub async fn udp_send_pktinfo(
+    sock: &UdpSocket,
+    buf: &[u8],
+    peer: SocketAddr,
+    local_src: Option<IpAddr>,
+) -> io::Result<usize> {
+    let Some(src_ip) = local_src.filter(|ip| !ip.is_unspecified()) else {
+        return sock.send_to(buf, peer).await;
+    };
+
+    match (peer, src_ip) {
+        (SocketAddr::V4(v4_peer), IpAddr::V4(src_v4)) => {
+            let in_addr = nix::libc::in_addr {
+                s_addr: u32::from_ne_bytes(src_v4.octets()),
+            };
+            let pktinfo = nix::libc::in_pktinfo {
+                ipi_ifindex: 0,
+                ipi_spec_dst: in_addr,
+                ipi_addr: in_addr,
+            };
+            let dest = SockaddrStorage::from(v4_peer);
+            sock.async_io(Interest::WRITABLE, || {
+                sendmsg(
+                    sock.as_raw_fd(),
+                    &[IoSlice::new(buf)],
+                    &[ControlMessage::Ipv4PacketInfo(&pktinfo)],
+                    MsgFlags::empty(),
+                    Some(&dest),
+                )
+                .map_err(io::Error::from)
+            })
+            .await
+        }
+        (SocketAddr::V6(v6_peer), IpAddr::V6(src_v6)) => {
+            let pktinfo = nix::libc::in6_pktinfo {
+                ipi6_addr: nix::libc::in6_addr {
+                    s6_addr: src_v6.octets(),
+                },
+                ipi6_ifindex: 0,
+            };
+            let dest = SockaddrStorage::from(v6_peer);
+            sock.async_io(Interest::WRITABLE, || {
+                sendmsg(
+                    sock.as_raw_fd(),
+                    &[IoSlice::new(buf)],
+                    &[ControlMessage::Ipv6PacketInfo(&pktinfo)],
+                    MsgFlags::empty(),
+                    Some(&dest),
+                )
+                .map_err(io::Error::from)
+            })
+            .await
+        }
+        _ => sock.send_to(buf, peer).await,
+    }
 }
 
 fn dst_addr_from_cmsgs(cmsgs: CmsgIterator) -> Option<IpAddr> {

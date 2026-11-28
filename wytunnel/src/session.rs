@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 /// A single generation of a client session.
@@ -14,8 +14,6 @@ pub struct Session<T> {
     udp_remote_addr: SocketAddr,
     cancel: CancellationToken,
     end_reported: AtomicBool,
-    activity: Notify,
-    incoming: Notify,
     payload: T,
 }
 
@@ -47,22 +45,6 @@ impl<T> Session<T> {
     /// Returns `true` only for the first caller reporting this session's termination reason.
     pub fn claim_end_report(&self) -> bool {
         !self.end_reported.swap(true, Ordering::AcqRel)
-    }
-
-    pub fn notify_activity(&self) {
-        self.activity.notify_one();
-    }
-
-    pub async fn activity(&self) {
-        self.activity.notified().await;
-    }
-
-    pub fn notify_incoming(&self) {
-        self.incoming.notify_one();
-    }
-
-    pub async fn incoming(&self) {
-        self.incoming.notified().await;
     }
 }
 
@@ -103,8 +85,6 @@ impl<T> Connections<T> {
             udp_remote_addr,
             cancel: CancellationToken::new(),
             end_reported: AtomicBool::new(false),
-            activity: Notify::new(),
-            incoming: Notify::new(),
             payload,
         });
 
