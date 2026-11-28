@@ -48,6 +48,61 @@ pub struct ForwardOptions {
     pub metrics: Option<Arc<Metrics>>,
 }
 
+/// Outcome of awaiting the peer's optional post-handshake DPI packet before attaching eBPF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialHandshakeStatus {
+    /// Consumed the matching handshake packet (and flushed any coalesced data datagrams).
+    Consumed,
+    /// First packet was real data (mismatching `expected`), flushed to `udp_sock` intact.
+    PassThrough,
+    /// No packet arrived before `timeout`; caller may keep `filter_handshake` for userspace fallback.
+    TimedOut,
+    /// Peer closed the connection before sending any packet.
+    Closed,
+}
+
+/// Waits briefly for the peer's post-handshake first data packet BEFORE registering eBPF offload,
+/// dropping the handshake packet cleanly and forwarding any coalesced trailing datagrams to
+/// `udp_sock`.
+pub async fn consume_initial_handshake(
+    sock: &Socket,
+    udp_sock: &UdpSocket,
+    expected: Option<&[u8]>,
+    timeout: std::time::Duration,
+) -> InitialHandshakeStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return InitialHandshakeStatus::TimedOut;
+        }
+        let datagrams = match time::timeout(remaining, sock.recv_batch()).await {
+            Ok(Some(d)) => d,
+            Ok(None) => return InitialHandshakeStatus::Closed,
+            Err(_) => return InitialHandshakeStatus::TimedOut,
+        };
+        if datagrams.payload().is_empty() {
+            continue;
+        }
+        let first_matches = match expected {
+            Some(exp) => datagrams.iter().next() == Some(exp),
+            None => true,
+        };
+        let skip = usize::from(first_matches);
+        let mut sender = udp::Sender::new(false);
+        for d in datagrams.iter().skip(skip) {
+            sender.push(d);
+        }
+        let _ = sender.flush(udp_sock).await;
+        return if first_matches {
+            debug!("Consumed pre-offload handshake packet on {sock}");
+            InitialHandshakeStatus::Consumed
+        } else {
+            InitialHandshakeStatus::PassThrough
+        };
+    }
+}
+
 /// Forwards datagrams between `udp_sock` (connected to `udp_peer`) and `sock` until an error,
 /// peer reset, keepalive exhaustion, or `UDP_TTL` inactivity.
 #[allow(clippy::too_many_arguments)]
@@ -318,7 +373,7 @@ async fn tcp_to_udp(
             continue;
         }
 
-        if filter_handshake {
+        let skip_first = if filter_handshake {
             let first_matches = match expected_handshake.as_deref() {
                 Some(expected) => datagrams.iter().next() == Some(expected),
                 None => true,
@@ -329,19 +384,32 @@ async fn tcp_to_udp(
                 if datagrams.iter().count() <= 1 {
                     continue;
                 }
+                1
+            } else {
+                0
             }
-        }
+        } else {
+            0
+        };
 
         let mut rx_count = 0u64;
         let res = match fec {
             None => {
-                rx_count = datagrams.iter().count() as u64;
-                sender
-                    .send_segments(&udp_sock, datagrams.payload(), datagrams.segment_len())
-                    .await
+                if skip_first == 0 {
+                    rx_count = datagrams.iter().count() as u64;
+                    sender
+                        .send_segments(&udp_sock, datagrams.payload(), datagrams.segment_len())
+                        .await
+                } else {
+                    for frame in datagrams.iter().skip(skip_first) {
+                        rx_count += 1;
+                        sender.push(frame);
+                    }
+                    sender.flush(&udp_sock).await
+                }
             }
             Some(ref fec) => {
-                for frame in datagrams.iter() {
+                for frame in datagrams.iter().skip(skip_first) {
                     rx_count += 1;
                     fec::decode(fec, frame, &mut recovered, |d| sender.push(d));
                 }

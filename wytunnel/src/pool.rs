@@ -225,13 +225,13 @@ impl PoolStream {
 
 struct ClientRouteEntry {
     session_id: u32,
-    pinned_stream_id: u64,
-    last_seen_sec: u64,
+    pinned_stream_id: AtomicU64,
+    last_seen_sec: AtomicU64,
 }
 
 struct ClientRegistry {
     next_session_id: AtomicU32,
-    by_addr: HashMap<SocketAddr, ClientRouteEntry>,
+    by_addr: HashMap<SocketAddr, Arc<ClientRouteEntry>>,
     by_id: HashMap<u32, SocketAddr>,
 }
 
@@ -244,6 +244,27 @@ impl ClientRegistry {
         }
     }
 
+    /// Lock-free hot-path lookup under a shared read lock: touches `last_seen_sec` and atomically
+    /// fails over `pinned_stream_id` if the pinned stream dropped or started draining.
+    fn lookup_fast(
+        &self,
+        client_addr: SocketAddr,
+        healthy_stream_ids: &[u64],
+        now_sec: u64,
+    ) -> Option<(u32, u64)> {
+        if healthy_stream_ids.is_empty() {
+            return None;
+        }
+        let entry = self.by_addr.get(&client_addr)?;
+        entry.last_seen_sec.store(now_sec, Ordering::Relaxed);
+        let mut pinned = entry.pinned_stream_id.load(Ordering::Relaxed);
+        if !healthy_stream_ids.contains(&pinned) {
+            pinned = mux::select_sticky_stream(client_addr, healthy_stream_ids)?;
+            entry.pinned_stream_id.store(pinned, Ordering::Relaxed);
+        }
+        Some((entry.session_id, pinned))
+    }
+
     fn resolve_or_assign(
         &mut self,
         client_addr: SocketAddr,
@@ -253,13 +274,8 @@ impl ClientRegistry {
         if healthy_stream_ids.is_empty() {
             return None;
         }
-        if let Some(entry) = self.by_addr.get_mut(&client_addr) {
-            entry.last_seen_sec = now_sec;
-            if !healthy_stream_ids.contains(&entry.pinned_stream_id) {
-                entry.pinned_stream_id =
-                    mux::select_sticky_stream(client_addr, healthy_stream_ids)?;
-            }
-            return Some((entry.session_id, entry.pinned_stream_id));
+        if let Some((sid, pinned)) = self.lookup_fast(client_addr, healthy_stream_ids, now_sec) {
+            return Some((sid, pinned));
         }
 
         let mut session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
@@ -267,16 +283,20 @@ impl ClientRegistry {
             session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         }
         let pinned_stream_id = mux::select_sticky_stream(client_addr, healthy_stream_ids)?;
-        self.by_addr.insert(
-            client_addr,
-            ClientRouteEntry {
-                session_id,
-                pinned_stream_id,
-                last_seen_sec: now_sec,
-            },
-        );
+        let entry = Arc::new(ClientRouteEntry {
+            session_id,
+            pinned_stream_id: AtomicU64::new(pinned_stream_id),
+            last_seen_sec: AtomicU64::new(now_sec),
+        });
+        self.by_addr.insert(client_addr, entry);
         self.by_id.insert(session_id, client_addr);
         Some((session_id, pinned_stream_id))
+    }
+
+    fn set_pinned_stream(&self, client_addr: SocketAddr, stream_id: u64) {
+        if let Some(entry) = self.by_addr.get(&client_addr) {
+            entry.pinned_stream_id.store(stream_id, Ordering::Relaxed);
+        }
     }
 
     fn lookup_addr(&self, session_id: u32) -> Option<SocketAddr> {
@@ -286,7 +306,7 @@ impl ClientRegistry {
     fn reap_idle(&mut self, now_sec: u64, ttl_sec: u64) -> usize {
         let mut expired = Vec::new();
         for (&addr, entry) in &self.by_addr {
-            if now_sec.saturating_sub(entry.last_seen_sec) > ttl_sec {
+            if now_sec.saturating_sub(entry.last_seen_sec.load(Ordering::Relaxed)) > ttl_sec {
                 expired.push((addr, entry.session_id));
             }
         }
@@ -305,8 +325,8 @@ impl ClientRegistry {
 struct PoolState {
     next_stream_id: AtomicU64,
     streams: RwLock<HashMap<u64, Arc<PoolStream>>>,
-    /// Sorted list of currently healthy, non-draining stream IDs for sticky hashing.
-    healthy_ids: RwLock<Vec<u64>>,
+    /// Sorted list of currently healthy, non-draining stream IDs for sticky hashing (Arc for 0-alloc reads).
+    healthy_ids: RwLock<Arc<Vec<u64>>>,
     clients: RwLock<ClientRegistry>,
     metrics: Arc<Metrics>,
     replenish_notify: Notify,
@@ -317,7 +337,7 @@ impl PoolState {
         Arc::new(Self {
             next_stream_id: AtomicU64::new(1),
             streams: RwLock::new(HashMap::new()),
-            healthy_ids: RwLock::new(Vec::new()),
+            healthy_ids: RwLock::new(Arc::new(Vec::new())),
             clients: RwLock::new(ClientRegistry::new()),
             metrics,
             replenish_notify: Notify::new(),
@@ -337,7 +357,7 @@ impl PoolState {
         }
         healthy.sort_unstable();
         let healthy_len = healthy.len();
-        *self.healthy_ids.write().await = healthy;
+        *self.healthy_ids.write().await = Arc::new(healthy);
         self.metrics.set_stream_counts(healthy_len, draining);
         (healthy_len, draining)
     }
@@ -549,11 +569,19 @@ pub async fn run_client_pool(
         }
 
         let now_sec = now_epoch_secs();
-        let resolved = {
-            let mut clients = state.clients.write().await;
-            let res = clients.resolve_or_assign(client_addr, &healthy, now_sec);
-            state.metrics.set_active_sessions(clients.len());
-            res
+        let fast = state
+            .clients
+            .read()
+            .await
+            .lookup_fast(client_addr, &healthy, now_sec);
+        let resolved = match fast {
+            Some(pair) => Some(pair),
+            None => {
+                let mut clients = state.clients.write().await;
+                let res = clients.resolve_or_assign(client_addr, &healthy, now_sec);
+                state.metrics.set_active_sessions(clients.len());
+                res
+            }
         };
         let Some((session_id, mut stream_id)) = resolved else {
             continue;
@@ -582,9 +610,11 @@ pub async fn run_client_pool(
                 && let Some(alt_stream) = state.get_stream(alt_id).await
             {
                 stream_id = alt_id;
-                if let Some(entry) = state.clients.write().await.by_addr.get_mut(&client_addr) {
-                    entry.pinned_stream_id = stream_id;
-                }
+                state
+                    .clients
+                    .read()
+                    .await
+                    .set_pinned_stream(client_addr, stream_id);
                 mux::write_header(&mut buf[HEADROOM..], session_id, FrameKind::Data);
                 sent = fec::send_datagram(
                     &alt_stream.sock,
@@ -707,30 +737,37 @@ async fn pool_client_rx_loop(
             continue;
         }
 
-        if filter_handshake {
+        let skip_first = if filter_handshake {
             let first_matches = match expected_handshake.as_deref() {
                 Some(exp) => datagrams.iter().next() == Some(exp),
                 None => true,
             };
             filter_handshake = false;
-            if first_matches && datagrams.iter().count() <= 1 {
+            if first_matches {
                 debug!(
                     "Filtered server handshake packet on pool stream #{}",
                     stream.id
                 );
-                continue;
+                if datagrams.iter().count() <= 1 {
+                    continue;
+                }
+                1
+            } else {
+                0
             }
-        }
+        } else {
+            0
+        };
 
         let mut decoded_frames: Vec<Vec<u8>> = Vec::new();
         match stream.fec {
             None => {
-                for raw in datagrams.iter() {
+                for raw in datagrams.iter().skip(skip_first) {
                     handle_client_mux_frame(raw, &state, &udp_sock).await;
                 }
             }
             Some(ref fec) => {
-                for raw in datagrams.iter() {
+                for raw in datagrams.iter().skip(skip_first) {
                     fec::decode(fec, raw, &mut recovered, |d| {
                         decoded_frames.push(d.to_vec())
                     });
@@ -833,7 +870,77 @@ struct ServerStreamHandle {
     id: u64,
     sock: Arc<Socket>,
     fec: Option<Arc<Fec>>,
+    draining: AtomicBool,
     cancel: CancellationToken,
+}
+
+impl ServerStreamHandle {
+    fn is_selectable(&self) -> bool {
+        !self.draining.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+    }
+}
+
+struct ServerPoolState {
+    streams: RwLock<HashMap<u64, Arc<ServerStreamHandle>>>,
+    healthy_ids: RwLock<Arc<Vec<u64>>>,
+    metrics: Arc<Metrics>,
+}
+
+impl ServerPoolState {
+    fn new(metrics: Arc<Metrics>) -> Arc<Self> {
+        Arc::new(Self {
+            streams: RwLock::new(HashMap::new()),
+            healthy_ids: RwLock::new(Arc::new(Vec::new())),
+            metrics,
+        })
+    }
+
+    async fn recompute_healthy_ids(&self) {
+        let streams = self.streams.read().await;
+        let mut healthy = Vec::new();
+        let mut draining = 0usize;
+        for (&id, s) in streams.iter() {
+            if s.is_selectable() {
+                healthy.push(id);
+            } else if s.draining.load(Ordering::Acquire) && !s.cancel.is_cancelled() {
+                draining += 1;
+            }
+        }
+        healthy.sort_unstable();
+        let healthy_len = healthy.len();
+        *self.healthy_ids.write().await = Arc::new(healthy);
+        self.metrics.set_stream_counts(healthy_len, draining);
+    }
+
+    async fn insert_stream(&self, handle: Arc<ServerStreamHandle>) {
+        self.streams.write().await.insert(handle.id, handle);
+        self.recompute_healthy_ids().await;
+    }
+
+    async fn mark_draining(&self, stream_id: u64) {
+        if let Some(handle) = self.streams.read().await.get(&stream_id) {
+            handle.draining.store(true, Ordering::Release);
+        }
+        self.recompute_healthy_ids().await;
+    }
+
+    async fn remove_stream(&self, stream_id: u64) {
+        if let Some(handle) = self.streams.write().await.remove(&stream_id) {
+            handle.cancel.cancel();
+        }
+        self.recompute_healthy_ids().await;
+    }
+
+    async fn select_fallback_stream(&self, session_id: u32) -> Option<Arc<ServerStreamHandle>> {
+        let healthy = self.healthy_ids.read().await.clone();
+        let alt_id = mux::select_sticky_stream_by_id(session_id, &healthy)?;
+        let stream = self.streams.read().await.get(&alt_id).cloned()?;
+        if stream.is_selectable() {
+            Some(stream)
+        } else {
+            None
+        }
+    }
 }
 
 struct ServerPeer {
@@ -858,7 +965,7 @@ pub async fn run_server_pool(
 ) -> io::Result<()> {
     let peers: Arc<RwLock<HashMap<u32, Arc<ServerPeer>>>> = Arc::new(RwLock::new(HashMap::new()));
     let next_stream_id = Arc::new(AtomicU64::new(1));
-    let active_streams = Arc::new(AtomicU32::new(0));
+    let server_state = ServerPoolState::new(metrics.clone());
 
     info!(
         "Starting WyTunnel server in --pool-mode (target={}, client_ttl={:?})",
@@ -922,44 +1029,41 @@ pub async fn run_server_pool(
             id,
             sock: Arc::new(sock),
             fec: fec.clone(),
+            draining: AtomicBool::new(false),
             cancel: CancellationToken::new(),
         });
 
-        let count = active_streams.fetch_add(1, Ordering::Relaxed) + 1;
-        metrics.set_stream_counts(count as usize, 0);
+        server_state.insert_stream(handle.clone()).await;
 
         if let Some(ref fec_arc) = fec {
             let h = handle.clone();
             let f = fec_arc.clone();
+            let ss = server_state.clone();
             tokio::spawn(async move {
                 tokio::select! {
-                    _ = f.run_flusher(&h.sock) => h.cancel.cancel(),
+                    _ = f.run_flusher(&h.sock) => ss.remove_stream(h.id).await,
                     _ = h.cancel.cancelled() => {}
                 }
             });
         }
 
         let peers = peers.clone();
-        let metrics = metrics.clone();
-        let active_streams = active_streams.clone();
+        let ss = server_state.clone();
         let expected_hs = handshake_packet.clone();
         let shutdown_child = shutdown.clone();
         tokio::spawn(async move {
             server_pool_stream_rx(
-                handle,
+                handle.clone(),
+                ss.clone(),
                 peers,
                 remote_addr,
                 fwmark,
                 filter_handshake,
                 expected_hs,
-                metrics.clone(),
                 shutdown_child,
             )
             .await;
-            let remaining = active_streams
-                .fetch_sub(1, Ordering::Relaxed)
-                .saturating_sub(1);
-            metrics.set_stream_counts(remaining as usize, 0);
+            ss.remove_stream(handle.id).await;
         });
     }
 }
@@ -967,12 +1071,12 @@ pub async fn run_server_pool(
 #[allow(clippy::too_many_arguments)]
 async fn server_pool_stream_rx(
     stream: Arc<ServerStreamHandle>,
+    server_state: Arc<ServerPoolState>,
     peers: Arc<RwLock<HashMap<u32, Arc<ServerPeer>>>>,
     remote_addr: SocketAddr,
     fwmark: Option<u32>,
     mut filter_handshake: bool,
     expected_handshake: Option<Vec<u8>>,
-    metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) {
     let mut recovered = Vec::new();
@@ -997,47 +1101,68 @@ async fn server_pool_stream_rx(
             continue;
         }
 
-        if filter_handshake {
+        let skip_first = if filter_handshake {
             let first_matches = match expected_handshake.as_deref() {
                 Some(exp) => datagrams.iter().next() == Some(exp),
                 None => true,
             };
             filter_handshake = false;
-            if first_matches && datagrams.iter().count() <= 1 {
+            if first_matches {
                 debug!(
                     "Filtered client handshake packet on pool stream #{}",
                     stream.id
                 );
-                continue;
+                if datagrams.iter().count() <= 1 {
+                    continue;
+                }
+                1
+            } else {
+                0
             }
-        }
+        } else {
+            0
+        };
 
         let mut decoded_frames: Vec<Vec<u8>> = Vec::new();
         match stream.fec {
             None => {
-                for raw in datagrams.iter() {
-                    handle_server_mux_frame(raw, &stream, &peers, remote_addr, fwmark, &metrics)
-                        .await;
+                for raw in datagrams.iter().skip(skip_first) {
+                    handle_server_mux_frame(
+                        raw,
+                        &stream,
+                        &server_state,
+                        &peers,
+                        remote_addr,
+                        fwmark,
+                    )
+                    .await;
                 }
             }
             Some(ref fec) => {
-                for raw in datagrams.iter() {
+                for raw in datagrams.iter().skip(skip_first) {
                     fec::decode(fec, raw, &mut recovered, |d| {
                         decoded_frames.push(d.to_vec())
                     });
                 }
                 for frame in &decoded_frames {
-                    handle_server_mux_frame(frame, &stream, &peers, remote_addr, fwmark, &metrics)
-                        .await;
+                    handle_server_mux_frame(
+                        frame,
+                        &stream,
+                        &server_state,
+                        &peers,
+                        remote_addr,
+                        fwmark,
+                    )
+                    .await;
                 }
                 let snap = fec.stats_snapshot();
                 let d_rec = snap.recovered.saturating_sub(prev_fec_recovered);
                 let d_lost = snap.lost_groups.saturating_sub(prev_fec_lost_groups);
                 if d_rec > 0 {
-                    metrics.add_fec_recovered(d_rec);
+                    server_state.metrics.add_fec_recovered(d_rec);
                 }
                 if d_lost > 0 {
-                    metrics.add_fec_lost_groups(d_lost);
+                    server_state.metrics.add_fec_lost_groups(d_lost);
                 }
                 prev_fec_recovered = snap.recovered;
                 prev_fec_lost_groups = snap.lost_groups;
@@ -1049,10 +1174,10 @@ async fn server_pool_stream_rx(
 async fn handle_server_mux_frame(
     frame: &[u8],
     stream: &Arc<ServerStreamHandle>,
+    server_state: &Arc<ServerPoolState>,
     peers: &Arc<RwLock<HashMap<u32, Arc<ServerPeer>>>>,
     remote_addr: SocketAddr,
     fwmark: Option<u32>,
-    metrics: &Arc<Metrics>,
 ) {
     let Some(mux_frame) = mux::decode(frame) else {
         trace!(
@@ -1070,9 +1195,10 @@ async fn handle_server_mux_frame(
         }
         FrameKind::DrainNotice => {
             info!(
-                "Pool stream #{} entered drain notice from client",
+                "Pool stream #{} entered drain notice from client; migrating downlink",
                 stream.id
             );
+            server_state.mark_draining(stream.id).await;
         }
         FrameKind::Pong => {}
         FrameKind::Data => {
@@ -1085,14 +1211,16 @@ async fn handle_server_mux_frame(
             let peer = match peer {
                 Some(p) => {
                     p.last_seen_sec.store(now_sec, Ordering::Relaxed);
-                    // Automatically follow client if bridge rotated or failed over to a new stream!
-                    let current_id = p.active_stream.read().await.id;
-                    if current_id != stream.id {
-                        *p.active_stream.write().await = stream.clone();
-                        debug!(
-                            "Server migrated return path for client session {sid}: stream #{current_id} -> #{}",
-                            stream.id
-                        );
+                    // Only switch return path onto streams that are healthy and non-draining.
+                    if stream.is_selectable() {
+                        let current_id = p.active_stream.read().await.id;
+                        if current_id != stream.id {
+                            *p.active_stream.write().await = stream.clone();
+                            debug!(
+                                "Server migrated return path for client session {sid}: stream #{current_id} -> #{}",
+                                stream.id
+                            );
+                        }
                     }
                     p
                 }
@@ -1111,7 +1239,15 @@ async fn handle_server_mux_frame(
                         "Allocated ephemeral UDP socket {local_udp} -> {remote_addr} for pool session {sid}"
                     );
                     let udp_sock = Arc::new(udp_sock);
-                    let active_stream = Arc::new(RwLock::new(stream.clone()));
+                    let initial_stream = if stream.is_selectable() {
+                        stream.clone()
+                    } else {
+                        server_state
+                            .select_fallback_stream(sid)
+                            .await
+                            .unwrap_or_else(|| stream.clone())
+                    };
+                    let active_stream = Arc::new(RwLock::new(initial_stream));
                     let last_seen_sec = Arc::new(AtomicU64::new(now_sec));
                     let cancel = CancellationToken::new();
                     let new_peer = Arc::new(ServerPeer {
@@ -1125,17 +1261,17 @@ async fn handle_server_mux_frame(
                     let inserted = guard.entry(sid).or_insert_with(|| new_peer.clone()).clone();
                     let total_peers = guard.len();
                     drop(guard);
-                    metrics.set_active_sessions(total_peers);
+                    server_state.metrics.set_active_sessions(total_peers);
 
                     if Arc::ptr_eq(&inserted, &new_peer) {
-                        let m = metrics.clone();
+                        let ss = server_state.clone();
                         tokio::spawn(async move {
                             server_peer_return_loop(
                                 sid,
                                 udp_sock,
+                                ss,
                                 active_stream,
                                 last_seen_sec,
-                                m,
                                 cancel,
                             )
                             .await;
@@ -1148,7 +1284,7 @@ async fn handle_server_mux_frame(
             if let Err(e) = peer.udp_sock.send(mux_frame.payload).await {
                 debug!("Unable to forward UDP datagram for session {sid}: {e}");
             } else {
-                metrics.add_rx_packets(1);
+                server_state.metrics.add_rx_packets(1);
             }
         }
     }
@@ -1157,9 +1293,9 @@ async fn handle_server_mux_frame(
 async fn server_peer_return_loop(
     session_id: u32,
     udp_sock: Arc<UdpSocket>,
+    server_state: Arc<ServerPoolState>,
     active_stream: Arc<RwLock<Arc<ServerStreamHandle>>>,
     last_seen_sec: Arc<AtomicU64>,
-    metrics: Arc<Metrics>,
     cancel: CancellationToken,
 ) {
     let mut buf = [0u8; HEADROOM + MUX_HEADER_LEN + MAX_PACKET_LEN];
@@ -1177,16 +1313,43 @@ async fn server_peer_return_loop(
 
         last_seen_sec.store(now_epoch_secs(), Ordering::Relaxed);
         mux::write_header(&mut buf[HEADROOM..], session_id, FrameKind::Data);
-        let stream = active_stream.read().await.clone();
-        if fec::send_datagram(
-            &stream.sock,
-            stream.fec.as_deref(),
-            &mut buf[..HEADROOM + MUX_HEADER_LEN + size],
-        )
-        .await
-        .is_some()
-        {
-            metrics.add_tx_packets(1);
+
+        let mut stream = active_stream.read().await.clone();
+        let mut sent = false;
+        if stream.is_selectable() {
+            sent = fec::send_datagram(
+                &stream.sock,
+                stream.fec.as_deref(),
+                &mut buf[..HEADROOM + MUX_HEADER_LEN + size],
+            )
+            .await
+            .is_some();
+            if !sent {
+                server_state.remove_stream(stream.id).await;
+            }
+        }
+
+        // Seamless 0 ms server-side failover onto another healthy stream if the current one
+        // is draining or closed before the next client uplink arrives.
+        if !sent && let Some(alt) = server_state.select_fallback_stream(session_id).await {
+            let prev_id = stream.id;
+            stream = alt;
+            *active_stream.write().await = stream.clone();
+            debug!(
+                "Server downlink failover for session {session_id}: stream #{prev_id} -> #{}",
+                stream.id
+            );
+            sent = fec::send_datagram(
+                &stream.sock,
+                stream.fec.as_deref(),
+                &mut buf[..HEADROOM + MUX_HEADER_LEN + size],
+            )
+            .await
+            .is_some();
+        }
+
+        if sent {
+            server_state.metrics.add_tx_packets(1);
         }
     }
 }
@@ -1218,6 +1381,13 @@ mod tests {
         assert_eq!(reg.len(), 2);
 
         // Reap idle after 180s: c1 (last_seen=110) expires at 300, c2 (last_seen=250) survives.
+        // Lock-free read lookup hits the same pinned stream and fails over via AtomicU64 without &mut.
+        assert_eq!(reg.lookup_fast(c1, &remaining, 115), Some((sid1, s1_fo)));
+        let remaining2: Vec<u64> = remaining.iter().copied().filter(|&x| x != s1_fo).collect();
+        let (sid1_fo2, s1_fo2) = reg.lookup_fast(c1, &remaining2, 120).unwrap();
+        assert_eq!(sid1_fo2, sid1);
+        assert_ne!(s1_fo2, s1_fo);
+        assert!(remaining2.contains(&s1_fo2));
         assert_eq!(reg.reap_idle(300, 180), 1);
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.lookup_addr(sid1), None);

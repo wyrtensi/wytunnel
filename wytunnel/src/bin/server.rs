@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use wytunnel::fec::{self, Fec, FecConfig};
-use wytunnel::forward::{self, ForwardOptions, forward};
+use wytunnel::forward::{self, ForwardOptions, InitialHandshakeStatus, forward};
 use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, Metrics};
 use wytunnel::offload;
@@ -300,6 +300,28 @@ async fn main() -> io::Result<()> {
                 debug!("Sent handshake packet to: {}", sock);
             }
 
+            // Consume peer handshake packet BEFORE eBPF offload attaches so SEQ/ACK include it.
+            let mut eff_filter_handshake = filter_handshake;
+            if offload.is_some() && eff_filter_handshake {
+                match forward::consume_initial_handshake(
+                    &sock,
+                    &udp_sock,
+                    handshake_packet.as_deref(),
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
+                        eff_filter_handshake = false;
+                    }
+                    InitialHandshakeStatus::TimedOut => {}
+                    InitialHandshakeStatus::Closed => {
+                        debug!("Client closed before handshake completion: {sock}");
+                        continue;
+                    }
+                }
+            }
+
             let offloaded = offload::register(offload.as_ref(), &mut sock, udp_local, remote_addr);
             let sock = Arc::new(sock);
 
@@ -309,7 +331,7 @@ async fn main() -> io::Result<()> {
             let opts = ForwardOptions {
                 gso,
                 keepalive,
-                filter_handshake,
+                filter_handshake: eff_filter_handshake,
                 expected_handshake: handshake_packet.clone(),
                 metrics: Some(metrics.clone()),
             };

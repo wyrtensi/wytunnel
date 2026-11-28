@@ -4,9 +4,10 @@ use std::fs;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use wytunnel::fec::{self, Fec, FecConfig, HEADROOM};
-use wytunnel::forward::{self, ForwardOptions, forward};
+use wytunnel::forward::{self, ForwardOptions, InitialHandshakeStatus, forward};
 use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, Metrics};
 use wytunnel::offload;
@@ -375,6 +376,27 @@ async fn main() -> io::Result<()> {
                 }
             };
 
+            let mut eff_filter_handshake = filter_handshake;
+            if offload.is_some() && eff_filter_handshake {
+                match forward::consume_initial_handshake(
+                    &sock,
+                    &udp_sock,
+                    handshake_packet.as_deref(),
+                    Duration::from_secs(2),
+                )
+                .await
+                {
+                    InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
+                        eff_filter_handshake = false;
+                    }
+                    InitialHandshakeStatus::TimedOut => {}
+                    InitialHandshakeStatus::Closed => {
+                        debug!("Peer closed before handshake completion: {sock}");
+                        continue;
+                    }
+                }
+            }
+
             // 3) Register flow in eBPF offload map (inherits post-handshake seq/ack)
             let offloaded =
                 offload::register(offload.as_ref(), &mut sock, bind_addr, udp_remote_addr);
@@ -389,7 +411,7 @@ async fn main() -> io::Result<()> {
             let opts = ForwardOptions {
                 gso,
                 keepalive,
-                filter_handshake,
+                filter_handshake: eff_filter_handshake,
                 expected_handshake: handshake_packet.clone(),
                 metrics: Some(metrics.clone()),
             };

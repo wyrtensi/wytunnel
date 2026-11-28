@@ -127,13 +127,27 @@ pub fn select_sticky_stream(client_addr: SocketAddr, healthy_streams: &[u64]) ->
     Some(healthy_streams[(hash as usize) % healthy_streams.len()])
 }
 
+/// Deterministic FNV-1a sticky fallback selector keyed by numeric `session_id` (used on the
+/// server side when failing over downlink packets away from a dead or draining stream).
+pub fn select_sticky_stream_by_id(session_id: u32, healthy_streams: &[u64]) -> Option<u64> {
+    if healthy_streams.is_empty() {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in session_id.to_be_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(healthy_streams[(hash as usize) % healthy_streams.len()])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn roundtrip_data_frame() {
-        let payload = b"awg3-obfuscated-datagram";
+        let payload = b"sample-udp-datagram";
         let buf = encode_with_headroom(6, 0x1234_5678, FrameKind::Data, payload);
         assert_eq!(buf.len(), 6 + MUX_HEADER_LEN + payload.len());
         let decoded = decode(&buf[6..]).expect("valid mux frame");
@@ -186,5 +200,8 @@ mod tests {
         }
         assert!(used.len() >= 8, "expected broad distribution, got {used:?}");
         assert_eq!(select_sticky_stream(addr, &[]), None);
+        let by_id = select_sticky_stream_by_id(42, &streams).unwrap();
+        assert_eq!(select_sticky_stream_by_id(42, &streams), Some(by_id));
+        assert_eq!(select_sticky_stream_by_id(42, &[]), None);
     }
 }
