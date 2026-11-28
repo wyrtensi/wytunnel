@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  WYTUNNEL_REQUIRE_EBPF: 1
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy (with eBPF)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (without eBPF)
+        run: cargo clippy --all-targets -- -D warnings
+        env:
+          CLANG: none
+          WYTUNNEL_REQUIRE_EBPF: 0
+      - name: Unit tests
+        run: cargo test
+      - name: Build debug binaries
+        run: cargo build
+      - name: End-to-end Linux netns (eBPF + FEC + Pool + Rotation + Metrics)
+        run: |
+          if ! sudo modprobe -a cls_bpf act_csum sch_ingress sch_netem; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a cls_bpf act_csum sch_ingress sch_netem
+          fi
+          sudo tests/ebpf.sh target/debug

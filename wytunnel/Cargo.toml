@@ -1,0 +1,45 @@
+[package]
+name = "wytunnel"
+version = "0.1.0"
+edition = "2024"
+authors = ["wyrtensi", "Datong Sun <dndx@idndx.com>"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wyrtensi/wytunnel"
+readme = "../README.md"
+description = """
+High-performance FakeTCP UDP tunnel with eBPF clsact offload, SIMD Reed-Solomon FEC,
+DPI hardening, eBPF-aware keepalive/session recovery, and an optional persistent
+multi-stream tunnel pool with seamless auto-rotation.
+"""
+
+[[bin]]
+name = "wytunnel_client"
+path = "src/bin/client.rs"
+
+[[bin]]
+name = "wytunnel_server"
+path = "src/bin/server.rs"
+
+[features]
+default = ["simd-accel"]
+simd-accel = ["reed-solomon-erasure/simd-accel"]
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["cargo"] }
+socket2 = { version = "0", features = ["all"] }
+wytunnel-faketcp = { path = "../wytunnel-faketcp", version = "0.1.0" }
+tokio-util = "0"
+pretty_env_logger = "0"
+libc = "0.2"
+num_cpus = "1"
+neli = "0"
+nix = { version = "0", features = ["net", "uio", "socket", "resource"] }
+tokio = { workspace = true }
+log = { workspace = true }
+reed-solomon-erasure = "6"
+rand = "0.9"
+
+# The eBPF data path, aya does not support 32-bit x86.
+[target.'cfg(not(target_arch = "x86"))'.dependencies]
+aya = { version = "0.14", default-features = false }
