@@ -1,47 +1,95 @@
 # WyTunnel
 
-**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory FakeTCP UDP tunnel in Rust designed for bridging UDP VPN protocols (such as AmneziaWG 3.1 / WireGuard) across links where raw UDP is throttled or filtered and single-TCP-stream tunnels suffer from Head-of-Line (HoL) blocking.
+**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory FakeTCP UDP tunnel written in Rust, designed for bridging UDP protocols (WireGuard, QUIC, custom UDP encapsulations) across links where raw UDP is throttled or dropped and classic single-TCP-stream tunnels suffer from Head-of-Line (HoL) blocking.
 
 ## Features
 
-- **eBPF `clsact` NIC offload + GSO/GRO batching** (with automatic userspace fallback) and `4 MiB` UDP receive buffers.
-- **SIMD Reed-Solomon FEC** (`--fec K:M`, `x86_64` + `aarch64`) for lossy links.
-- **DPI Hardening:** randomized TCP initial sequence numbers (ISN) by default, optional `--handshake-packet` / `--handshake-packet-data` (Base64) + `--filter-handshake`, and `--fwmark`.
-- **eBPF-aware Keepalive & Session Recovery:** incoming-packet-anchored keepalive probes that read BPF `last_rx_ns` / `rx` counters so active offloaded flows are never torn down as idle, plus generation-tracked sessions.
-- **Optional Persistent Multi-Stream Tunnel Pool (`--pool-size N` / `--pool-mode`):**
-  - Pre-warmed pool of `N` persistent FakeTCP streams (e.g. `10` per node) with staggered startup jitter (`150–300 ms`).
-  - Minimal 6-byte binary client-multiplexing header (`+6 B` vs `+33%` JSON+base64 in FRP) with deterministic sticky client hashing (no per-packet reordering).
-  - Instant `0 ms` stream failover and **seamless scheduled background rotation** (`--pool-rotate-interval`, `--pool-rotate-drain`) so tunnels never live forever and users experience zero interruption.
-- **Lightweight Local JSON Status Endpoint (`--metrics-listen`):** Unix domain socket or loopback HTTP JSON status (`healthyStreams`, `targetStreams`, `poolRttMs`, `activeSessions`, `ebpfMode`, `fecRecovered`, `failoversTotal`, `rotationsTotal`, etc.).
+- **Unified FakeTCP Engine (`oexi` + `sagan` + `b1gbr0` + `mYmNeo`):**
+  - **eBPF `clsact` NIC offload + GSO/GRO batching** (with automatic userspace fallback) and `4 MiB` UDP receive buffers (`oexi/phantun`).
+  - **SIMD Reed-Solomon FEC** (`--fec K:M`, `x86_64` + `aarch64`) for lossy links, zero extra latency when packets arrive intact (`oexi/phantun`).
+  - **DPI Hardening:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), optional post-handshake first-packet payload (`--handshake-packet` / `--handshake-packet-data` + `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
+  - **eBPF-aware Keepalive & Session Lifecycle:** generation-tracked sessions and incoming-packet-anchored keepalive probes that read BPF `last_rx_ns` / `rx` counters so active offloaded connections are never closed as idle (`b1gbr0/phantun` coordinated with `oexi` BPF maps).
+  - **Multi-Client Server Safety:** ephemeral per-client UDP sockets without `SO_REUSEPORT` (`mYmNeo/phantun`), preventing 4-tuple collisions under concurrent client load.
+- **Optional Persistent Multi-Stream Pool (`--pool-size N` / `--pool-mode`):**
+  - Keeps `N` persistent pre-warmed FakeTCP streams open 24/7 (`0` disables pooling and runs classic per-client direct mode; e.g. `10` streams per peer for always-warm bridges).
+  - **Staggered Startup (`--pool-stagger-min-ms` / `--pool-stagger-max-ms`):** opens pool streams with `150–300 ms` random jitter (avoiding SYN-flood bursts), each with its own random TCP ISN and optional handshake packet.
+  - **6-Byte Binary Client Multiplexing (`mux.rs`):** prepends a compact 6-byte header (`client_session_id` + `flags` + `version`) instead of text/base64 framing. Uses **deterministic sticky hashing** (`(client_ip, client_port) -> healthy stream`), never per-packet round-robin, avoiding packet reordering inside inner tunnels.
+  - **Zero-Delay Failover & Seamless Scheduled Rotation:** if any stream drops or misses keepalives, affected clients immediately re-pin onto remaining healthy streams (`0 ms` pause) while a replacement reconnects asynchronously. `--pool-rotate-interval` (default `2700s`) proactively opens a fresh `(N+1)`th stream, migrates new traffic away, drains in-flight return packets for `--pool-rotate-drain` seconds, and closes the oldest stream cleanly so no single flow runs forever.
+  - **Per-Stream FEC:** Reed-Solomon FEC operates cleanly per FakeTCP pool stream because sticky hashing keeps each client's packets ordered within one stream.
+- **Lightweight Local JSON Status Endpoint (`--metrics-listen`):**
+  - Zero-dependency HTTP JSON endpoint over a Unix domain socket (`/run/wytunnel/*.sock`) or loopback TCP (`127.0.0.1:<port>`).
 
 ## Usage
 
-### Persistent Pool Mode (Recommended for Bridged VPN Nodes — 10 Tunnels)
+### 1. Persistent Multi-Stream Pool Mode (Always-Warm Multi-Client Tunnel)
 
-**Node (Server):**
+**Server:**
 ```bash
 wytunnel_server \
   --local 14104 \
-  --remote 127.0.0.1:51890 \
-  --tun pts-4 --tun-local 10.251.4.1 --tun-peer 10.251.4.2 --ipv4-only \
+  --remote 127.0.0.1:51820 \
+  --tun wts-0 --tun-local 10.251.0.1 --tun-peer 10.251.0.2 --ipv4-only \
   --pool-mode \
-  --metrics-listen /run/amnezia-wytunnel/server-route.sock
+  --keepalive-time 25 --keepalive-interval 5 --keepalive-retries 3 \
+  --metrics-listen /run/wytunnel/server-0.sock
 ```
 
-**Bridge (Client):**
+**Client:**
 ```bash
 wytunnel_client \
   --local 0.0.0.0:41004 \
-  --remote <NODE_IP>:14104 \
-  --tun ptc-4 --tun-local 10.250.4.1 --tun-peer 10.250.4.2 --ipv4-only \
+  --remote <SERVER_IP>:14104 \
+  --tun wtc-0 --tun-local 10.250.0.1 --tun-peer 10.250.0.2 --ipv4-only \
   --pool-size 10 --pool-rotate-interval 2700 --pool-rotate-drain 5 \
+  --pool-stagger-min-ms 150 --pool-stagger-max-ms 300 \
   --keepalive-time 25 --keepalive-interval 5 --keepalive-retries 3 \
-  --metrics-listen /run/amnezia-wytunnel/client-route.sock
+  --metrics-listen /run/wytunnel/client-0.sock
 ```
 
-### Classic Direct Mode (Per-Client FakeTCP + eBPF NIC Offload)
+### 2. Classic Direct Mode (Per-Client FakeTCP + eBPF `clsact` Offload)
 
-Omit `--pool-size` (or set `--pool-size 0`) on the client and omit `--pool-mode` on the server.
+Omit `--pool-size` (or pass `--pool-size 0`) on `wytunnel_client` and omit `--pool-mode` on `wytunnel_server` to run classic per-client FakeTCP connections with full in-kernel eBPF `clsact` NIC offload.
+
+### Firewall (`--no-nftables`)
+
+Pass `--no-nftables` if your host manages `ufw`, Docker, or custom `nftables`/`iptables` rules externally, and install explicit MASQUERADE (client WAN) and scoped DNAT/FORWARD (server FakeTCP port from trusted client IPs only) rules around the `--tun` interface.
+
+### Local Metrics JSON (`--metrics-listen`)
+
+`GET /` or `GET /status` returns a single compact JSON document:
+
+```json
+{
+  "version": "0.1.0",
+  "role": "client",
+  "mode": "pool",
+  "uptimeSec": 3600,
+  "activeSessions": 12,
+  "ebpfMode": "userspace_fallback",
+  "fecConfig": null,
+  "healthyStreams": 10,
+  "targetStreams": 10,
+  "drainingStreams": 0,
+  "poolRttMs": 48.20,
+  "rxPackets": 125000,
+  "txPackets": 124500,
+  "fecRecovered": 0,
+  "fecLostGroups": 0,
+  "keepaliveResets": 0,
+  "failoversTotal": 0,
+  "rotationsTotal": 1
+}
+```
+
+## Building
+
+```bash
+# Userspace build (no clang / eBPF toolchain required)
+cargo build --release --no-default-features
+
+# Full build with embedded eBPF clsact offload (Linux with clang + llvm)
+cargo build --release
+```
 
 ## Credits & License
 

@@ -1,6 +1,6 @@
 //! Lightweight local status/metrics endpoint over Unix domain socket or loopback TCP.
 //!
-//! Designed for read-only polling by control planes (e.g. `amnezia-bridge-agent`) with minimal
+//! Designed for read-only polling by local monitoring agents with minimal
 //! memory footprint (< 200 KiB RSS, zero external HTTP crate dependencies).
 
 use crate::fec::FecConfig;
@@ -224,7 +224,7 @@ pub async fn start_server(listen: &str, metrics: Arc<Metrics>) -> io::Result<Met
             let _ = fs::remove_file(&path);
         }
         let listener = UnixListener::bind(&path)?;
-        // Allow read-only containers (e.g. amnezia-bridge-agent) to connect to the status socket.
+        // Allow read-only local monitoring containers to connect to the status socket.
         if let Err(e) = fs::set_permissions(&path, fs::Permissions::from_mode(0o666)) {
             warn!("Unable to chmod metrics socket {}: {}", path.display(), e);
         }

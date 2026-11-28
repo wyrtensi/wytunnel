@@ -1,6 +1,6 @@
-# Phantun
+# WyTunnel
 
-Client/Server crate, see [Phantun Project README.md](https://github.com/dndx/phantun/blob/main/README.md) for more information.
+Client/Server crate — see the main [WyTunnel README.md](https://github.com/wyrtensi/wytunnel/blob/main/README.md) for architecture, multi-stream pooling, and CLI usage.
 
 ## License
 

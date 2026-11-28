@@ -3,7 +3,7 @@
 //! Key guarantees:
 //! - Staggered stream startup (`150..300 ms` jitter by default) to avoid SYN bursts.
 //! - Deterministic sticky client hashing (`(client_ip, client_port) -> healthy stream`),
-//!   preventing per-packet reordering inside WireGuard / AmneziaWG 3.1.
+//!   preventing per-packet reordering inside WireGuard and other UDP tunnels.
 //! - Instant 0 ms failover: when any stream drops or exhausts keepalive probes, pinned clients
 //!   immediately re-hash onto the remaining healthy streams while a replacement stream reconnects
 //!   asynchronously with a fresh ephemeral port and random ISN.
