@@ -1734,7 +1734,6 @@ mod tests {
         let (_sid2, _) = reg.resolve_or_assign(c2, dst, &remaining, 250).unwrap();
         assert_eq!(reg.len(), 2);
 
-        // Reap idle after 180s: c1 (last_seen=110) expires at 300, c2 (last_seen=250) survives.
         // Lock-free read lookup hits the same pinned stream and fails over via AtomicU64 without &mut.
         assert_eq!(reg.lookup_fast(c1, &remaining, 115), Some((sid1, s1_fo)));
         let remaining2: Vec<u64> = remaining.iter().copied().filter(|&x| x != s1_fo).collect();
@@ -1742,7 +1741,9 @@ mod tests {
         assert_eq!(sid1_fo2, sid1);
         assert_ne!(s1_fo2, s1_fo);
         assert!(remaining2.contains(&s1_fo2));
-        assert_eq!(reg.reap_idle(300, 180), 1);
+        // Reap idle after 180s: c1 (last_seen=120) stays alive at 300 and expires at 301; c2 (last_seen=250) survives.
+        assert_eq!(reg.reap_idle(300, 180), 0);
+        assert_eq!(reg.reap_idle(301, 180), 1);
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.lookup_addr(sid1), None);
     }

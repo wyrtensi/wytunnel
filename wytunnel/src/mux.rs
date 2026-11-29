@@ -113,6 +113,17 @@ pub fn decode_timestamp_us(payload: &[u8]) -> Option<u64> {
     decode_u64(payload)
 }
 
+/// Murmur3 64-bit finalizer (avalanche mixer) so FNV-1a low bits do not exhibit parity bias
+/// when client IP octets and source ports are correlated.
+#[inline]
+fn finalize_hash(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
 /// Deterministic FNV-1a sticky hash selecting one stream ID from `healthy_streams` for a client
 /// UDP endpoint. Avoids per-packet striping (which causes reordering and hurts inner TCP).
 pub fn select_sticky_stream(client_addr: SocketAddr, healthy_streams: &[u64]) -> Option<u64> {
@@ -136,7 +147,8 @@ pub fn select_sticky_stream(client_addr: SocketAddr, healthy_streams: &[u64]) ->
             feed(&mut hash, &v6.port().to_be_bytes());
         }
     }
-    Some(healthy_streams[(hash as usize) % healthy_streams.len()])
+    let mixed = finalize_hash(hash);
+    Some(healthy_streams[(mixed as usize) % healthy_streams.len()])
 }
 
 /// Deterministic FNV-1a sticky fallback selector keyed by numeric `session_id` (used on the
@@ -150,7 +162,8 @@ pub fn select_sticky_stream_by_id(session_id: u32, healthy_streams: &[u64]) -> O
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(healthy_streams[(hash as usize) % healthy_streams.len()])
+    let mixed = finalize_hash(hash);
+    Some(healthy_streams[(mixed as usize) % healthy_streams.len()])
 }
 
 #[cfg(test)]
