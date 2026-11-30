@@ -1,5 +1,6 @@
 use super::netlink::{self, Direction, FilterId, LOOPBACK_IFINDEX, Netlink};
 use crate::fec::Fec;
+use crate::utils::cgroup_memory_limit;
 use aya::maps::RingBuf;
 use aya::maps::{HashMap as BpfHashMap, MapData};
 use aya::programs::SchedClassifier;
@@ -74,10 +75,6 @@ const RECORD_HEADER_LEN: usize = 16;
 const RECORD_SENT_DATA: u32 = 0;
 const RECORD_RECEIVED_DATA: u32 = 1;
 const RECORD_RECEIVED_PARITY: u32 = 2;
-/// The size of the ring buffer for records, when FEC is enabled. Each record takes about 1.5 KiB,
-/// so it holds about 150 ms at 1.5 Gbit/s. When it is full, packets take the path through Phantun,
-/// out of order with the others.
-const RECORDS_SIZE: u32 = 32 * 1024 * 1024;
 
 const _: () = assert!(size_of::<Tuple>() == 40);
 const _: () = assert!(size_of::<Conversion>() == 104);
@@ -257,7 +254,7 @@ impl Offload {
         // a power of two and a multiple of the page size
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u32;
         let records_size = if fec {
-            RECORDS_SIZE.max(page_size)
+            super::records_size(cgroup_memory_limit()).max(page_size)
         } else {
             page_size
         };

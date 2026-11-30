@@ -152,6 +152,28 @@ impl Tun {
             .collect()
     }
 
+    /// Two connected queues: what is written to one is read from the other, packet by packet.
+    /// Needs no Tun interface, and so no privileges.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn test_pair(offload: bool) -> io::Result<(Tun, Tun)> {
+        let mut fds = [0; 2];
+        let kind = libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        if unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [a, b] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+        let tun = |fd| -> io::Result<Tun> {
+            Ok(Tun {
+                #[allow(deprecated)]
+                fd: AsyncFd::new(fd)?,
+                name: "test".to_string(),
+                vnet_hdr: offload,
+                gro: offload,
+            })
+        };
+        Ok((tun(a)?, tun(b)?))
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

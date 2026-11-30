@@ -1,25 +1,21 @@
 use clap::{Arg, ArgAction, Command, crate_version, value_parser};
-use log::{debug, error, info, warn};
+use log::info;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use wytunnel::fec::{self, Fec, FecConfig, HEADROOM};
-use wytunnel::forward::{self, ForwardOptions, InitialHandshakeStatus, forward};
-use wytunnel::handshake::{self, HandshakeConfig, PeerRole};
+use wytunnel::direct::DirectClient;
+use wytunnel::fec::{self, FecConfig};
+use wytunnel::forward;
+use wytunnel::handshake::{self, HandshakeConfig};
 use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ClientPoolConfig};
-use wytunnel::session::Connections;
-use wytunnel::utils::{
-    assign_address, connect_udp_marked, new_udp_listener, raise_fd_limit, shutdown_signal,
-    udp_recv_pktinfo,
-};
-use wytunnel_faketcp::packet::MAX_PACKET_LEN;
+use wytunnel::utils::{assign_address, new_udp_listener, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
-use wytunnel_faketcp::{Merge, Socket, Stack};
+use wytunnel_faketcp::{Merge, Stack};
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
@@ -239,9 +235,10 @@ async fn main() -> io::Result<()> {
         None => None,
     };
 
-    let udp_sock = Arc::new(new_udp_listener(local_addr, !pool_enabled, fwmark)?);
+    let udp_sock = new_udp_listener(local_addr, !pool_enabled, fwmark)?;
     let merge = if gro { Merge::Always } else { Merge::Never };
-    let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+    let stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+    metrics.set_stack_stats(stack.stats());
 
     let shutdown = CancellationToken::new();
 
@@ -249,7 +246,7 @@ async fn main() -> io::Result<()> {
         let pool_shutdown = shutdown.clone();
         let mut pool_task = tokio::spawn(pool::run_client_pool(
             stack,
-            udp_sock,
+            Arc::new(udp_sock),
             remote_addr,
             pool_cfg,
             metrics,
@@ -268,163 +265,24 @@ async fn main() -> io::Result<()> {
 
     // Classic per-client direct mode (with generation-tracked Sessions, random ISN,
     // handshake packet, eBPF-aware keepalive, SIMD FEC, and eBPF clsact offload).
-    type ClientSessionPayload = (Arc<Socket>, Option<Arc<Fec>>);
-    let connections: Arc<Connections<ClientSessionPayload>> = Arc::new(Connections::new());
-    let main_offload = offload.clone();
+    let client = DirectClient {
+        stack,
+        udp_sock,
+        local_port: local_addr.port(),
+        remote_addr,
+        tun_peer_ip,
+        offload: offload.clone(),
+        handshake: handshake_cfg,
+        fec: fec_config,
+        gro,
+        gso,
+        keepalive,
+        fwmark,
+        metrics,
+    };
     let main_loop = tokio::spawn(async move {
-        let offload = main_offload;
-        let mut buf_r = [0u8; HEADROOM + MAX_PACKET_LEN];
-
-        loop {
-            let (size, udp_remote_addr, udp_local_addr) =
-                match udp_recv_pktinfo(&udp_sock, &mut buf_r[HEADROOM..]).await {
-                    Ok(pkt) => pkt,
-                    Err(e) => {
-                        warn!("UDP listener recv error: {e}");
-                        continue;
-                    }
-                };
-
-            if let Some(session) = connections.get(&udp_remote_addr).await {
-                let (ref sock, ref fec) = *session.payload();
-                if fec::send_datagram(sock, fec.as_deref(), &mut buf_r[..HEADROOM + size])
-                    .await
-                    .is_none()
-                {
-                    connections.finish(&session).await;
-                } else {
-                    metrics.add_tx_packets(1);
-                }
-                continue;
-            }
-
-            info!("New UDP client from {}", udp_remote_addr);
-            let merges = gro
-                && !offload::may_convert(
-                    offload.as_ref(),
-                    udp_remote_addr,
-                    tun_peer_ip,
-                    remote_addr.ip(),
-                );
-            let Some(mut sock) = stack.connect_merging(remote_addr, merges).await else {
-                error!("Unable to connect to remote {}", remote_addr);
-                continue;
-            };
-
-            // Strict handshake ordering (sagan × oexi):
-            // 1) 3-way random-ISN FakeTCP handshake (completed above)
-            // 2) Optional handshake packet in userspace BEFORE eBPF offload and FEC
-            if let Some(ref p) = handshake_cfg.spec.build_outgoing(PeerRole::Client) {
-                if sock.send(p).await.is_none() {
-                    error!("Failed to send handshake packet to remote, closing connection");
-                    continue;
-                }
-                debug!(
-                    "Sent {} handshake packet ({} bytes) to: {}",
-                    handshake_cfg.spec.mode_name(),
-                    p.len(),
-                    sock
-                );
-            }
-
-            let fec = fec_config.map(|c| Arc::new(Fec::new(c, sock.to_string())));
-
-            if fec::send_datagram(&sock, fec.as_deref(), &mut buf_r[..HEADROOM + size])
-                .await
-                .is_none()
-            {
-                continue;
-            }
-            metrics.add_tx_packets(1);
-
-            let bind_addr = match (udp_remote_addr, udp_local_addr) {
-                (SocketAddr::V4(_), IpAddr::V4(udp_local_ipv4)) => {
-                    SocketAddr::V4(SocketAddrV4::new(udp_local_ipv4, local_addr.port()))
-                }
-                (SocketAddr::V6(udp_remote_addr), IpAddr::V6(udp_local_ipv6)) => {
-                    SocketAddr::V6(SocketAddrV6::new(
-                        udp_local_ipv6,
-                        local_addr.port(),
-                        udp_remote_addr.flowinfo(),
-                        udp_remote_addr.scope_id(),
-                    ))
-                }
-                (_, _) => {
-                    warn!(
-                        "Unexpected family combination for udp_remote_addr={udp_remote_addr} and udp_local_addr={udp_local_addr}; skipping packet"
-                    );
-                    continue;
-                }
-            };
-
-            let udp_sock = match connect_udp_marked(bind_addr, udp_remote_addr, true, fwmark).await
-            {
-                Ok(sock) => Arc::new(sock),
-                Err(e) => {
-                    error!(
-                        "Unable to connect UDP socket to {}: {}, closing connection",
-                        udp_remote_addr, e
-                    );
-                    continue;
-                }
-            };
-
-            let handshake_matcher = handshake_cfg.matcher(PeerRole::Client);
-            let mut eff_filter_handshake = handshake_cfg.filter_handshake;
-            let mut allow_offload = offload.is_some();
-            if offload.is_some() && eff_filter_handshake {
-                match forward::consume_initial_handshake(
-                    &sock,
-                    &udp_sock,
-                    fec.as_deref(),
-                    handshake_matcher.as_ref(),
-                    Duration::from_secs(2),
-                )
-                .await
-                {
-                    InitialHandshakeStatus::Consumed | InitialHandshakeStatus::PassThrough => {
-                        eff_filter_handshake = false;
-                    }
-                    InitialHandshakeStatus::TimedOut => {
-                        debug!(
-                            "Timed out waiting for peer handshake on {sock}; keeping userspace path so filter_handshake stays active"
-                        );
-                        allow_offload = false;
-                    }
-                    InitialHandshakeStatus::Closed => {
-                        debug!("Peer closed before handshake completion: {sock}");
-                        continue;
-                    }
-                }
-            }
-
-            // 3) Register flow in eBPF offload map (inherits post-handshake seq/ack)
-            let offloaded = if allow_offload {
-                offload::register(offload.as_ref(), &mut sock, bind_addr, udp_remote_addr)
-            } else {
-                None
-            };
-            let sock = Arc::new(sock);
-            offload::start_connection(offloaded.as_ref(), &sock, fec.as_ref(), &udp_sock);
-
-            let session = connections
-                .register(udp_remote_addr, (sock.clone(), fec.clone()))
-                .await;
-
-            let connections = connections.clone();
-            let opts = ForwardOptions {
-                gso,
-                keepalive,
-                filter_handshake: eff_filter_handshake,
-                handshake_matcher,
-                metrics: Some(metrics.clone()),
-            };
-            tokio::spawn(async move {
-                forward(sock, udp_sock, udp_remote_addr, fec, offloaded, opts).await;
-                connections.finish(&session).await;
-                debug!("Removed fake TCP session from connections table");
-            });
-        }
+        client.run().await;
+        Ok(())
     });
 
     let result = tokio::select! {

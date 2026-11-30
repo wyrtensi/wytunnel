@@ -10,13 +10,14 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+use wytunnel_faketcp::StackStats;
 
 const MAX_METRICS_CONCURRENT_CONNS: usize = 16;
 const METRICS_CONN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -42,6 +43,12 @@ pub struct Metrics {
     keepalive_resets: AtomicU64,
     failovers_total: AtomicU64,
     rotations_total: AtomicU64,
+    provisional_streams: AtomicUsize,
+    unreplied_sessions: AtomicUsize,
+    sessions_evicted_unreplied: AtomicU64,
+    sessions_evicted_replied: AtomicU64,
+    sessions_rejected: AtomicU64,
+    stack: OnceLock<Arc<StackStats>>,
 }
 
 impl Metrics {
@@ -70,7 +77,39 @@ impl Metrics {
             keepalive_resets: AtomicU64::new(0),
             failovers_total: AtomicU64::new(0),
             rotations_total: AtomicU64::new(0),
+            provisional_streams: AtomicUsize::new(0),
+            unreplied_sessions: AtomicUsize::new(0),
+            sessions_evicted_unreplied: AtomicU64::new(0),
+            sessions_evicted_replied: AtomicU64::new(0),
+            sessions_rejected: AtomicU64::new(0),
+            stack: OnceLock::new(),
         })
+    }
+
+    /// Includes what `stack` drops in the status.
+    pub fn set_stack_stats(&self, stack: Arc<StackStats>) {
+        let _ = self.stack.set(stack);
+    }
+
+    /// Streams on a pool server whose pool is not known yet.
+    pub fn set_provisional_streams(&self, count: usize) {
+        self.provisional_streams.store(count, Ordering::Relaxed);
+    }
+
+    /// Pool sessions without a reply yet, and all those closed or refused for lack of room.
+    pub fn set_session_pressure(
+        &self,
+        unreplied: usize,
+        evicted_unreplied: u64,
+        evicted_replied: u64,
+        rejected: u64,
+    ) {
+        self.unreplied_sessions.store(unreplied, Ordering::Relaxed);
+        self.sessions_evicted_unreplied
+            .store(evicted_unreplied, Ordering::Relaxed);
+        self.sessions_evicted_replied
+            .store(evicted_replied, Ordering::Relaxed);
+        self.sessions_rejected.store(rejected, Ordering::Relaxed);
     }
 
     pub fn set_active_sessions(&self, count: usize) {
@@ -161,6 +200,17 @@ impl Metrics {
         let keepalive_resets = self.keepalive_resets.load(Ordering::Relaxed);
         let failovers_total = self.failovers_total.load(Ordering::Relaxed);
         let rotations_total = self.rotations_total.load(Ordering::Relaxed);
+        let provisional_streams = self.provisional_streams.load(Ordering::Relaxed);
+        let unreplied_sessions = self.unreplied_sessions.load(Ordering::Relaxed);
+        let sessions_evicted_unreplied = self.sessions_evicted_unreplied.load(Ordering::Relaxed);
+        let sessions_evicted_replied = self.sessions_evicted_replied.load(Ordering::Relaxed);
+        let sessions_rejected = self.sessions_rejected.load(Ordering::Relaxed);
+        let (rx_queue_drops, half_open_drops) = self.stack.get().map_or((0, 0), |s| {
+            (
+                s.rx_queue_drops.load(Ordering::Relaxed),
+                s.half_open_drops.load(Ordering::Relaxed),
+            )
+        });
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -173,7 +223,13 @@ impl Metrics {
                 "\"rxPackets\":{rx_packets},\"txPackets\":{tx_packets},",
                 "\"fecRecovered\":{fec_recovered},\"fecLostGroups\":{fec_lost_groups},",
                 "\"keepaliveResets\":{keepalive_resets},\"failoversTotal\":{failovers_total},",
-                "\"rotationsTotal\":{rotations_total}}}"
+                "\"rotationsTotal\":{rotations_total},",
+                "\"provisionalStreams\":{provisional_streams},",
+                "\"unrepliedSessions\":{unreplied_sessions},",
+                "\"sessionsEvictedUnreplied\":{sessions_evicted_unreplied},",
+                "\"sessionsEvictedReplied\":{sessions_evicted_replied},",
+                "\"sessionsRejected\":{sessions_rejected},",
+                "\"rxQueueDrops\":{rx_queue_drops},\"halfOpenDrops\":{half_open_drops}}}"
             ),
             version = version,
             role = self.role,
@@ -193,6 +249,13 @@ impl Metrics {
             keepalive_resets = keepalive_resets,
             failovers_total = failovers_total,
             rotations_total = rotations_total,
+            provisional_streams = provisional_streams,
+            unreplied_sessions = unreplied_sessions,
+            sessions_evicted_unreplied = sessions_evicted_unreplied,
+            sessions_evicted_replied = sessions_evicted_replied,
+            sessions_rejected = sessions_rejected,
+            rx_queue_drops = rx_queue_drops,
+            half_open_drops = half_open_drops,
         )
     }
 }

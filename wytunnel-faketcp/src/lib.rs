@@ -48,16 +48,15 @@ use log::{error, info, trace, warn};
 use packet::*;
 use pnet::packet::{Packet, tcp};
 use rand::prelude::*;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::io::IoSlice;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
-use tokio::sync::broadcast;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time;
 use tun::*;
 
@@ -66,6 +65,11 @@ const TIMEOUT: time::Duration = time::Duration::from_secs(1);
 /// How many times the handshake sends its SYN or SYN + ACK before giving up
 const RETRIES: usize = 6;
 const MPMC_BUFFER_LEN: usize = 512;
+/// The most bytes waiting in the queue of one connection. [`MPMC_BUFFER_LEN`] packets merged by
+/// GRO would be 32 MiB.
+const MAX_QUEUED_BYTES_PER_SOCKET: usize = 2 * 1024 * 1024;
+/// The most bytes waiting in the queues of all connections of a [`Stack`]
+const MAX_QUEUED_BYTES: usize = 8 * 1024 * 1024;
 const MPSC_BUFFER_LEN: usize = 128;
 /// Size of the buffers that the reader tasks read packets into, one after the other, so that a
 /// buffer only has to be allocated every few packets. The packets keep their buffer alive until
@@ -89,7 +93,11 @@ pub const MERGE_WINDOW: u16 = 64240;
 /// Window advertised solely by FakeTCP keepalive probes so peers can still respond after tail
 /// packet loss/reordering, while remaining valid scaled receive window bytes (~1 GiB).
 pub const KEEPALIVE_WINDOW: u16 = 0xfffe;
+/// The most incomplete connections. The oldest one makes room for a new one, as refusing those
+/// would let a few SYNs that nobody answers keep out everyone.
 const MAX_HALF_OPEN: usize = 256;
+/// The most tasks of incomplete connections, including those that made room and are about to end
+const MAX_HALF_OPEN_TASKS: usize = 2 * MAX_HALF_OPEN;
 const KEEPALIVE_REPLY_COOLDOWN: time::Duration = time::Duration::from_millis(200);
 
 #[derive(Hash, Eq, PartialEq, Clone, Debug)]
@@ -107,22 +115,151 @@ impl AddrTuple {
     }
 }
 
+/// What a [`Stack`] had to drop
+#[derive(Default)]
+pub struct StackStats {
+    /// Packets that did not fit in the queue of their connection
+    pub rx_queue_drops: AtomicU64,
+    /// Incomplete connections closed or refused because there were too many
+    pub half_open_drops: AtomicU64,
+}
+
+/// The bytes waiting in the queue of a connection, and in those of its whole [`Stack`]
+struct QueueBytes {
+    queued: AtomicUsize,
+    total: Arc<AtomicUsize>,
+}
+
+impl QueueBytes {
+    /// Counts `bytes` until the charge is dropped. `None` if they do not fit, but an empty queue
+    /// always takes a packet, so that those of other connections cannot block this one.
+    fn charge(self: &Arc<Self>, bytes: usize) -> Option<Charge> {
+        let queued = self.queued.fetch_add(bytes, Ordering::Relaxed);
+        let total = self.total.fetch_add(bytes, Ordering::Relaxed);
+        let charge = Charge {
+            queue: self.clone(),
+            bytes,
+        };
+        let fits =
+            queued + bytes <= MAX_QUEUED_BYTES_PER_SOCKET && total + bytes <= MAX_QUEUED_BYTES;
+        (queued == 0 || fits).then_some(charge)
+    }
+}
+
+struct Charge {
+    queue: Arc<QueueBytes>,
+    bytes: usize,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.queue.queued.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.queue.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// The sending side of the queue of a connection
+#[derive(Clone)]
+struct Incoming {
+    tx: flume::Sender<Received>,
+    bytes: Arc<QueueBytes>,
+}
+
+enum PushError {
+    Full,
+    Disconnected,
+}
+
+impl Incoming {
+    /// Queues `packet`. Only those with a payload count towards the limits in bytes, so that a
+    /// backlog of data does not keep out an RST or a keepalive.
+    fn push(
+        &self,
+        packet: &Bytes,
+        segment_len: Option<usize>,
+        has_payload: bool,
+    ) -> Result<(), PushError> {
+        // Before the limits: a new connection may already use the same addresses.
+        if self.tx.is_disconnected() {
+            return Err(PushError::Disconnected);
+        }
+        let charge = if has_payload {
+            Some(self.bytes.charge(packet.len()).ok_or(PushError::Full)?)
+        } else {
+            None
+        };
+        let received = Received {
+            packet: packet.clone(),
+            segment_len,
+            _charge: charge,
+        };
+        self.tx.try_send(received).map_err(|e| match e {
+            flume::TrySendError::Full(_) => PushError::Full,
+            flume::TrySendError::Disconnected(_) => PushError::Disconnected,
+        })
+    }
+}
+
 struct Shared {
-    tuples: RwLock<HashMap<AddrTuple, flume::Sender<Received>>>,
+    tuples: RwLock<HashMap<AddrTuple, Incoming>>,
+    queued_bytes: Arc<AtomicUsize>,
+    stats: Arc<StackStats>,
     listening: RwLock<HashSet<u16>>,
     tun: Vec<Arc<Tun>>,
     ready: mpsc::Sender<Socket>,
     tuples_purge: broadcast::Sender<AddrTuple>,
-    half_open: Arc<AtomicUsize>,
+    half_open: Arc<Mutex<HalfOpen>>,
     merge: Merge,
     legacy_seq: bool,
 }
 
-struct HalfOpenGuard(Arc<AtomicUsize>);
+#[derive(Default)]
+struct HalfOpen {
+    next_id: u64,
+    /// The incomplete connections, oldest first, with what tells them to make room
+    connections: BTreeMap<u64, Arc<Notify>>,
+    tasks: usize,
+}
+
+impl HalfOpen {
+    /// Makes room for another incomplete connection, if needed. `None` if too many of those told
+    /// to make room are still there.
+    fn admit(this: &Arc<Mutex<HalfOpen>>, stats: &StackStats) -> Option<HalfOpenGuard> {
+        let mut half_open = this.lock().unwrap();
+        if half_open.connections.len() >= MAX_HALF_OPEN {
+            stats.half_open_drops.fetch_add(1, Ordering::Relaxed);
+            if half_open.tasks >= MAX_HALF_OPEN_TASKS {
+                return None;
+            }
+            if let Some((_, evicted)) = half_open.connections.pop_first() {
+                evicted.notify_one();
+            }
+        }
+        let id = half_open.next_id;
+        half_open.next_id += 1;
+        half_open.tasks += 1;
+        let evicted = Arc::new(Notify::new());
+        half_open.connections.insert(id, evicted.clone());
+        Some(HalfOpenGuard {
+            half_open: this.clone(),
+            id,
+            evicted,
+        })
+    }
+}
+
+/// The place of an incomplete connection, until it is dropped
+struct HalfOpenGuard {
+    half_open: Arc<Mutex<HalfOpen>>,
+    id: u64,
+    evicted: Arc<Notify>,
+}
 
 impl Drop for HalfOpenGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let mut half_open = self.half_open.lock().unwrap();
+        half_open.connections.remove(&self.id);
+        half_open.tasks -= 1;
     }
 }
 
@@ -139,11 +276,12 @@ pub enum Merge {
 }
 
 /// A packet read from the Tun interface for a connection
-#[derive(Clone)]
 struct Received {
     packet: Bytes,
     /// The length of the payload of each segment, but the last, if the kernel merged several
     segment_len: Option<usize>,
+    /// Ends when the packet leaves the queue and is dropped
+    _charge: Option<Charge>,
 }
 
 /// Datagrams received at once, one after the other, see [`Socket::recv_batch`]
@@ -273,8 +411,15 @@ impl Socket {
         ack: Option<u32>,
         merges: bool,
         peer_merges: bool,
-    ) -> (Socket, flume::Sender<Received>) {
+    ) -> (Socket, Incoming) {
         let (incoming_tx, incoming_rx) = flume::bounded(MPMC_BUFFER_LEN);
+        let incoming = Incoming {
+            tx: incoming_tx,
+            bytes: Arc::new(QueueBytes {
+                queued: AtomicUsize::new(0),
+                total: shared.queued_bytes.clone(),
+            }),
+        };
         let initial_seq = if shared.legacy_seq {
             0
         } else {
@@ -301,7 +446,7 @@ impl Socket {
                 }),
                 state: State::Idle,
             },
-            incoming_tx,
+            incoming,
         )
     }
 
@@ -657,8 +802,7 @@ impl Socket {
         }
     }
 
-    async fn accept(mut self) {
-        let half_open_guard = HalfOpenGuard(self.shared.half_open.clone());
+    async fn accept(mut self, half_open_guard: HalfOpenGuard) {
         // The SYN + ACK is sent again when the client repeats its SYN, as it did not get the SYN +
         // ACK then, or when nothing arrives in time
         for _ in 0..RETRIES {
@@ -673,8 +817,16 @@ impl Socket {
 
             let deadline = time::Instant::now() + TIMEOUT;
             loop {
-                let Ok(received) = time::timeout_at(deadline, self.incoming.recv_async()).await
-                else {
+                // An ACK that already arrived completes the connection before it can be closed
+                let received = tokio::select! {
+                    biased;
+                    received = time::timeout_at(deadline, self.incoming.recv_async()) => received,
+                    _ = half_open_guard.evicted.notified() => {
+                        info!("Closing the incomplete connection from {} for another", self.remote_addr);
+                        return;
+                    }
+                };
+                let Ok(received) = received else {
                     info!("Waiting for client ACK timed out");
                     break;
                 };
@@ -831,6 +983,8 @@ impl Drop for Socket {
         let tuple = AddrTuple::new(self.local_addr, self.remote_addr);
         // dissociates ourself from the dispatch map
         assert!(self.shared.tuples.write().unwrap().remove(&tuple).is_some());
+        // The caches of the reader tasks may keep the queue itself alive for longer
+        drop(self.incoming.drain());
         // purge cache, which fails if no reader task is left, e.g. when shutting down
         let _ = self.shared.tuples_purge.send(tuple);
 
@@ -899,7 +1053,9 @@ impl Stack {
             listening: RwLock::new(HashSet::new()),
             ready: ready_tx,
             tuples_purge: tuples_purge_tx.clone(),
-            half_open: Arc::new(AtomicUsize::new(0)),
+            half_open: Arc::default(),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
+            stats: Arc::new(StackStats::default()),
             merge,
             legacy_seq,
         });
@@ -920,6 +1076,11 @@ impl Stack {
         }
     }
 
+    /// What this stack had to drop, which keeps counting
+    pub fn stats(&self) -> Arc<StackStats> {
+        self.shared.stats.clone()
+    }
+
     /// Listens for incoming connections on the given `port`.
     pub fn listen(&mut self, port: u16) {
         assert!(self.shared.listening.write().unwrap().insert(port));
@@ -932,14 +1093,14 @@ impl Stack {
 
     /// Connects to the remote end. `None` returned means
     /// the connection attempt failed.
-    pub async fn connect(&mut self, addr: SocketAddr) -> Option<Socket> {
+    pub async fn connect(&self, addr: SocketAddr) -> Option<Socket> {
         self.connect_merging(addr, self.shared.merge == Merge::Always)
             .await
     }
 
     /// Like [`Stack::connect`], but `merges` says whether the other end is told that this end
     /// takes packets merged by GRO, rather than the `merge` of [`Stack::new`]
-    pub async fn connect_merging(&mut self, addr: SocketAddr, merges: bool) -> Option<Socket> {
+    pub async fn connect_merging(&self, addr: SocketAddr, merges: bool) -> Option<Socket> {
         const EPHEMERAL_START: u16 = 32768;
         const EPHEMERAL_END: u16 = 60999;
         const EPHEMERAL_LEN: u16 = EPHEMERAL_END - EPHEMERAL_START + 1;
@@ -998,7 +1159,7 @@ impl Stack {
         shared: Arc<Shared>,
         mut tuples_purge: broadcast::Receiver<AddrTuple>,
     ) {
-        let mut tuples: HashMap<AddrTuple, flume::Sender<Received>> = HashMap::new();
+        let mut tuples: HashMap<AddrTuple, Incoming> = HashMap::new();
         let mut read_buf = BytesMut::new();
         let vnet_hdr_len = if tun.vnet_hdr() { VNET_HDR_LEN } else { 0 };
         // packets merged by GRO are up to the largest IP packet; non-GRO must still hold mux + FEC + headers
@@ -1032,10 +1193,6 @@ impl Stack {
                         .then(|| VnetHdr::read(&buf.split_to(vnet_hdr_len)).tcp_segment_len())
                         .flatten();
                     let buf = buf.freeze();
-                    let received = Received {
-                        packet: buf.clone(),
-                        segment_len,
-                    };
 
                     match parse_ip_packet(&buf) {
                         Some((ip_packet, tcp_packet)) => {
@@ -1044,14 +1201,16 @@ impl Stack {
                             let remote_addr = SocketAddr::new(ip_packet.get_source(), tcp_packet.get_source());
 
                             let tuple = AddrTuple::new(local_addr, remote_addr);
+                            let has_payload = !tcp_packet.payload().is_empty();
                             if let Some(c) = tuples.get(&tuple) {
-                                match c.try_send(received.clone()) {
+                                match c.push(&buf, segment_len, has_payload) {
                                     Ok(()) => continue,
-                                    Err(flume::TrySendError::Full(_)) => {
+                                    Err(PushError::Full) => {
+                                        shared.stats.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
                                         trace!("Queue full for {:?}, dropping incoming packet", tuple);
                                         continue;
                                     }
-                                    Err(flume::TrySendError::Disconnected(_)) => {
+                                    Err(PushError::Disconnected) => {
                                         // The connection is closed but its purge has not been seen yet, and a
                                         // new connection may already use the same tuple, so fall through to
                                         // the slow path below
@@ -1070,7 +1229,8 @@ impl Stack {
                             if let Some(c) = sender {
                                 trace!("Storing connection information into local tuples");
                                 tuples.insert(tuple, c.clone());
-                                if let Err(flume::TrySendError::Full(_)) = c.try_send(received) {
+                                if let Err(PushError::Full) = c.push(&buf, segment_len, has_payload) {
+                                    shared.stats.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
                                     trace!("Queue full while dispatching, dropping packet");
                                 }
                                 continue;
@@ -1097,13 +1257,7 @@ impl Stack {
                                             trace!("Duplicate SYN for {:?}, ignoring", tuple);
                                         }
                                         Entry::Vacant(entry) => {
-                                            if shared.half_open.load(Ordering::Relaxed) >= MAX_HALF_OPEN {
-                                                warn!(
-                                                    "Half-open FakeTCP connection cap ({}) reached; dropping SYN from {}",
-                                                    MAX_HALF_OPEN, remote_addr
-                                                );
-                                            } else {
-                                                shared.half_open.fetch_add(1, Ordering::Relaxed);
+                                            if let Some(guard) = HalfOpen::admit(&shared.half_open, &shared.stats) {
                                                 let (sock, incoming) = Socket::new(
                                                     shared.clone(),
                                                     tun.clone(),
@@ -1118,7 +1272,9 @@ impl Stack {
                                                     peer_merges,
                                                 );
                                                 entry.insert(incoming);
-                                                tokio::spawn(sock.accept());
+                                                tokio::spawn(sock.accept(guard));
+                                            } else {
+                                                trace!("Too many incomplete connections, dropping SYN from {}", remote_addr);
                                             }
                                         }
                                     }
@@ -1193,6 +1349,199 @@ mod tests {
             rest = &rest[n..];
         }
         runs
+    }
+
+    const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+    /// A connected client and server socket, and the stacks that keep them going
+    async fn connected(offload: bool) -> (Stack, Stack, Socket, Socket) {
+        let merge = if offload { Merge::Always } else { Merge::Never };
+        let (a, b) = Tun::test_pair(offload).unwrap();
+        let client = Stack::new(vec![a], CLIENT_IP, None, merge);
+        let mut server = Stack::new(vec![b], SERVER_IP, None, merge);
+        server.listen(9000);
+        let addr = SocketAddr::new(SERVER_IP.into(), 9000);
+        let c = client.connect(addr).await.expect("connect");
+        c.send(b"first").await.unwrap();
+        let s = time::timeout(time::Duration::from_secs(5), server.accept())
+            .await
+            .expect("accept");
+        (client, server, c, s)
+    }
+
+    const SPOOFED_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 99);
+
+    /// A client and a server stack, and the end of the link at the server to write packets to.
+    /// What the server sends to [`SPOOFED_IP`] is lost, as with the answers to spoofed packets.
+    fn spoofable() -> (Stack, Stack, Arc<Tun>) {
+        let (client_tun, client_end) = Tun::test_pair(false).unwrap();
+        let (server_tun, server_end) = Tun::test_pair(false).unwrap();
+        let (client_end, server_end) = (Arc::new(client_end), Arc::new(server_end));
+        for (from, to) in [(&client_end, &server_end), (&server_end, &client_end)] {
+            let (from, to) = (from.clone(), to.clone());
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while let Ok(n) = from.recv(&mut buf).await {
+                    if buf[16..20] != SPOOFED_IP.octets() {
+                        let _ = to.send(&buf[..n]).await;
+                    }
+                }
+            });
+        }
+        let client = Stack::new(vec![client_tun], CLIENT_IP, None, Merge::Never);
+        let mut server = Stack::new(vec![server_tun], SERVER_IP, None, Merge::Never);
+        server.listen(9000);
+        (client, server, server_end)
+    }
+
+    async fn spoof_syn(link: &Tun, port: u16) {
+        let from = SocketAddr::new(SPOOFED_IP.into(), port);
+        let to = SocketAddr::new(SERVER_IP.into(), 9000);
+        let syn = build_tcp_packet(from, to, 1, 0, tcp::TcpFlags::SYN, None);
+        link.send(&syn).await.unwrap();
+    }
+
+    #[test]
+    fn half_open_connections_and_their_tasks_are_limited() {
+        let half_open = Arc::default();
+        let stats = StackStats::default();
+        let admit = || HalfOpen::admit(&half_open, &stats);
+        let mut guards: Vec<_> = (0..MAX_HALF_OPEN_TASKS).map(|_| admit().unwrap()).collect();
+        assert_eq!(half_open.lock().unwrap().connections.len(), MAX_HALF_OPEN);
+        // Those that made room have not ended yet.
+        assert!(admit().is_none());
+        assert_eq!(half_open.lock().unwrap().connections.len(), MAX_HALF_OPEN);
+        drop(guards.remove(0));
+        guards.push(admit().unwrap());
+        assert_eq!(half_open.lock().unwrap().connections.len(), MAX_HALF_OPEN);
+        drop(guards);
+        let half_open = half_open.lock().unwrap();
+        assert!(half_open.connections.is_empty());
+        assert_eq!(half_open.tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn unanswered_connections_do_not_keep_others_out() {
+        let (client, mut server, link) = spoofable();
+        for port in 0..3 * MAX_HALF_OPEN as u16 {
+            spoof_syn(&link, 10_000 + port).await;
+            tokio::task::yield_now().await;
+        }
+        time::sleep(time::Duration::from_millis(100)).await;
+        let addr = SocketAddr::new(SERVER_IP.into(), 9000);
+        let c = time::timeout(time::Duration::from_millis(900), client.connect(addr))
+            .await
+            .expect("the first SYN has to be enough")
+            .unwrap();
+        c.send(b"hello").await.unwrap();
+        let s = time::timeout(time::Duration::from_secs(1), server.accept())
+            .await
+            .unwrap();
+
+        // Once connected, it is not affected by more of them.
+        for port in 0..2 * MAX_HALF_OPEN as u16 {
+            spoof_syn(&link, 30_000 + port).await;
+            tokio::task::yield_now().await;
+        }
+        let batch = time::timeout(time::Duration::from_secs(1), s.recv_batch())
+            .await
+            .unwrap();
+        assert_eq!(&batch.unwrap().payload()[..], b"hello");
+        s.send(b"back").await.unwrap();
+        let batch = time::timeout(time::Duration::from_secs(1), c.recv_batch())
+            .await
+            .unwrap();
+        assert!(batch.is_some());
+    }
+
+    #[tokio::test]
+    async fn receive_queue_is_limited_in_bytes() {
+        let (_client, _server, c, s) = connected(true).await;
+        let datagram = [7u8; 1400];
+        let batch = [&datagram[..]; 45];
+        for _ in 0..200 {
+            c.send_many(&batch).await.unwrap();
+        }
+        time::sleep(time::Duration::from_millis(300)).await;
+
+        let mut queued = 0;
+        while let Ok(Some(d)) =
+            time::timeout(time::Duration::from_millis(200), s.recv_batch()).await
+        {
+            queued += d.payload().len();
+        }
+        assert!(queued > 1024 * 1024, "only {queued} bytes were queued");
+        assert!(queued <= 2 * 1024 * 1024, "{queued} bytes were queued");
+    }
+
+    fn queue(total: &Arc<AtomicUsize>) -> Arc<QueueBytes> {
+        Arc::new(QueueBytes {
+            queued: AtomicUsize::new(0),
+            total: total.clone(),
+        })
+    }
+
+    #[test]
+    fn charges_end_when_dropped_or_refused() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let q = queue(&total);
+        let full = q.charge(MAX_QUEUED_BYTES_PER_SOCKET).unwrap();
+        assert!(q.charge(1).is_none());
+        assert_eq!(
+            total.load(Ordering::Relaxed),
+            MAX_QUEUED_BYTES_PER_SOCKET,
+            "a refused charge must not stay"
+        );
+        drop(full);
+        assert_eq!(q.queued.load(Ordering::Relaxed), 0);
+        assert_eq!(total.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn an_empty_queue_takes_a_packet_although_the_stack_is_full() {
+        let total = Arc::new(AtomicUsize::new(MAX_QUEUED_BYTES));
+        let q = queue(&total);
+        let first = q.charge(1500);
+        assert!(first.is_some());
+        assert!(q.charge(1500).is_none());
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_packets_without_payload_and_reports_disconnects() {
+        let total = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = flume::bounded(MPMC_BUFFER_LEN);
+        let incoming = Incoming {
+            tx,
+            bytes: queue(&total),
+        };
+        let data = Bytes::from(vec![0; MAX_QUEUED_BYTES_PER_SOCKET]);
+        let rst = Bytes::from_static(&[0; 40]);
+        assert!(incoming.push(&data, None, true).is_ok());
+        assert!(matches!(
+            incoming.push(&data, None, true),
+            Err(PushError::Full)
+        ));
+        assert!(incoming.push(&rst, None, false).is_ok());
+        drop(rx);
+        assert!(matches!(
+            incoming.push(&data, None, true),
+            Err(PushError::Disconnected)
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_a_socket_releases_its_queue() {
+        let (_client, server, c, s) = connected(true).await;
+        let datagram = [7u8; 1400];
+        for _ in 0..20 {
+            c.send_many(&[&datagram[..]; 45]).await.unwrap();
+        }
+        time::sleep(time::Duration::from_millis(200)).await;
+        assert!(server.shared.queued_bytes.load(Ordering::Relaxed) > 0);
+        drop(s);
+        time::sleep(time::Duration::from_millis(200)).await;
+        assert_eq!(server.shared.queued_bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]

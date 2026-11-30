@@ -640,7 +640,9 @@ static __always_inline int convert_tcp(struct __sk_buff *skb, struct headers *h,
 				return CLS_NO_MATCH;
 			}
 			bpf_ringbuf_submit(rec, 0);
-			*(volatile __u32 *)&s->ack = ack;
+			// Only forward, as below: this one may be late
+			if ((__s32)(ack - *(volatile __u32 *)&s->ack) > 0)
+				*(volatile __u32 *)&s->ack = ack;
 			s->rx++;
 			s->last_rx_ns = bpf_ktime_get_ns();
 			mark(skb, 0, 0);

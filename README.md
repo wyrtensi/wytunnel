@@ -77,9 +77,27 @@ Pass `--no-nftables` if your host manages `ufw`, Docker, or custom `nftables`/`i
   "fecLostGroups": 0,
   "keepaliveResets": 0,
   "failoversTotal": 0,
-  "rotationsTotal": 1
+  "rotationsTotal": 1,
+  "provisionalStreams": 0,
+  "unrepliedSessions": 1,
+  "sessionsEvictedUnreplied": 0,
+  "sessionsEvictedReplied": 0,
+  "sessionsRejected": 0,
+  "rxQueueDrops": 0,
+  "halfOpenDrops": 0
 }
 ```
+
+In pool mode, the server keeps up to 1024 sessions and the client up to 16384. Once full, a new
+session replaces one without a reply, or one whose last reply was more than 30 seconds ago. If
+there is none, it is refused. `unrepliedSessions`, `sessionsEvicted*` and `sessionsRejected` show
+this. `provisionalStreams` counts server streams whose `POOL_HELLO` has not arrived yet.
+`rxQueueDrops` counts packets beyond the receive queue limits (512 packets or 2 MiB for each
+stream, 8 MiB in total), and `halfOpenDrops` counts SYNs beyond the limit of incomplete
+connections, where the oldest one makes room for a new one.
+
+With FEC in direct mode, the eBPF ring buffer takes up to 32 MiB, but at most a sixth of the
+memory limit of the service (cgroup v2), such as 8 MiB with `MemoryMax=48M`.
 
 ## Building
 

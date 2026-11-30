@@ -13,6 +13,8 @@ for WyTunnel, derived from dndx/phantun and community forks (oexi, sagan, b1gbr0
 
 [features]
 benchmark = []
+# Tun::test_pair, for tests of crates that use this one
+test-util = []
 
 [dependencies]
 bytes = "1"

@@ -92,12 +92,76 @@ pub async fn connect_udp_marked(
     reuseport: bool,
     fwmark: Option<u32>,
 ) -> io::Result<UdpSocket> {
+    connect_udp_now(local_addr, remote_addr, reuseport, fwmark)
+}
+
+/// Connecting a UDP socket never waits. Has to be called from a Tokio runtime.
+fn connect_udp_now(
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    reuseport: bool,
+    fwmark: Option<u32>,
+) -> io::Result<UdpSocket> {
     let udp_sock = new_udp(local_addr, reuseport, fwmark)?;
-    udp_sock.bind(&socket2::SockAddr::from(local_addr))?;
-    let udp_sock: std::net::UdpSocket = udp_sock.into();
-    let udp_sock: UdpSocket = udp_sock.try_into()?;
-    udp_sock.connect(remote_addr).await?;
-    Ok(udp_sock)
+    // Until it is connected, the socket gets datagrams from anyone, which would then be taken for
+    // those of `remote_addr`. The filter stays, as the kernel may have chosen this socket for one
+    // before it was connected, and only add it afterwards.
+    if !remote_addr.ip().to_canonical().is_unspecified() {
+        udp_sock.attach_filter(&source_filter(remote_addr))?;
+    }
+    udp_sock.bind(&local_addr.into())?;
+    udp_sock.connect(&remote_addr.into())?;
+    UdpSocket::from_std(udp_sock.into())
+}
+
+/// A filter for a UDP socket that only lets datagrams from `source` through. It sees them from
+/// their UDP header on. Connecting to an unspecified address means the local host, so this does
+/// not suit those.
+fn source_filter(source: SocketAddr) -> Vec<socket2::SockFilter> {
+    const IPV4_SOURCE: u32 = 12;
+    const IPV6_SOURCE: u32 = 8;
+    let network_header = libc::SKF_NET_OFF as u32;
+    let op = |code: u32, jf: u8, k: u32| socket2::SockFilter::new(code as u16, 0, jf, k);
+
+    // What to load, and what it has to be
+    let mut checks = vec![(
+        libc::BPF_LD | libc::BPF_H | libc::BPF_ABS,
+        0,
+        u32::from(source.port()),
+    )];
+    let load_word = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    // Packets of IPv4-mapped addresses have an IPv4 header
+    match source.ip().to_canonical() {
+        IpAddr::V4(ip) => checks.push((
+            load_word,
+            network_header.wrapping_add(IPV4_SOURCE),
+            ip.to_bits(),
+        )),
+        IpAddr::V6(ip) => {
+            for i in 0..4 {
+                checks.push((
+                    load_word,
+                    network_header.wrapping_add(IPV6_SOURCE + 4 * i),
+                    (ip.to_bits() >> (96 - 32 * i)) as u32,
+                ));
+            }
+        }
+    }
+
+    let mut filter = Vec::new();
+    for (i, &(load, offset, value)) in checks.iter().enumerate() {
+        filter.push(op(load, 0, offset));
+        // If it differs, skip the other checks, of two operations each, and the first return
+        let to_drop = 2 * (checks.len() - 1 - i) + 1;
+        filter.push(op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            to_drop as u8,
+            value,
+        ));
+    }
+    filter.push(op(libc::BPF_RET | libc::BPF_K, 0, u32::MAX));
+    filter.push(op(libc::BPF_RET | libc::BPF_K, 0, 0));
+    filter
 }
 
 /// Plain (non-`SO_REUSEPORT`) ephemeral UDP socket connected to `remote_addr`.
@@ -115,6 +179,19 @@ pub async fn connect_udp_ephemeral(
     let sock = connect_udp_marked(local_addr, remote_addr, false, fwmark).await?;
     let udp_local = sock.local_addr()?;
     Ok((sock, udp_local))
+}
+
+/// Like [`connect_udp_ephemeral`], but not async. Has to be called from a Tokio runtime.
+pub fn connect_udp_ephemeral_now(
+    remote_addr: SocketAddr,
+    fwmark: Option<u32>,
+) -> io::Result<UdpSocket> {
+    let local_addr: SocketAddr = if remote_addr.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    connect_udp_now(local_addr, remote_addr, false, fwmark)
 }
 
 fn new_udp(
@@ -141,6 +218,20 @@ fn new_udp(
     udp_sock.set_cloexec(true)?;
     udp_sock.set_nonblocking(true)?;
     Ok(udp_sock)
+}
+
+/// The lowest memory limit of the cgroups (v2) that this process is in, if there is one, such as
+/// `MemoryMax=` of its systemd service.
+pub fn cgroup_memory_limit() -> Option<u64> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = groups.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    root.join(path.trim_start_matches('/'))
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .filter_map(|dir| std::fs::read_to_string(dir.join("memory.max")).ok())
+        .filter_map(|limit| limit.trim().parse().ok())
+        .min()
 }
 
 /// Raises the limit of open file descriptors to the hard limit.
@@ -388,6 +479,105 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Datagrams sent before the socket is connected only arrive from the right source.
+    #[tokio::test]
+    async fn source_filter_checks_address_and_port() {
+        for (local, peer, others) in [
+            ("127.0.0.1:0", "127.0.0.2:0", ["127.0.0.2:0", "127.0.0.3:0"]),
+            ("[::1]:0", "[::1]:0", ["[::1]:0", "[::1]:0"]),
+        ] {
+            let bind = |addr: &str| std::net::UdpSocket::bind(addr);
+            let Ok(peer) = bind(peer) else {
+                continue; // no IPv6 here
+            };
+            let peer_addr = peer.local_addr().unwrap();
+            let local: SocketAddr = local.parse().unwrap();
+            let sock = new_udp(local, false, None).unwrap();
+            sock.attach_filter(&source_filter(peer_addr)).unwrap();
+            sock.bind(&local.into()).unwrap();
+            let sock: std::net::UdpSocket = sock.into();
+            let to = sock.local_addr().unwrap();
+
+            for other in others {
+                bind(other).unwrap().send_to(b"other", to).unwrap();
+            }
+            // The same port on another address
+            if let Ok(same_port) = bind(&format!("127.0.0.4:{}", peer_addr.port()))
+                && to.is_ipv4()
+            {
+                same_port.send_to(b"other", to).unwrap();
+            }
+            peer.send_to(&[7; 1400], to).unwrap();
+            let mut buf = [0; 2000];
+            assert_eq!(sock.recv_from(&mut buf).unwrap(), (1400, peer_addr));
+            assert_eq!(buf[..1400], [7; 1400]);
+            assert!(sock.recv_from(&mut buf).is_err());
+        }
+    }
+
+    /// An IPv6 socket gets the IPv4 packets of such a peer.
+    #[tokio::test]
+    async fn connected_sockets_get_datagrams_of_ipv4_mapped_peers() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = peer.local_addr().unwrap().port();
+        let mapped = SocketAddr::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(), port);
+        let local = "[::ffff:127.0.0.1]:0".parse().unwrap();
+        let Ok(sock) = connect_udp_marked(local, mapped, true, None).await else {
+            return; // no IPv6 here
+        };
+        let to = SocketAddr::new(
+            Ipv4Addr::LOCALHOST.into(),
+            sock.local_addr().unwrap().port(),
+        );
+        peer.send_to(b"peer", to).await.unwrap();
+        let mut buf = [0; 16];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(1), sock.recv(&mut buf))
+            .await
+            .expect("the datagram was dropped")
+            .unwrap();
+        assert_eq!(&buf[..n], b"peer");
+    }
+
+    #[tokio::test]
+    async fn connected_sockets_only_get_datagrams_of_their_peer() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Keeps sending to the address until after it is bound and connected.
+        let listener = new_udp_listener("127.0.0.1:0".parse().unwrap(), true, None).unwrap();
+        let local = listener.local_addr().unwrap();
+        drop(listener);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let flood = std::thread::spawn({
+            let stop = stop.clone();
+            let other = other.into_std().unwrap();
+            move || {
+                while !stop.is_cancelled() {
+                    let _ = other.send_to(b"other", local);
+                }
+            }
+        });
+
+        let mut buf = [0u8; 16];
+        for _ in 0..2000 {
+            let sock = connect_udp_marked(local, peer.local_addr().unwrap(), true, None)
+                .await
+                .unwrap();
+            // Not `try_recv`, which can fail before Tokio has even looked at the socket.
+            let sock = sock.into_std().unwrap();
+            assert!(sock.recv(&mut buf).is_err(), "got a foreign datagram");
+        }
+        stop.cancel();
+        flood.join().unwrap();
+
+        let sock = connect_udp_marked(local, peer.local_addr().unwrap(), true, None)
+            .await
+            .unwrap();
+        peer.send_to(b"peer", local).await.unwrap();
+        let received =
+            tokio::time::timeout(std::time::Duration::from_secs(1), sock.recv(&mut buf)).await;
+        assert_eq!(&buf[..received.unwrap().unwrap()], b"peer");
+    }
 
     #[test]
     fn test_decode_base64_lenient() {

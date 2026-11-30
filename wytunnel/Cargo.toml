@@ -43,3 +43,6 @@ rand = "0.9"
 # The eBPF data path, aya does not support 32-bit x86.
 [target.'cfg(not(target_arch = "x86"))'.dependencies]
 aya = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+wytunnel-faketcp = { path = "../wytunnel-faketcp", features = ["test-util"] }

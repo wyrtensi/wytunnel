@@ -126,6 +126,20 @@ pub fn start_connection(
     }
 }
 
+/// The size of the ring buffer for records, when FEC is enabled. Each record takes about 1.5 KiB,
+/// so the largest holds about 150 ms at 1.5 Gbit/s. When it is full, packets take the path through
+/// Phantun, out of order with the others.
+///
+/// The kernel allocates all of it at once, and may count it towards `memory_limit`, of which this
+/// takes a sixth at most: 8 MiB of 48 MiB. The result is a power of two, as it has to be.
+#[cfg_attr(not(ebpf), allow(dead_code))]
+fn records_size(memory_limit: Option<u64>) -> u32 {
+    const MIN: u64 = 1024 * 1024;
+    const MAX: u64 = 32 * 1024 * 1024;
+    let share = memory_limit.map_or(MAX, |limit| (limit / 6).clamp(MIN, MAX));
+    1 << share.ilog2()
+}
+
 #[cfg(ebpf)]
 mod netlink;
 
@@ -217,3 +231,27 @@ mod imp {
 }
 #[cfg(not(ebpf))]
 pub use imp::{Connection, Offload};
+
+#[cfg(test)]
+mod tests {
+    use super::records_size;
+
+    #[test]
+    fn records_fit_in_the_memory_limit() {
+        const MIB: u64 = 1024 * 1024;
+        for (limit, size) in [
+            (None, 32),
+            (Some(u64::MAX), 32),
+            (Some(192 * MIB), 32),
+            (Some(192 * MIB - 1), 16),
+            (Some(64 * MIB), 8),
+            (Some(48 * MIB), 8),
+            (Some(48 * MIB - 1), 4),
+            (Some(0), 1),
+        ] {
+            let records = records_size(limit);
+            assert_eq!(u64::from(records), size * MIB, "{limit:?}");
+            assert!(records.is_power_of_two());
+        }
+    }
+}
