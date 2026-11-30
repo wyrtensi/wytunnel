@@ -103,10 +103,21 @@ for manifest in sys.argv[2:]:
     )
     if n != 1:
         raise SystemExit(f"Failed to update package version in {manifest}")
+    # The dependency on the other crate has to allow its new version
+    updated, n = re.subn(
+        r'^(wytunnel-faketcp = \{[^}\n]*\bversion = ")[^"]+"',
+        rf'\g<1>{version}"',
+        updated,
+        flags=re.MULTILINE,
+    )
+    if p.parent.name == "wytunnel" and n < 1:
+        raise SystemExit(f"Failed to update the wytunnel-faketcp requirement in {manifest}")
     p.write_text(updated, encoding="utf-8")
 PY
 
-cargo check --workspace --offline >/dev/null 2>&1 || true
+# Updates Cargo.lock, and stops here if the versions do not fit together
+cargo check --workspace
+cargo check --workspace --locked
 cargo fmt --all --check
 
 if [ -n "$(git status --porcelain wytunnel/Cargo.toml wytunnel-faketcp/Cargo.toml Cargo.lock)" ]; then
