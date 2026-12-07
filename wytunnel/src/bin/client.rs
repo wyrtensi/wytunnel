@@ -239,12 +239,8 @@ async fn main() -> io::Result<()> {
     let gso = forward::gso(&matches);
     let tun = Tun::create(tun_name, num_cpus, gso)?;
     assign_address(tun[0].name(), tun_local.into(), tun_peer.into());
-    if remote_addr.is_some_and(|a| a.is_ipv6()) {
-        assign_address(
-            tun[0].name(),
-            tun_local6.unwrap().into(),
-            tun_peer6.unwrap().into(),
-        );
+    if let (Some(l6), Some(p6)) = (tun_local6, tun_peer6) {
+        assign_address(tun[0].name(), l6.into(), p6.into());
     }
     info!("Created TUN device {}", tun[0].name());
 
