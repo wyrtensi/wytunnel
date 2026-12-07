@@ -122,6 +122,8 @@ pub struct StackStats {
     pub rx_queue_drops: AtomicU64,
     /// Incomplete connections closed or refused because there were too many
     pub half_open_drops: AtomicU64,
+    /// Incoming SYN packets silently dropped because the peer IP was not in `allowed_peers`
+    pub rejected_syn: AtomicU64,
 }
 
 /// The bytes waiting in the queue of a connection, and in those of its whole [`Stack`]
@@ -205,6 +207,7 @@ struct Shared {
     queued_bytes: Arc<AtomicUsize>,
     stats: Arc<StackStats>,
     listening: RwLock<HashSet<u16>>,
+    allowed_peers: RwLock<Option<HashSet<IpAddr>>>,
     tun: Vec<Arc<Tun>>,
     ready: mpsc::Sender<Socket>,
     tuples_purge: broadcast::Sender<AddrTuple>,
@@ -316,6 +319,20 @@ pub struct Stack {
     shared: Arc<Shared>,
     local_ip: Ipv4Addr,
     local_ip6: Option<Ipv6Addr>,
+    ready: mpsc::Receiver<Socket>,
+}
+
+/// Cloneable outbound half of a [`Stack`] returned by [`Stack::split`].
+#[derive(Clone)]
+pub struct StackDialer {
+    shared: Arc<Shared>,
+    local_ip: Ipv4Addr,
+    local_ip6: Option<Ipv6Addr>,
+}
+
+/// Inbound listener half of a [`Stack`] returned by [`Stack::split`].
+pub struct StackListener {
+    shared: Arc<Shared>,
     ready: mpsc::Receiver<Socket>,
 }
 
@@ -1051,6 +1068,7 @@ impl Stack {
             tuples: RwLock::new(HashMap::new()),
             tun: tun.clone(),
             listening: RwLock::new(HashSet::new()),
+            allowed_peers: RwLock::new(None),
             ready: ready_tx,
             tuples_purge: tuples_purge_tx.clone(),
             half_open: Arc::default(),
@@ -1081,6 +1099,28 @@ impl Stack {
         self.shared.stats.clone()
     }
 
+    /// Restricts incoming SYN packets on listening ports to the given peer IPs.
+    /// `None` allows SYN from any IP address.
+    pub fn set_allowed_peers(&self, peers: Option<HashSet<IpAddr>>) {
+        *self.shared.allowed_peers.write().unwrap() = peers;
+    }
+
+    /// Splits this stack into a cloneable outbound [`StackDialer`] and an inbound [`StackListener`]
+    /// sharing the same underlying TUN reader tasks and state.
+    pub fn split(self) -> (StackDialer, StackListener) {
+        (
+            StackDialer {
+                shared: self.shared.clone(),
+                local_ip: self.local_ip,
+                local_ip6: self.local_ip6,
+            },
+            StackListener {
+                shared: self.shared,
+                ready: self.ready,
+            },
+        )
+    }
+
     /// Listens for incoming connections on the given `port`.
     pub fn listen(&mut self, port: u16) {
         assert!(self.shared.listening.write().unwrap().insert(port));
@@ -1101,57 +1141,7 @@ impl Stack {
     /// Like [`Stack::connect`], but `merges` says whether the other end is told that this end
     /// takes packets merged by GRO, rather than the `merge` of [`Stack::new`]
     pub async fn connect_merging(&self, addr: SocketAddr, merges: bool) -> Option<Socket> {
-        const EPHEMERAL_START: u16 = 32768;
-        const EPHEMERAL_END: u16 = 60999;
-        const EPHEMERAL_LEN: u16 = EPHEMERAL_END - EPHEMERAL_START + 1;
-        let mut rng = SmallRng::from_os_rng();
-        let base = rng.random_range(0..EPHEMERAL_LEN);
-        for offset in 0..EPHEMERAL_LEN {
-            let local_port = EPHEMERAL_START + (base + offset) % EPHEMERAL_LEN;
-            let local_addr = SocketAddr::new(
-                if addr.is_ipv4() {
-                    IpAddr::V4(self.local_ip)
-                } else {
-                    IpAddr::V6(self.local_ip6.expect("IPv6 local address undefined"))
-                },
-                local_port,
-            );
-            let tuple = AddrTuple::new(local_addr, addr);
-            let mut sock;
-
-            {
-                let mut tuples = self.shared.tuples.write().unwrap();
-                if tuples.contains_key(&tuple) {
-                    trace!(
-                        "Fake TCP connection to {}, local port number {} already in use, trying another one",
-                        addr, local_port
-                    );
-                    continue;
-                }
-
-                let incoming;
-                (sock, incoming) = Socket::new(
-                    self.shared.clone(),
-                    self.shared.tun.choose(&mut rng).unwrap().clone(),
-                    local_addr,
-                    addr,
-                    None,
-                    // the server has not said anything yet
-                    merges,
-                    false,
-                );
-
-                assert!(tuples.insert(tuple, incoming).is_none());
-            }
-
-            return sock.connect().await.map(|_| sock);
-        }
-
-        error!(
-            "Fake TCP connection to {} failed, emphemeral port number exhausted",
-            addr
-        );
-        None
+        connect_merging_shared(&self.shared, self.local_ip, self.local_ip6, addr, merges).await
     }
 
     async fn reader_task(
@@ -1243,6 +1233,21 @@ impl Stack {
                                     .unwrap()
                                     .contains(&tcp_packet.get_destination())
                             {
+                                let peer_allowed = {
+                                    let allowed = shared.allowed_peers.read().unwrap();
+                                    allowed
+                                        .as_ref()
+                                        .is_none_or(|peers| peers.contains(&remote_addr.ip()))
+                                };
+                                if !peer_allowed {
+                                    shared.stats.rejected_syn.fetch_add(1, Ordering::Relaxed);
+                                    trace!(
+                                        "Silently dropping SYN from unlisted peer {}",
+                                        remote_addr
+                                    );
+                                    continue;
+                                }
+
                                 // SYN seen on listening socket
                                 let valid_syn = if shared.legacy_seq {
                                     tcp_packet.get_sequence() == 0
@@ -1331,6 +1336,121 @@ impl Stack {
                 }
             }
         }
+    }
+}
+
+const EPHEMERAL_START: u16 = 32768;
+const EPHEMERAL_END: u16 = 60999;
+const EPHEMERAL_LEN: u16 = EPHEMERAL_END - EPHEMERAL_START + 1;
+
+fn pick_ephemeral_port<F>(base: u16, listening: &HashSet<u16>, mut is_in_use: F) -> Option<u16>
+where
+    F: FnMut(u16) -> bool,
+{
+    for offset in 0..EPHEMERAL_LEN {
+        let local_port = EPHEMERAL_START + (base + offset) % EPHEMERAL_LEN;
+        if listening.contains(&local_port) || is_in_use(local_port) {
+            continue;
+        }
+        return Some(local_port);
+    }
+    None
+}
+
+async fn connect_merging_shared(
+    shared: &Arc<Shared>,
+    local_ip: Ipv4Addr,
+    local_ip6: Option<Ipv6Addr>,
+    addr: SocketAddr,
+    merges: bool,
+) -> Option<Socket> {
+    let mut rng = SmallRng::from_os_rng();
+    let base = rng.random_range(0..EPHEMERAL_LEN);
+    let ip = if addr.is_ipv4() {
+        IpAddr::V4(local_ip)
+    } else {
+        IpAddr::V6(local_ip6.expect("IPv6 local address undefined"))
+    };
+
+    let sock_opt = {
+        let listening = shared.listening.read().unwrap();
+        let mut tuples = shared.tuples.write().unwrap();
+        pick_ephemeral_port(base, &listening, |port| {
+            let tuple = AddrTuple::new(SocketAddr::new(ip, port), addr);
+            tuples.contains_key(&tuple)
+        })
+        .map(|local_port| {
+            let local_addr = SocketAddr::new(ip, local_port);
+            let tuple = AddrTuple::new(local_addr, addr);
+            let (sock, incoming) = Socket::new(
+                shared.clone(),
+                shared.tun.choose(&mut rng).unwrap().clone(),
+                local_addr,
+                addr,
+                None,
+                // the server has not said anything yet
+                merges,
+                false,
+            );
+            assert!(tuples.insert(tuple, incoming).is_none());
+            sock
+        })
+    };
+
+    match sock_opt {
+        Some(mut sock) => sock.connect().await.map(|_| sock),
+        None => {
+            error!(
+                "Fake TCP connection to {} failed, emphemeral port number exhausted",
+                addr
+            );
+            None
+        }
+    }
+}
+
+impl StackDialer {
+    /// What this stack had to drop, which keeps counting
+    pub fn stats(&self) -> Arc<StackStats> {
+        self.shared.stats.clone()
+    }
+
+    /// Restricts incoming SYN packets on listening ports to the given peer IPs.
+    pub fn set_allowed_peers(&self, peers: Option<HashSet<IpAddr>>) {
+        *self.shared.allowed_peers.write().unwrap() = peers;
+    }
+
+    /// Connects to the remote end. `None` returned means the connection attempt failed.
+    pub async fn connect(&self, addr: SocketAddr) -> Option<Socket> {
+        self.connect_merging(addr, self.shared.merge == Merge::Always)
+            .await
+    }
+
+    /// Like [`StackDialer::connect`], with an explicit GRO merge advertisement flag.
+    pub async fn connect_merging(&self, addr: SocketAddr, merges: bool) -> Option<Socket> {
+        connect_merging_shared(&self.shared, self.local_ip, self.local_ip6, addr, merges).await
+    }
+}
+
+impl StackListener {
+    /// What this stack had to drop, which keeps counting
+    pub fn stats(&self) -> Arc<StackStats> {
+        self.shared.stats.clone()
+    }
+
+    /// Restricts incoming SYN packets on listening ports to the given peer IPs.
+    pub fn set_allowed_peers(&self, peers: Option<HashSet<IpAddr>>) {
+        *self.shared.allowed_peers.write().unwrap() = peers;
+    }
+
+    /// Listens for incoming connections on the given `port`.
+    pub fn listen(&mut self, port: u16) {
+        assert!(self.shared.listening.write().unwrap().insert(port));
+    }
+
+    /// Accepts an incoming connection.
+    pub async fn accept(&mut self) -> Socket {
+        self.ready.recv().await.unwrap()
     }
 }
 
@@ -1574,5 +1694,108 @@ mod tests {
             len: 0,
         };
         assert_eq!(empty.iter().count(), 0);
+    }
+
+    #[test]
+    fn stack_dialer_is_clone_send_sync() {
+        fn assert_dialer<T: Clone + Send + Sync>() {}
+        assert_dialer::<StackDialer>();
+    }
+
+    #[tokio::test]
+    async fn stack_split_allows_simultaneous_bidirectional_connect_and_accept() {
+        let (a_tun, b_tun) = Tun::test_pair(false).unwrap();
+        let stack_a = Stack::new(vec![a_tun], CLIENT_IP, None, Merge::Never);
+        let stack_b = Stack::new(vec![b_tun], SERVER_IP, None, Merge::Never);
+
+        let (a_dialer, mut a_listener) = stack_a.split();
+        let (b_dialer, mut b_listener) = stack_b.split();
+
+        a_listener.listen(14100);
+        b_listener.listen(14101);
+
+        let a_to_b_addr = SocketAddr::new(SERVER_IP.into(), 14101);
+        let b_to_a_addr = SocketAddr::new(CLIENT_IP.into(), 14100);
+
+        let (fwd_c, rev_c) = tokio::join!(
+            a_dialer.connect(a_to_b_addr),
+            b_dialer.connect(b_to_a_addr),
+        );
+        let fwd_c = fwd_c.expect("forward connect");
+        let rev_c = rev_c.expect("reverse connect");
+
+        fwd_c.send(b"fwd-ping").await.unwrap();
+        rev_c.send(b"rev-ping").await.unwrap();
+
+        let (fwd_s, rev_s) = tokio::join!(
+            time::timeout(time::Duration::from_secs(3), b_listener.accept()),
+            time::timeout(time::Duration::from_secs(3), a_listener.accept()),
+        );
+        let fwd_s = fwd_s.expect("b accept forward");
+        let rev_s = rev_s.expect("a accept reverse");
+
+        let b1 = time::timeout(time::Duration::from_secs(2), fwd_s.recv_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&b1.payload()[..], b"fwd-ping");
+
+        let b2 = time::timeout(time::Duration::from_secs(2), rev_s.recv_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&b2.payload()[..], b"rev-ping");
+    }
+
+    #[tokio::test]
+    async fn allowed_peers_drops_unlisted_syn_and_increments_rejected_syn() {
+        let (client, mut server, link) = spoofable();
+        server.set_allowed_peers(Some([IpAddr::V4(CLIENT_IP)].into_iter().collect()));
+
+        for port in 0..5u16 {
+            spoof_syn(&link, 20_000 + port).await;
+        }
+        time::sleep(time::Duration::from_millis(120)).await;
+
+        assert_eq!(
+            server.stats().rejected_syn.load(Ordering::Relaxed),
+            5,
+            "every unlisted SYN must be silently dropped and counted"
+        );
+        assert_eq!(
+            server.shared.half_open.lock().unwrap().connections.len(),
+            0,
+            "unlisted SYN must not allocate half-open slots"
+        );
+
+        let addr = SocketAddr::new(SERVER_IP.into(), 9000);
+        let c = time::timeout(time::Duration::from_secs(2), client.connect(addr))
+            .await
+            .expect("allowed client connect timeout")
+            .expect("allowed client connect");
+        c.send(b"ok").await.unwrap();
+        let s = time::timeout(time::Duration::from_secs(2), server.accept())
+            .await
+            .expect("allowed client accept");
+        let batch = time::timeout(time::Duration::from_secs(2), s.recv_batch())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&batch.payload()[..], b"ok");
+    }
+
+    #[test]
+    fn ephemeral_port_selection_skips_listening_ports() {
+        let mut listening = HashSet::new();
+        for p in 32768u16..=60999u16 {
+            if p != 45000 {
+                listening.insert(p);
+            }
+        }
+        let chosen = pick_ephemeral_port(0, &listening, |_| false);
+        assert_eq!(chosen, Some(45000));
+
+        listening.insert(45000);
+        assert_eq!(pick_ephemeral_port(0, &listening, |_| false), None);
     }
 }
