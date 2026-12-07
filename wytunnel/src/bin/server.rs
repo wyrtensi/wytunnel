@@ -1,7 +1,8 @@
 use clap::{Arg, ArgAction, Command, crate_version, value_parser};
 use log::{debug, error, info};
+use std::collections::HashSet;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -9,9 +10,9 @@ use wytunnel::fec::{self, Fec, FecConfig};
 use wytunnel::forward::{self, ForwardOptions, InitialHandshakeStatus, forward};
 use wytunnel::handshake::{self, HandshakeConfig, PeerRole};
 use wytunnel::keepalive::KeepaliveConfig;
-use wytunnel::metrics::{self, Metrics};
+use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
-use wytunnel::pool;
+use wytunnel::pool::{self, ServerPoolConfig};
 use wytunnel::utils::{assign_address, connect_udp_ephemeral, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
 use wytunnel_faketcp::{Merge, Stack};
@@ -28,9 +29,24 @@ async fn main() -> io::Result<()> {
             Arg::new("local")
                 .short('l')
                 .long("local")
-                .required(true)
+                .required(false)
                 .value_name("PORT")
-                .help("Port where WyTunnel Server listens for incoming FakeTCP connections"),
+                .help("Port where WyTunnel Server listens for incoming FakeTCP connections (required for forward/auto)"),
+        )
+        .arg(
+            Arg::new("reverse_remote")
+                .long("reverse-remote")
+                .required(false)
+                .value_name("IP:PORT")
+                .help("Bridge IP:PORT dialed by WyTunnel Server in reverse/auto connect modes"),
+        )
+        .arg(
+            Arg::new("allow_peer")
+                .long("allow-peer")
+                .required(false)
+                .action(ArgAction::Append)
+                .value_name("IP")
+                .help("Restrict incoming FakeTCP SYN packets on --local to this peer IP (repeatable)"),
         )
         .arg(
             Arg::new("remote")
@@ -119,11 +135,54 @@ async fn main() -> io::Result<()> {
         .args(pool::server_args())
         .get_matches();
 
-    let local_port: u16 = matches
+    let connect_mode = matches
+        .get_one::<String>("connect_mode")
+        .and_then(|s| ConnectMode::parse_str(s))
+        .unwrap_or(ConnectMode::Forward);
+    let local_port: Option<u16> = matches
         .get_one::<String>("local")
-        .unwrap()
-        .parse()
-        .expect("bad local port");
+        .map(|s| s.parse().expect("bad local port"));
+    let ipv4_only = matches.get_flag("ipv4_only");
+    let reverse_remote: Option<SocketAddr> = match matches.get_one::<String>("reverse_remote") {
+        Some(raw) => {
+            let resolved = tokio::net::lookup_host(raw)
+                .await
+                .expect("bad --reverse-remote address or host")
+                .find(|addr| !ipv4_only || addr.is_ipv4())
+                .expect("unable to resolve --reverse-remote host name");
+            info!("Reverse remote bridge address is: {}", resolved);
+            Some(resolved)
+        }
+        None => None,
+    };
+    let allowed_peers: Option<HashSet<IpAddr>> =
+        matches.get_many::<String>("allow_peer").map(|vals| {
+            vals.map(|v| v.parse::<IpAddr>().expect("bad --allow-peer IP address"))
+                .collect()
+        });
+    let pool_mode = matches.get_flag("pool_mode");
+    let pool_size_arg = usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0));
+
+    if matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+        if !pool_mode || pool_size_arg == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--connect-mode reverse/auto requires --pool-mode and --pool-size >= 1",
+            ));
+        }
+        if reverse_remote.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--connect-mode reverse/auto requires --reverse-remote <IP:PORT>",
+            ));
+        }
+    }
+    if connect_mode != ConnectMode::Reverse && local_port.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--local <PORT> is required unless --connect-mode reverse is set",
+        ));
+    }
 
     let remote_addr = tokio::net::lookup_host(matches.get_one::<String>("remote").unwrap())
         .await
@@ -168,9 +227,6 @@ async fn main() -> io::Result<()> {
     }
     let legacy_seq = matches.get_flag("legacy_seq");
     let fwmark = matches.get_one::<u32>("fwmark").copied();
-    let pool_mode = matches.get_flag("pool_mode");
-    let pool_client_ttl =
-        Duration::from_secs(*matches.get_one::<u64>("pool_client_ttl").unwrap_or(&180));
 
     let fec_config = FecConfig::from_matches(&matches);
     if let Some(c) = fec_config {
@@ -201,36 +257,47 @@ async fn main() -> io::Result<()> {
         if pool_mode { "pool" } else { "direct" },
         offload.is_some(),
         fec_config,
-        0,
+        pool_size_arg,
     );
     let _metrics_guard = match matches.get_one::<String>("metrics_listen") {
         Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
         None => None,
     };
 
-    let merge = match (tun[0].gro(), &offload) {
+    let gro = tun[0].gro();
+    let merge = match (gro, &offload) {
         (false, _) => Merge::Never,
         (true, None) => Merge::Always,
         (true, Some(_)) => Merge::WithPeer,
     };
     let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+    if let Some(peers) = allowed_peers {
+        stack.set_allowed_peers(Some(peers));
+    }
     metrics.set_stack_stats(stack.stats());
-    stack.listen(local_port);
-    info!("Listening on {}", local_port);
+    if let Some(port) = local_port {
+        stack.listen(port);
+        info!("Listening on {}", port);
+    }
 
     let shutdown = CancellationToken::new();
 
     if pool_mode {
-        let pool_shutdown = shutdown.clone();
-        let mut pool_task = tokio::spawn(pool::run_server_pool(
-            stack,
-            remote_addr,
+        let server_pool_cfg = ServerPoolConfig::from_matches(
+            &matches,
+            reverse_remote,
             fec_config,
             keepalive,
             handshake_cfg.spec.clone(),
             handshake_cfg.filter_handshake,
             fwmark,
-            pool_client_ttl,
+            gro,
+        );
+        let pool_shutdown = shutdown.clone();
+        let mut pool_task = tokio::spawn(pool::run_server_pool_with_config(
+            stack,
+            remote_addr,
+            server_pool_cfg,
             metrics,
             pool_shutdown,
         ));

@@ -1717,10 +1717,8 @@ mod tests {
         let a_to_b_addr = SocketAddr::new(SERVER_IP.into(), 14101);
         let b_to_a_addr = SocketAddr::new(CLIENT_IP.into(), 14100);
 
-        let (fwd_c, rev_c) = tokio::join!(
-            a_dialer.connect(a_to_b_addr),
-            b_dialer.connect(b_to_a_addr),
-        );
+        let (fwd_c, rev_c) =
+            tokio::join!(a_dialer.connect(a_to_b_addr), b_dialer.connect(b_to_a_addr),);
         let fwd_c = fwd_c.expect("forward connect");
         let rev_c = rev_c.expect("reverse connect");
 

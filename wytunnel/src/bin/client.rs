@@ -1,5 +1,6 @@
 use clap::{Arg, ArgAction, Command, crate_version, value_parser};
 use log::info;
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use wytunnel::fec::{self, FecConfig};
 use wytunnel::forward;
 use wytunnel::handshake::{self, HandshakeConfig};
 use wytunnel::keepalive::KeepaliveConfig;
-use wytunnel::metrics::{self, Metrics};
+use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ClientPoolConfig};
 use wytunnel::utils::{assign_address, new_udp_listener, raise_fd_limit, shutdown_signal};
@@ -37,9 +38,25 @@ async fn main() -> io::Result<()> {
             Arg::new("remote")
                 .short('r')
                 .long("remote")
-                .required(true)
+                .required(false)
                 .value_name("IP or HOST NAME:PORT")
-                .help("Address or host name and port of WyTunnel Server"),
+                .help("Address or host name and port of WyTunnel Server (required for forward/auto)"),
+        )
+        .arg(
+            Arg::new("listen_port")
+                .long("listen-port")
+                .required(false)
+                .value_name("PORT")
+                .value_parser(value_parser!(u16).range(1..=65535))
+                .help("FakeTCP port where WyTunnel Client listens for reverse/auto server connections"),
+        )
+        .arg(
+            Arg::new("allow_peer")
+                .long("allow-peer")
+                .required(false)
+                .action(ArgAction::Append)
+                .value_name("IP")
+                .help("Restrict incoming FakeTCP SYN packets on --listen-port to this peer IP (repeatable)"),
         )
         .arg(
             Arg::new("tun")
@@ -127,12 +144,53 @@ async fn main() -> io::Result<()> {
         .expect("bad local address");
 
     let ipv4_only = matches.get_flag("ipv4_only");
-    let remote_addr = tokio::net::lookup_host(matches.get_one::<String>("remote").unwrap())
-        .await
-        .expect("bad remote address or host")
-        .find(|addr| !ipv4_only || addr.is_ipv4())
-        .expect("unable to resolve remote host name");
-    info!("Remote address is: {}", remote_addr);
+    let connect_mode = matches
+        .get_one::<String>("connect_mode")
+        .and_then(|s| ConnectMode::parse_str(s))
+        .unwrap_or(ConnectMode::Forward);
+    let listen_port = matches.get_one::<u16>("listen_port").copied();
+    let allowed_peers: Option<HashSet<IpAddr>> =
+        matches.get_many::<String>("allow_peer").map(|vals| {
+            vals.map(|v| v.parse::<IpAddr>().expect("bad --allow-peer IP address"))
+                .collect()
+        });
+    let pool_size_arg = usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0));
+
+    if matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+        if pool_size_arg == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--connect-mode reverse/auto requires --pool-size >= 1",
+            ));
+        }
+        if listen_port.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--connect-mode reverse/auto requires --listen-port <PORT>",
+            ));
+        }
+    }
+
+    let remote_addr: Option<SocketAddr> = match matches.get_one::<String>("remote") {
+        Some(raw) => {
+            let resolved = tokio::net::lookup_host(raw)
+                .await
+                .expect("bad remote address or host")
+                .find(|addr| !ipv4_only || addr.is_ipv4())
+                .expect("unable to resolve remote host name");
+            info!("Remote address is: {}", resolved);
+            Some(resolved)
+        }
+        None => {
+            if connect_mode != ConnectMode::Reverse {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--remote is required unless --connect-mode reverse is set",
+                ));
+            }
+            None
+        }
+    };
 
     let tun_local: Ipv4Addr = matches
         .get_one::<String>("tun_local")
@@ -181,7 +239,7 @@ async fn main() -> io::Result<()> {
     let gso = forward::gso(&matches);
     let tun = Tun::create(tun_name, num_cpus, gso)?;
     assign_address(tun[0].name(), tun_local.into(), tun_peer.into());
-    if remote_addr.is_ipv6() {
+    if remote_addr.is_some_and(|a| a.is_ipv6()) {
         assign_address(
             tun[0].name(),
             tun_local6.unwrap().into(),
@@ -191,8 +249,8 @@ async fn main() -> io::Result<()> {
     info!("Created TUN device {}", tun[0].name());
 
     let tun_peer_ip = match remote_addr {
-        SocketAddr::V4(_) => IpAddr::V4(tun_peer),
-        SocketAddr::V6(_) => IpAddr::V6(tun_peer6.unwrap()),
+        Some(SocketAddr::V6(_)) => IpAddr::V6(tun_peer6.unwrap()),
+        _ => IpAddr::V4(tun_peer),
     };
 
     let gro = tun[0].gro();
@@ -210,8 +268,9 @@ async fn main() -> io::Result<()> {
     // in direct mode, eBPF clsact offload converts established flows directly on the NIC.
     let offload = if pool_enabled {
         info!(
-            "Pool mode enabled ({} streams): using userspace mux + TUN GRO",
-            pool_cfg.pool_size
+            "Pool mode enabled ({} streams, connect_mode={}): using userspace mux + TUN GRO",
+            pool_cfg.pool_size,
+            pool_cfg.connect_mode.as_str()
         );
         None
     } else {
@@ -219,7 +278,10 @@ async fn main() -> io::Result<()> {
             &matches,
             tun[0].name(),
             fec_config.is_some(),
-            Some((tun_peer_ip, remote_addr.ip())),
+            Some((
+                tun_peer_ip,
+                remote_addr.expect("direct mode requires --remote").ip(),
+            )),
         )
     };
 
@@ -237,7 +299,17 @@ async fn main() -> io::Result<()> {
 
     let udp_sock = new_udp_listener(local_addr, !pool_enabled, fwmark)?;
     let merge = if gro { Merge::Always } else { Merge::Never };
-    let stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+    let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+    if let Some(peers) = allowed_peers {
+        stack.set_allowed_peers(Some(peers));
+    }
+    if let Some(port) = listen_port {
+        stack.listen(port);
+        info!(
+            "Client listening for reverse FakeTCP connections on port {}",
+            port
+        );
+    }
     metrics.set_stack_stats(stack.stats());
 
     let shutdown = CancellationToken::new();
@@ -269,7 +341,7 @@ async fn main() -> io::Result<()> {
         stack,
         udp_sock,
         local_port: local_addr.port(),
-        remote_addr,
+        remote_addr: remote_addr.expect("direct mode requires --remote"),
         tun_peer_ip,
         offload: offload.clone(),
         handshake: handshake_cfg,

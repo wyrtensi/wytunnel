@@ -15,7 +15,7 @@
 use crate::fec::{self, Fec, FecConfig, HEADROOM};
 use crate::handshake::{HandshakeMatcher, HandshakeSpec, PeerRole};
 use crate::keepalive::{KeepaliveConfig, KeepaliveTimer};
-use crate::metrics::Metrics;
+use crate::metrics::{ConnectMode, Metrics, StreamDirection};
 use crate::mux::{self, FrameKind, MUX_HEADER_LEN};
 use crate::utils::{connect_udp_ephemeral_now, udp_recv_pktinfo, udp_send_pktinfo};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
@@ -29,11 +29,25 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use wytunnel_faketcp::packet::MAX_PACKET_LEN;
-use wytunnel_faketcp::{Socket, Stack};
+use wytunnel_faketcp::{Socket, Stack, StackDialer};
+
+/// Default canary observation window in `auto` failback before migrating remaining streams.
+pub const DEFAULT_CANARY_OBSERVE: Duration = Duration::from_secs(30);
+/// Default timeout for receiving the first `PONG` on a newly opened/accepted client pool stream.
+pub const DEFAULT_PONG_READY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default timeout on server for receiving `POOL_HELLO` on a reverse-initiated stream.
+pub const DEFAULT_SERVER_HELLO_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Computes the next exponential failback probe interval after a failed canary attempt,
+/// capped at `max(base * 4, 600s)`.
+pub fn next_failback_backoff(current: Duration, base: Duration) -> Duration {
+    let cap = base.saturating_mul(4).max(Duration::from_secs(600));
+    current.saturating_mul(2).min(cap)
+}
 
 /// Client-side pool configuration.
 #[derive(Clone, Debug)]
@@ -54,10 +68,17 @@ pub struct ClientPoolConfig {
     pub handshake: HandshakeSpec,
     pub filter_handshake: bool,
     pub merges: bool,
+    pub connect_mode: ConnectMode,
+    pub auto_preferred: StreamDirection,
+    pub auto_failover_delay: Duration,
+    pub auto_failback: bool,
+    pub auto_failback_probe: Duration,
+    pub canary_observe: Duration,
+    pub pong_ready_timeout: Duration,
 }
 
 impl ClientPoolConfig {
-    pub fn args() -> [Arg; 6] {
+    pub fn args() -> [Arg; 12] {
         [
             Arg::new("pool_size")
                 .long("pool-size")
@@ -109,6 +130,45 @@ impl ClientPoolConfig {
                 .value_parser(value_parser!(u64).range(15..=3600))
                 .default_value("180")
                 .help("Idle timeout in seconds for client UDP sessions mapped onto the pool"),
+            Arg::new("connect_mode")
+                .long("connect-mode")
+                .required(false)
+                .value_name("MODE")
+                .value_parser(["forward", "reverse", "auto"])
+                .default_value("forward")
+                .help("FakeTCP connection initiation mode (forward | reverse | auto)"),
+            Arg::new("auto_preferred")
+                .long("auto-preferred")
+                .required(false)
+                .value_name("DIR")
+                .value_parser(["forward", "reverse"])
+                .default_value("forward")
+                .help("Preferred FakeTCP initiation direction in auto mode (forward | reverse)"),
+            Arg::new("auto_failover_delay")
+                .long("auto-failover-delay")
+                .required(false)
+                .value_name("SECS")
+                .value_parser(value_parser!(u64).range(5..=300))
+                .default_value("15")
+                .help("Seconds of degraded pool before the reserve direction refills in auto mode"),
+            Arg::new("auto_failback")
+                .long("auto-failback")
+                .required(false)
+                .action(ArgAction::SetTrue)
+                .conflicts_with("no_auto_failback")
+                .help("Enable smooth canary failback to the preferred direction in auto mode (default)"),
+            Arg::new("no_auto_failback")
+                .long("no-auto-failback")
+                .required(false)
+                .action(ArgAction::SetTrue)
+                .help("Disable automatic failback to the preferred direction in auto mode"),
+            Arg::new("auto_failback_probe")
+                .long("auto-failback-probe")
+                .required(false)
+                .value_name("SECS")
+                .value_parser(value_parser!(u64).range(30..=3600))
+                .default_value("120")
+                .help("Base interval in seconds between canary failback probes in auto mode"),
         ]
     }
 
@@ -127,6 +187,15 @@ impl ClientPoolConfig {
             .get_one::<u64>("pool_stagger_max_ms")
             .unwrap_or(&300))
         .max(min_ms);
+        let connect_mode = matches
+            .get_one::<String>("connect_mode")
+            .and_then(|s| ConnectMode::parse_str(s))
+            .unwrap_or(ConnectMode::Forward);
+        let auto_preferred = matches
+            .get_one::<String>("auto_preferred")
+            .and_then(|s| StreamDirection::parse_str(s))
+            .unwrap_or(StreamDirection::Forward);
+        let auto_failback = !matches.get_flag("no_auto_failback");
         Self {
             pool_size: usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0)),
             rotate_interval: Duration::from_secs(
@@ -147,12 +216,117 @@ impl ClientPoolConfig {
             handshake,
             filter_handshake,
             merges,
+            connect_mode,
+            auto_preferred,
+            auto_failover_delay: Duration::from_secs(
+                *matches.get_one::<u64>("auto_failover_delay").unwrap_or(&15),
+            ),
+            auto_failback,
+            auto_failback_probe: Duration::from_secs(
+                *matches
+                    .get_one::<u64>("auto_failback_probe")
+                    .unwrap_or(&120),
+            ),
+            canary_observe: DEFAULT_CANARY_OBSERVE,
+            pong_ready_timeout: DEFAULT_PONG_READY_TIMEOUT,
+        }
+    }
+}
+
+/// Server-side pool configuration.
+#[derive(Clone, Debug)]
+pub struct ServerPoolConfig {
+    pub connect_mode: ConnectMode,
+    pub reverse_remote: Option<SocketAddr>,
+    pub pool_size: usize,
+    pub rotate_interval: Duration,
+    pub rotate_drain: Duration,
+    pub stagger_min: Duration,
+    pub stagger_max: Duration,
+    pub client_ttl: Duration,
+    pub auto_preferred: StreamDirection,
+    pub auto_failover_delay: Duration,
+    pub auto_failback: bool,
+    pub auto_failback_probe: Duration,
+    pub canary_observe: Duration,
+    pub hello_wait_timeout: Duration,
+    pub fec: Option<FecConfig>,
+    pub keepalive: KeepaliveConfig,
+    pub handshake: HandshakeSpec,
+    pub filter_handshake: bool,
+    pub fwmark: Option<u32>,
+    pub merges: bool,
+}
+
+impl ServerPoolConfig {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_matches(
+        matches: &ArgMatches,
+        reverse_remote: Option<SocketAddr>,
+        fec: Option<FecConfig>,
+        keepalive: KeepaliveConfig,
+        handshake: HandshakeSpec,
+        filter_handshake: bool,
+        fwmark: Option<u32>,
+        merges: bool,
+    ) -> Self {
+        let min_ms = *matches
+            .get_one::<u64>("pool_stagger_min_ms")
+            .unwrap_or(&150);
+        let max_ms = (*matches
+            .get_one::<u64>("pool_stagger_max_ms")
+            .unwrap_or(&300))
+        .max(min_ms);
+        let connect_mode = matches
+            .get_one::<String>("connect_mode")
+            .and_then(|s| ConnectMode::parse_str(s))
+            .unwrap_or(ConnectMode::Forward);
+        let auto_preferred = matches
+            .get_one::<String>("auto_preferred")
+            .and_then(|s| StreamDirection::parse_str(s))
+            .unwrap_or(StreamDirection::Forward);
+        let auto_failback = !matches.get_flag("no_auto_failback");
+        Self {
+            connect_mode,
+            reverse_remote,
+            pool_size: usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0)),
+            rotate_interval: Duration::from_secs(
+                *matches
+                    .get_one::<u64>("pool_rotate_interval")
+                    .unwrap_or(&2700),
+            ),
+            rotate_drain: Duration::from_secs(
+                *matches.get_one::<u64>("pool_rotate_drain").unwrap_or(&5),
+            ),
+            stagger_min: Duration::from_millis(min_ms),
+            stagger_max: Duration::from_millis(max_ms),
+            client_ttl: Duration::from_secs(
+                *matches.get_one::<u64>("pool_client_ttl").unwrap_or(&180),
+            ),
+            auto_preferred,
+            auto_failover_delay: Duration::from_secs(
+                *matches.get_one::<u64>("auto_failover_delay").unwrap_or(&15),
+            ),
+            auto_failback,
+            auto_failback_probe: Duration::from_secs(
+                *matches
+                    .get_one::<u64>("auto_failback_probe")
+                    .unwrap_or(&120),
+            ),
+            canary_observe: DEFAULT_CANARY_OBSERVE,
+            hello_wait_timeout: DEFAULT_SERVER_HELLO_WAIT_TIMEOUT,
+            fec,
+            keepalive,
+            handshake,
+            filter_handshake,
+            fwmark,
+            merges,
         }
     }
 }
 
 /// Server-side pool arguments.
-pub fn server_args() -> [Arg; 2] {
+pub fn server_args() -> [Arg; 13] {
     [
         Arg::new("pool_mode")
             .long("pool-mode")
@@ -169,6 +343,82 @@ pub fn server_args() -> [Arg; 2] {
             .value_parser(value_parser!(u64).range(15..=3600))
             .default_value("180")
             .help("Idle timeout in seconds for multiplexed client UDP sockets in --pool-mode"),
+        Arg::new("connect_mode")
+            .long("connect-mode")
+            .required(false)
+            .value_name("MODE")
+            .value_parser(["forward", "reverse", "auto"])
+            .default_value("forward")
+            .help("FakeTCP connection initiation mode (forward | reverse | auto)"),
+        Arg::new("pool_size")
+            .long("pool-size")
+            .required(false)
+            .value_name("N")
+            .value_parser(value_parser!(u16).range(0..=64))
+            .default_value("0")
+            .help("Target pool size for reverse/auto server-initiated streams (1..=64)"),
+        Arg::new("pool_rotate_interval")
+            .long("pool-rotate-interval")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64))
+            .default_value("2700")
+            .help("Seconds between scheduled rotations of reverse-initiated streams (0 = off)"),
+        Arg::new("pool_rotate_drain")
+            .long("pool-rotate-drain")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64).range(1..=60))
+            .default_value("5")
+            .help("Seconds to drain in-flight packets on rotated-out reverse streams"),
+        Arg::new("pool_stagger_min_ms")
+            .long("pool-stagger-min-ms")
+            .required(false)
+            .value_name("MS")
+            .value_parser(value_parser!(u64).range(0..=5000))
+            .default_value("150")
+            .help("Minimum startup jitter in ms between reverse pool handshakes"),
+        Arg::new("pool_stagger_max_ms")
+            .long("pool-stagger-max-ms")
+            .required(false)
+            .value_name("MS")
+            .value_parser(value_parser!(u64).range(0..=10000))
+            .default_value("300")
+            .help("Maximum startup jitter in ms between reverse pool handshakes"),
+        Arg::new("auto_preferred")
+            .long("auto-preferred")
+            .required(false)
+            .value_name("DIR")
+            .value_parser(["forward", "reverse"])
+            .default_value("forward")
+            .help("Preferred FakeTCP initiation direction in auto mode (forward | reverse)"),
+        Arg::new("auto_failover_delay")
+            .long("auto-failover-delay")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64).range(5..=300))
+            .default_value("15")
+            .help("Seconds of degraded pool before the reserve direction refills in auto mode"),
+        Arg::new("auto_failback")
+            .long("auto-failback")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .conflicts_with("no_auto_failback")
+            .help(
+                "Enable smooth canary failback to the preferred direction in auto mode (default)",
+            ),
+        Arg::new("no_auto_failback")
+            .long("no-auto-failback")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Disable automatic failback to the preferred direction in auto mode"),
+        Arg::new("auto_failback_probe")
+            .long("auto-failback-probe")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64).range(30..=3600))
+            .default_value("120")
+            .help("Base interval in seconds between canary failback probes in auto mode"),
     ]
 }
 
@@ -180,6 +430,10 @@ fn monotonic_start() -> Instant {
 fn now_epoch_secs() -> u64 {
     // Anchor to a non-zero monotonic offset so 0 remains a valid "unset" sentinel.
     monotonic_start().elapsed().as_secs() + 1
+}
+
+fn now_epoch_ms() -> u64 {
+    monotonic_start().elapsed().as_millis() as u64 + 1_000
 }
 
 fn now_epoch_us() -> u64 {
@@ -211,9 +465,12 @@ pub fn jittered_rotation_interval(base: Duration) -> Duration {
 
 struct PoolStream {
     id: u64,
+    direction: StreamDirection,
     sock: Arc<Socket>,
     fec: Option<Arc<Fec>>,
     created_at: Instant,
+    ready: AtomicBool,
+    ready_notify: Arc<Notify>,
     draining: AtomicBool,
     cancel: CancellationToken,
     incoming_notify: Arc<Notify>,
@@ -221,7 +478,9 @@ struct PoolStream {
 
 impl PoolStream {
     fn is_selectable(&self) -> bool {
-        !self.draining.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+        self.ready.load(Ordering::Acquire)
+            && !self.draining.load(Ordering::Acquire)
+            && !self.cancel.is_cancelled()
     }
 
     async fn send_mux_frame(&self, session_id: u32, kind: FrameKind, payload: &[u8]) -> bool {
@@ -234,7 +493,7 @@ impl PoolStream {
 
 /// How many sessions an end keeps, and which one makes room for a new one when it is full.
 ///
-/// Uplink traffic proves nothing, as anyone can send it. A reply means that AmneziaWG answered
+/// Uplink traffic proves nothing, as anyone can send it. A reply means that the upstream UDP peer answered
 /// the session. Sessions without one are not closed early, though: after a restart every user
 /// starts out that way, and one that only sends keepalives may not get a reply for long.
 #[derive(Clone, Copy)]
@@ -509,6 +768,8 @@ struct PoolState {
     clients: RwLock<ClientRegistry>,
     metrics: Arc<Metrics>,
     replenish_notify: Notify,
+    trim_notify: Notify,
+    rotation_grace_until_ms: AtomicU64,
 }
 
 impl PoolState {
@@ -522,7 +783,15 @@ impl PoolState {
             clients: RwLock::new(ClientRegistry::new()),
             metrics,
             replenish_notify: Notify::new(),
+            trim_notify: Notify::new(),
+            rotation_grace_until_ms: AtomicU64::new(0),
         })
+    }
+
+    fn set_rotation_grace(&self, duration: Duration) {
+        let until = now_epoch_ms().saturating_add(duration.as_millis() as u64);
+        self.rotation_grace_until_ms
+            .fetch_max(until, Ordering::AcqRel);
     }
 
     async fn recompute_healthy_ids(&self) -> (usize, usize) {
@@ -532,9 +801,15 @@ impl PoolState {
         let mut healthy_ids = self.healthy_ids.write().await;
         let mut healthy = Vec::new();
         let mut draining = 0usize;
+        let mut fwd_healthy = 0usize;
+        let mut rev_healthy = 0usize;
         for (&id, s) in streams.iter() {
             if s.is_selectable() {
                 healthy.push(id);
+                match s.direction {
+                    StreamDirection::Forward => fwd_healthy += 1,
+                    StreamDirection::Reverse => rev_healthy += 1,
+                }
             } else if s.draining.load(Ordering::Acquire) && !s.cancel.is_cancelled() {
                 draining += 1;
             }
@@ -543,7 +818,23 @@ impl PoolState {
         let healthy_len = healthy.len();
         *healthy_ids = Arc::new(healthy);
         self.metrics.set_stream_counts(healthy_len, draining);
+        self.metrics.set_stream_directions(fwd_healthy, rev_healthy);
         (healthy_len, draining)
+    }
+
+    async fn direction_counts(&self) -> (usize, usize) {
+        let streams = self.streams.read().await;
+        let mut fwd = 0usize;
+        let mut rev = 0usize;
+        for s in streams.values() {
+            if s.is_selectable() {
+                match s.direction {
+                    StreamDirection::Forward => fwd += 1,
+                    StreamDirection::Reverse => rev += 1,
+                }
+            }
+        }
+        (fwd, rev)
     }
 
     async fn insert_stream(&self, stream: Arc<PoolStream>) {
@@ -555,9 +846,11 @@ impl PoolState {
         let removed = self.streams.write().await.remove(&stream_id);
         if let Some(stream) = removed {
             let was_draining = stream.draining.load(Ordering::Acquire);
+            let was_ready = stream.ready.load(Ordering::Acquire);
             stream.cancel.cancel();
+            stream.ready_notify.notify_waiters();
             self.recompute_healthy_ids().await;
-            if count_failover && !was_draining {
+            if count_failover && !was_draining && was_ready {
                 self.metrics.inc_failovers();
             }
             self.replenish_notify.notify_one();
@@ -569,16 +862,21 @@ impl PoolState {
             self.streams.write().await.drain().map(|(_, s)| s).collect();
         for s in streams {
             s.cancel.cancel();
+            s.ready_notify.notify_waiters();
         }
         *self.healthy_ids.write().await = Arc::new(Vec::new());
         self.metrics.set_stream_counts(0, 0);
+        self.metrics.set_stream_directions(0, 0);
     }
 
-    async fn oldest_healthy_stream(&self) -> Option<Arc<PoolStream>> {
+    async fn oldest_healthy_stream(
+        &self,
+        direction: Option<StreamDirection>,
+    ) -> Option<Arc<PoolStream>> {
         let streams = self.streams.read().await;
         streams
             .values()
-            .filter(|s| s.is_selectable())
+            .filter(|s| s.is_selectable() && direction.is_none_or(|d| s.direction == d))
             .min_by_key(|s| s.created_at)
             .cloned()
     }
@@ -586,41 +884,183 @@ impl PoolState {
     async fn get_stream(&self, stream_id: u64) -> Option<Arc<PoolStream>> {
         self.streams.read().await.get(&stream_id).cloned()
     }
+
+    /// Marks `target` draining, sends `DrainNotice` to the server, waits `drain_dur`, then removes it.
+    fn spawn_drain_and_remove(
+        self: &Arc<Self>,
+        target: Arc<PoolStream>,
+        drain_dur: Duration,
+        count_failback: bool,
+        shutdown: CancellationToken,
+    ) {
+        if target.draining.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.recompute_healthy_ids().await;
+            let _ = target.send_mux_frame(0, FrameKind::DrainNotice, &[]).await;
+            if count_failback {
+                state.metrics.inc_failbacks();
+            }
+            tokio::select! {
+                _ = time::sleep(drain_dur) => {}
+                _ = target.cancel.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+            }
+            state.remove_stream(target.id, false).await;
+        });
+    }
+
+    /// Single trimming arbiter on the client: trims excess healthy streams above `target_size`,
+    /// preferring to evict non-preferred streams first.
+    async fn trim_excess(
+        self: &Arc<Self>,
+        target_size: usize,
+        preferred: StreamDirection,
+        drain_dur: Duration,
+        shutdown: &CancellationToken,
+    ) {
+        let non_preferred = match preferred {
+            StreamDirection::Forward => StreamDirection::Reverse,
+            StreamDirection::Reverse => StreamDirection::Forward,
+        };
+        loop {
+            let healthy_len = self.healthy_ids.read().await.len();
+            if healthy_len <= target_size {
+                break;
+            }
+            let grace_until = self.rotation_grace_until_ms.load(Ordering::Acquire);
+            if now_epoch_ms() < grace_until && healthy_len <= target_size + 1 {
+                break;
+            }
+            let (target, is_failback) = match self.oldest_healthy_stream(Some(non_preferred)).await
+            {
+                Some(s) => (s, true),
+                None => match self.oldest_healthy_stream(None).await {
+                    Some(s) => (s, false),
+                    None => break,
+                },
+            };
+            if target.draining.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            self.recompute_healthy_ids().await;
+            let state = self.clone();
+            let sd = shutdown.clone();
+            tokio::spawn(async move {
+                let _ = target.send_mux_frame(0, FrameKind::DrainNotice, &[]).await;
+                if is_failback {
+                    state.metrics.inc_failbacks();
+                }
+                tokio::select! {
+                    _ = time::sleep(drain_dur) => {}
+                    _ = target.cancel.cancelled() => {}
+                    _ = sd.cancelled() => {}
+                }
+                state.remove_stream(target.id, false).await;
+            });
+        }
+    }
 }
 
 /// Runs the persistent multi-stream FakeTCP pool on the client (bridge) side.
 pub async fn run_client_pool(
     stack: Stack,
     udp_sock: Arc<UdpSocket>,
-    remote_addr: SocketAddr,
+    remote_addr: Option<SocketAddr>,
     cfg: ClientPoolConfig,
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
-    let stack = Arc::new(Mutex::new(stack));
+    metrics.set_connect_mode(cfg.connect_mode);
+    let (dialer, mut listener) = stack.split();
     let state = PoolState::new(metrics.clone());
     let cfg = Arc::new(cfg);
 
     info!(
-        "Starting WyTunnel persistent pool: target_streams={}, rotate_interval={:?}, drain={:?}, stagger={:?}..{:?}",
-        cfg.pool_size, cfg.rotate_interval, cfg.rotate_drain, cfg.stagger_min, cfg.stagger_max
+        "Starting WyTunnel persistent pool: connect_mode={}, target_streams={}, rotate_interval={:?}, drain={:?}, stagger={:?}..{:?}",
+        cfg.connect_mode.as_str(),
+        cfg.pool_size,
+        cfg.rotate_interval,
+        cfg.rotate_drain,
+        cfg.stagger_min,
+        cfg.stagger_max
     );
 
-    // 1. Pool maintainer (staggered startup + instant async recovery when any stream drops).
-    {
-        let stack = stack.clone();
+    // 1a. Reverse stream acceptor (active in `reverse` and `auto`).
+    if matches!(cfg.connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
         let state = state.clone();
         let udp_sock = udp_sock.clone();
         let cfg = cfg.clone();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
+            loop {
+                let sock = tokio::select! {
+                    s = listener.accept() => s,
+                    _ = shutdown.cancelled() => return,
+                };
+                let state = state.clone();
+                let udp_sock = udp_sock.clone();
+                let cfg = cfg.clone();
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    if let Some(stream) = attach_client_stream(
+                        sock,
+                        StreamDirection::Reverse,
+                        &cfg,
+                        &state,
+                        &udp_sock,
+                        &shutdown,
+                    )
+                    .await
+                    {
+                        info!(
+                            "Accepted reverse pool stream #{} ({}/{})",
+                            stream.id,
+                            state.healthy_ids.read().await.len(),
+                            cfg.pool_size
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    // 1b. Forward pool maintainer (active in `forward`, and in `auto` either as primary or as
+    // delayed reserve when `auto_preferred == Reverse`).
+    if let Some(target_addr) = remote_addr
+        && matches!(cfg.connect_mode, ConnectMode::Forward | ConnectMode::Auto)
+    {
+        let dialer = dialer.clone();
+        let state = state.clone();
+        let udp_sock = udp_sock.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        let is_reserve =
+            cfg.connect_mode == ConnectMode::Auto && cfg.auto_preferred == StreamDirection::Reverse;
+        tokio::spawn(async move {
             let mut backoff = Duration::from_millis(200);
+            let mut degraded_since: Option<Instant> = None;
             loop {
                 if shutdown.is_cancelled() {
                     return;
                 }
                 let current_healthy = state.healthy_ids.read().await.len();
                 if current_healthy < cfg.pool_size {
+                    if is_reserve {
+                        let since = *degraded_since.get_or_insert_with(Instant::now);
+                        let elapsed = since.elapsed();
+                        if elapsed < cfg.auto_failover_delay {
+                            let wait =
+                                (cfg.auto_failover_delay - elapsed).min(Duration::from_millis(250));
+                            tokio::select! {
+                                _ = time::sleep(wait) => {}
+                                _ = shutdown.cancelled() => return,
+                            }
+                            continue;
+                        }
+                    }
                     let jitter = random_jitter_duration(cfg.stagger_min, cfg.stagger_max);
                     if !jitter.is_zero() {
                         tokio::select! {
@@ -628,10 +1068,24 @@ pub async fn run_client_pool(
                             _ = shutdown.cancelled() => return,
                         }
                     }
-                    match connect_pool_stream(&stack, remote_addr, &cfg, &state, &udp_sock).await {
-                        Some(stream_id) => {
+                    if state.healthy_ids.read().await.len() >= cfg.pool_size {
+                        degraded_since = None;
+                        continue;
+                    }
+                    match connect_pool_stream(
+                        &dialer,
+                        target_addr,
+                        &cfg,
+                        &state,
+                        &udp_sock,
+                        &shutdown,
+                    )
+                    .await
+                    {
+                        Some(stream) => {
                             info!(
-                                "Pool stream #{stream_id} established ({}/{})",
+                                "Pool stream #{} established ({}/{})",
+                                stream.id,
                                 state.healthy_ids.read().await.len(),
                                 cfg.pool_size
                             );
@@ -640,7 +1094,7 @@ pub async fn run_client_pool(
                         }
                         None => {
                             warn!(
-                                "Failed to open pool stream to {remote_addr}, retrying in {:?}",
+                                "Failed to open pool stream to {target_addr}, retrying in {:?}",
                                 backoff
                             );
                             tokio::select! {
@@ -651,20 +1105,162 @@ pub async fn run_client_pool(
                             continue;
                         }
                     }
+                } else {
+                    degraded_since = None;
                 }
 
                 tokio::select! {
                     _ = state.replenish_notify.notified() => {}
-                    _ = time::sleep(Duration::from_secs(5)) => {}
+                    _ = time::sleep(Duration::from_secs(1)) => {}
                     _ = shutdown.cancelled() => return,
                 }
             }
         });
     }
 
-    // 2. Seamless background tunnel rotator (proactive N+1 -> drain oldest -> close).
-    if !cfg.rotate_interval.is_zero() {
-        let stack = stack.clone();
+    // 1c. Client trimming arbiter (single source of truth for excess stream eviction).
+    if matches!(cfg.connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+        let state = state.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        let preferred = if cfg.connect_mode == ConnectMode::Reverse {
+            StreamDirection::Reverse
+        } else {
+            cfg.auto_preferred
+        };
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = state.trim_notify.notified() => {}
+                    _ = time::sleep(Duration::from_secs(1)) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                state
+                    .trim_excess(cfg.pool_size, preferred, cfg.rotate_drain, &shutdown)
+                    .await;
+            }
+        });
+    }
+
+    // 1d. Two-phase canary failback on client (`auto` with `preferred == Forward` and `auto_failback`).
+    if cfg.connect_mode == ConnectMode::Auto
+        && cfg.auto_preferred == StreamDirection::Forward
+        && cfg.auto_failback
+        && let Some(target_addr) = remote_addr
+    {
+        let dialer = dialer.clone();
+        let state = state.clone();
+        let udp_sock = udp_sock.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut probe_interval = cfg.auto_failback_probe;
+            loop {
+                tokio::select! {
+                    _ = time::sleep(probe_interval) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                let (_fwd, rev) = state.direction_counts().await;
+                if rev == 0 {
+                    probe_interval = cfg.auto_failback_probe;
+                    continue;
+                }
+
+                // Phase 1 (Canary): open 1 preferred forward stream (must pass 1st-PONG gate).
+                state.set_rotation_grace(cfg.rotate_drain + Duration::from_secs(5));
+                let Some(canary) =
+                    connect_pool_stream(&dialer, target_addr, &cfg, &state, &udp_sock, &shutdown)
+                        .await
+                else {
+                    probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                    debug!(
+                        "Auto failback canary probe failed; backing off to {:?}",
+                        probe_interval
+                    );
+                    continue;
+                };
+
+                // Drain 1 oldest reverse stream (now 1 forward canary + N-1 reverse).
+                if let Some(old_rev) = state
+                    .oldest_healthy_stream(Some(StreamDirection::Reverse))
+                    .await
+                {
+                    state.spawn_drain_and_remove(old_rev, cfg.rotate_drain, true, shutdown.clone());
+                }
+
+                // Observe canary stream for `canary_observe` (default 30s).
+                let survived = tokio::select! {
+                    _ = time::sleep(cfg.canary_observe) => !canary.cancel.is_cancelled() && canary.is_selectable(),
+                    _ = canary.cancel.cancelled() => false,
+                    _ = shutdown.cancelled() => return,
+                };
+                if !survived {
+                    probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                    warn!(
+                        "Auto failback canary stream #{} failed within {:?}; backing off to {:?}",
+                        canary.id, cfg.canary_observe, probe_interval
+                    );
+                    continue;
+                }
+
+                // Phase 2 (Bulk): canary survived; smoothly migrate remaining reverse streams.
+                probe_interval = cfg.auto_failback_probe;
+                info!(
+                    "Auto failback canary stream #{} survived {:?}; migrating remaining reverse streams",
+                    canary.id, cfg.canary_observe
+                );
+                loop {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    let (_fwd, rev_left) = state.direction_counts().await;
+                    if rev_left == 0 {
+                        break;
+                    }
+                    let jitter = random_jitter_duration(cfg.stagger_min, cfg.stagger_max);
+                    if !jitter.is_zero() {
+                        tokio::select! {
+                            _ = time::sleep(jitter) => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
+                    state.set_rotation_grace(cfg.rotate_drain + Duration::from_secs(5));
+                    let Some(_new_fwd) = connect_pool_stream(
+                        &dialer,
+                        target_addr,
+                        &cfg,
+                        &state,
+                        &udp_sock,
+                        &shutdown,
+                    )
+                    .await
+                    else {
+                        probe_interval =
+                            next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                        break;
+                    };
+                    if let Some(old_rev) = state
+                        .oldest_healthy_stream(Some(StreamDirection::Reverse))
+                        .await
+                    {
+                        state.spawn_drain_and_remove(
+                            old_rev,
+                            cfg.rotate_drain,
+                            true,
+                            shutdown.clone(),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
+    // 2. Seamless background tunnel rotator for Forward streams (proactive N+1 -> drain oldest -> close).
+    if !cfg.rotate_interval.is_zero()
+        && let Some(target_addr) = remote_addr
+        && matches!(cfg.connect_mode, ConnectMode::Forward | ConnectMode::Auto)
+    {
+        let dialer = dialer.clone();
         let state = state.clone();
         let udp_sock = udp_sock.clone();
         let cfg = cfg.clone();
@@ -679,22 +1275,26 @@ pub async fn run_client_pool(
                 if state.healthy_ids.read().await.len() < cfg.pool_size {
                     continue;
                 }
-                let Some(oldest) = state.oldest_healthy_stream().await else {
+                let Some(oldest) = state
+                    .oldest_healthy_stream(Some(StreamDirection::Forward))
+                    .await
+                else {
                     continue;
                 };
                 info!(
-                    "Scheduled pool rotation: opening replacement for oldest stream #{}",
+                    "Scheduled pool rotation: opening replacement for oldest forward stream #{}",
                     oldest.id
                 );
-                // Open replacement stream (N+1) BEFORE draining the oldest stream.
-                let Some(new_id) =
-                    connect_pool_stream(&stack, remote_addr, &cfg, &state, &udp_sock).await
+                state.set_rotation_grace(cfg.rotate_drain + Duration::from_secs(5));
+                let Some(new_stream) =
+                    connect_pool_stream(&dialer, target_addr, &cfg, &state, &udp_sock, &shutdown)
+                        .await
                 else {
                     warn!("Scheduled pool rotation skipped: unable to open replacement stream");
                     continue;
                 };
+                let new_id = new_stream.id;
 
-                // Re-check after connect in case `oldest` died while handshaking the replacement.
                 let drain_target = if state.healthy_ids.read().await.len() <= cfg.pool_size {
                     None
                 } else if state
@@ -704,7 +1304,9 @@ pub async fn run_client_pool(
                 {
                     Some(oldest)
                 } else {
-                    state.oldest_healthy_stream().await
+                    state
+                        .oldest_healthy_stream(Some(StreamDirection::Forward))
+                        .await
                 };
 
                 if let Some(target) = drain_target {
@@ -716,7 +1318,6 @@ pub async fn run_client_pool(
                         target.id, cfg.rotate_drain
                     );
 
-                    // Drain in-flight packets on oldest stream before teardown.
                     tokio::select! {
                         _ = time::sleep(cfg.rotate_drain) => {}
                         _ = target.cancel.cancelled() => {}
@@ -725,20 +1326,6 @@ pub async fn run_client_pool(
 
                     state.remove_stream(target.id, false).await;
                     state.metrics.inc_rotations();
-                }
-
-                // Trim any excess selectable streams left behind by concurrent drops/recoveries.
-                while state.healthy_ids.read().await.len() > cfg.pool_size {
-                    let Some(extra) = state.oldest_healthy_stream().await else {
-                        break;
-                    };
-                    if extra.id == new_id && state.healthy_ids.read().await.len() <= cfg.pool_size {
-                        break;
-                    }
-                    extra.draining.store(true, Ordering::Release);
-                    state.recompute_healthy_ids().await;
-                    let _ = extra.send_mux_frame(0, FrameKind::DrainNotice, &[]).await;
-                    state.remove_stream(extra.id, false).await;
                 }
 
                 info!(
@@ -884,26 +1471,44 @@ async fn send_ping(stream: &PoolStream, pool_id: u64) -> bool {
 }
 
 async fn connect_pool_stream(
-    stack: &Arc<Mutex<Stack>>,
+    dialer: &StackDialer,
     remote_addr: SocketAddr,
     cfg: &Arc<ClientPoolConfig>,
     state: &Arc<PoolState>,
     udp_sock: &Arc<UdpSocket>,
-) -> Option<u64> {
-    let sock = {
-        let s = stack.lock().await;
-        s.connect_merging(remote_addr, cfg.merges).await?
-    };
+    shutdown: &CancellationToken,
+) -> Option<Arc<PoolStream>> {
+    let sock = dialer.connect_merging(remote_addr, cfg.merges).await?;
+    attach_client_stream(
+        sock,
+        StreamDirection::Forward,
+        cfg,
+        state,
+        udp_sock,
+        shutdown,
+    )
+    .await
+}
 
-    if let Some(ref p) = cfg.handshake.build_outgoing(PeerRole::Client) {
+async fn attach_client_stream(
+    sock: Socket,
+    direction: StreamDirection,
+    cfg: &Arc<ClientPoolConfig>,
+    state: &Arc<PoolState>,
+    udp_sock: &Arc<UdpSocket>,
+    shutdown: &CancellationToken,
+) -> Option<Arc<PoolStream>> {
+    let hs_role = PeerRole::for_tcp_initiator(direction == StreamDirection::Forward);
+    if let Some(ref p) = cfg.handshake.build_outgoing(hs_role) {
         if sock.send(p).await.is_none() {
             error!("Failed to send handshake packet on new pool stream");
             return None;
         }
         debug!(
-            "Sent {} handshake packet ({} bytes) on new pool stream: {sock}",
+            "Sent {} handshake packet ({} bytes, role={:?}) on new pool stream: {sock}",
             cfg.handshake.mode_name(),
-            p.len()
+            p.len(),
+            hs_role
         );
     }
 
@@ -927,9 +1532,12 @@ async fn connect_pool_stream(
 
     let stream = Arc::new(PoolStream {
         id,
+        direction,
         sock,
         fec: fec.clone(),
         created_at: Instant::now(),
+        ready: AtomicBool::new(false),
+        ready_notify: Arc::new(Notify::new()),
         draining: AtomicBool::new(false),
         cancel: CancellationToken::new(),
         incoming_notify: Arc::new(Notify::new()),
@@ -958,20 +1566,19 @@ async fn connect_pool_stream(
         let st = state.clone();
         let udp = udp_sock.clone();
         let filter_hs = cfg.filter_handshake;
+        let drain_dur = cfg.rotate_drain;
+        let sd = shutdown.clone();
         let matcher = if filter_hs {
-            Some(HandshakeMatcher::new(
-                cfg.handshake.clone(),
-                PeerRole::Client,
-            ))
+            Some(HandshakeMatcher::new(cfg.handshake.clone(), hs_role))
         } else {
             None
         };
         tokio::spawn(async move {
-            pool_client_rx_loop(s, st, udp, filter_hs, matcher).await;
+            pool_client_rx_loop(s, st, udp, filter_hs, matcher, drain_dur, sd).await;
         });
     }
 
-    // Spawn keepalive + RTT ping watchdog for this pool stream.
+    // Spawn keepalive + RTT ping watchdog for this pool stream (sends immediate warm-up PING).
     {
         let s = stream.clone();
         let st = state.clone();
@@ -981,7 +1588,32 @@ async fn connect_pool_stream(
         });
     }
 
-    Some(id)
+    // Unified 1st-PONG readiness gate: stream stays excluded from `healthy_ids` until the peer
+    // proves end-to-end reachability by replying PONG to the warm-up PING.
+    {
+        let notified = stream.ready_notify.notified();
+        if !stream.ready.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = notified => {}
+                _ = time::sleep(cfg.pong_ready_timeout) => {}
+                _ = stream.cancel.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+            }
+        }
+    }
+    if stream.ready.load(Ordering::Acquire) && !stream.cancel.is_cancelled() {
+        state.trim_notify.notify_one();
+        Some(stream)
+    } else {
+        warn!(
+            "Pool stream #{} ({}) failed 1st-PONG readiness gate within {:?}; closing",
+            stream.id,
+            direction.as_str(),
+            cfg.pong_ready_timeout
+        );
+        state.remove_stream(stream.id, false).await;
+        None
+    }
 }
 
 async fn pool_client_rx_loop(
@@ -990,6 +1622,8 @@ async fn pool_client_rx_loop(
     udp_sock: Arc<UdpSocket>,
     mut filter_handshake: bool,
     handshake_matcher: Option<HandshakeMatcher>,
+    drain_dur: Duration,
+    shutdown: CancellationToken,
 ) {
     let mut recovered = Vec::new();
     let mut prev_fec_recovered = 0u64;
@@ -1024,7 +1658,7 @@ async fn pool_client_rx_loop(
             filter_handshake = false;
             if first_matches {
                 debug!(
-                    "Filtered server handshake packet on pool stream #{}",
+                    "Filtered peer handshake packet on pool stream #{}",
                     stream.id
                 );
                 if datagrams.iter().count() <= 1 {
@@ -1042,7 +1676,8 @@ async fn pool_client_rx_loop(
         match stream.fec {
             None => {
                 for raw in datagrams.iter().skip(skip_first) {
-                    handle_client_mux_frame(raw, &state, &udp_sock).await;
+                    handle_client_mux_frame(raw, &stream, &state, &udp_sock, drain_dur, &shutdown)
+                        .await;
                 }
             }
             Some(ref fec) => {
@@ -1052,7 +1687,10 @@ async fn pool_client_rx_loop(
                     });
                 }
                 for frame in &decoded_frames {
-                    handle_client_mux_frame(frame, &state, &udp_sock).await;
+                    handle_client_mux_frame(
+                        frame, &stream, &state, &udp_sock, drain_dur, &shutdown,
+                    )
+                    .await;
                 }
                 let snap = fec.stats_snapshot();
                 let d_rec = snap.recovered.saturating_sub(prev_fec_recovered);
@@ -1070,7 +1708,14 @@ async fn pool_client_rx_loop(
     }
 }
 
-async fn handle_client_mux_frame(frame: &[u8], state: &Arc<PoolState>, udp_sock: &Arc<UdpSocket>) {
+async fn handle_client_mux_frame(
+    frame: &[u8],
+    stream: &Arc<PoolStream>,
+    state: &Arc<PoolState>,
+    udp_sock: &Arc<UdpSocket>,
+    drain_dur: Duration,
+    shutdown: &CancellationToken,
+) {
     let Some(mux_frame) = mux::decode(frame) else {
         trace!("Ignoring malformed mux frame ({} bytes)", frame.len());
         return;
@@ -1099,6 +1744,11 @@ async fn handle_client_mux_frame(frame: &[u8], state: &Arc<PoolState>, udp_sock:
             }
         }
         FrameKind::Pong => {
+            if !stream.ready.swap(true, Ordering::AcqRel) {
+                state.recompute_healthy_ids().await;
+                stream.ready_notify.notify_waiters();
+                state.trim_notify.notify_one();
+            }
             if let Some(sent_us) = mux::decode_timestamp_us(mux_frame.payload) {
                 let rtt_us = now_epoch_us().saturating_sub(sent_us);
                 if rtt_us > 0 && rtt_us < 30_000_000 {
@@ -1106,7 +1756,27 @@ async fn handle_client_mux_frame(frame: &[u8], state: &Arc<PoolState>, udp_sock:
                 }
             }
         }
-        FrameKind::Ping | FrameKind::DrainNotice | FrameKind::PoolHello => {}
+        FrameKind::DrainNotice => {
+            if !stream.draining.swap(true, Ordering::AcqRel) {
+                info!(
+                    "Pool stream #{} entered drain notice from server; migrating uplink",
+                    stream.id
+                );
+                state.recompute_healthy_ids().await;
+                let st = state.clone();
+                let s = stream.clone();
+                let sd = shutdown.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = time::sleep(drain_dur) => {}
+                        _ = s.cancel.cancelled() => {}
+                        _ = sd.cancelled() => {}
+                    }
+                    st.remove_stream(s.id, false).await;
+                });
+            }
+        }
+        FrameKind::Ping | FrameKind::PoolHello => {}
     }
 }
 
@@ -1183,6 +1853,7 @@ async fn pool_client_keepalive_loop(
 
 const SERVER_DRAIN_EXPIRY_SECS: u64 = 30;
 const SERVER_MIN_STREAM_IDLE_SECS: u64 = 90;
+const SERVER_BIDIR_MIN_STREAM_IDLE_SECS: u64 = 45;
 
 // Locking: `ServerPoolState::topology` first, then the table of one bucket. Never two tables, and
 // never the topology while holding a table. All changes need the topology, so each one is atomic.
@@ -1202,11 +1873,15 @@ type PoolBucketKey = (IpAddr, BucketId);
 
 struct ServerStreamHandle {
     id: u64,
+    direction: StreamDirection,
+    created_at: Instant,
     peer_ip: IpAddr,
     sock: Arc<Socket>,
     fec: Option<Arc<Fec>>,
     /// The first bucket of the stream, see [`ServerStreamHandle::bucket`].
     bucket_slot: OnceLock<Arc<ClientPoolBucket>>,
+    hello_received: AtomicBool,
+    hello_notify: Arc<Notify>,
     last_rx_sec: AtomicU64,
     drain_deadline_sec: AtomicU64,
     draining: AtomicBool,
@@ -1216,6 +1891,13 @@ struct ServerStreamHandle {
 impl ServerStreamHandle {
     fn is_selectable(&self) -> bool {
         !self.draining.load(Ordering::Acquire) && !self.cancel.is_cancelled()
+    }
+
+    async fn send_mux_frame(&self, session_id: u32, kind: FrameKind, payload: &[u8]) -> bool {
+        let mut buf = mux::encode_with_headroom(HEADROOM, session_id, kind, payload);
+        fec::send_datagram(&self.sock, self.fec.as_deref(), &mut buf)
+            .await
+            .is_some()
     }
 
     /// The bucket that the stream is in now, without locking.
@@ -1339,6 +2021,9 @@ impl ClientPoolBucket {
 struct Topology {
     closed: bool,
     buckets: HashMap<PoolBucketKey, Arc<ClientPoolBucket>>,
+    /// Latest confirmed `pool_id` per peer IP so reverse/auto counts ignore dying buckets from a
+    /// previous client restart.
+    active_pool_by_peer: HashMap<IpAddr, u64>,
     unassigned: HashMap<u64, Arc<ServerStreamHandle>>,
     /// All sessions, in order of creation.
     sessions: BTreeMap<u64, Arc<ServerPeer>>,
@@ -1404,6 +2089,7 @@ struct ServerPoolState {
     /// One for each session socket, held until the task that reads it ends.
     session_permits: Arc<Semaphore>,
     metrics: Arc<Metrics>,
+    replenish_notify: Notify,
 }
 
 impl ServerPoolState {
@@ -1413,6 +2099,7 @@ impl ServerPoolState {
             limits,
             session_permits: Arc::new(Semaphore::new(limits.max + SESSION_PERMIT_SLACK)),
             metrics,
+            replenish_notify: Notify::new(),
         })
     }
 
@@ -1422,21 +2109,64 @@ impl ServerPoolState {
 
     /// With the topology locked, so that older numbers cannot overwrite newer ones.
     fn publish_streams(&self, topology: &Topology) {
-        let (mut healthy, mut draining, mut provisional) = (0, 0, 0);
+        let (mut healthy, mut draining, mut provisional, mut fwd_healthy, mut rev_healthy) =
+            (0, 0, 0, 0, 0);
         for bucket in topology.buckets.values() {
             let table = bucket.table();
             healthy += table.healthy.len();
-            draining += table
-                .streams
-                .values()
-                .filter(|s| s.draining.load(Ordering::Acquire) && !s.cancel.is_cancelled())
-                .count();
+            for s in table.streams.values() {
+                if s.is_selectable() {
+                    match s.direction {
+                        StreamDirection::Forward => fwd_healthy += 1,
+                        StreamDirection::Reverse => rev_healthy += 1,
+                    }
+                } else if s.draining.load(Ordering::Acquire) && !s.cancel.is_cancelled() {
+                    draining += 1;
+                }
+            }
             if matches!(bucket.key.1, BucketId::Provisional(_)) {
                 provisional += table.streams.len();
             }
         }
         self.metrics.set_stream_counts(healthy, draining);
+        self.metrics.set_stream_directions(fwd_healthy, rev_healthy);
         self.metrics.set_provisional_streams(provisional);
+    }
+
+    /// Returns `(total_healthy, forward_healthy, reverse_healthy)` for the active pool bucket of
+    /// `peer_ip` (ignoring stale buckets from prior client restarts).
+    fn active_bucket_counts(&self, peer_ip: IpAddr) -> (usize, usize, usize) {
+        let topology = self.lock();
+        let Some(&pool_id) = topology.active_pool_by_peer.get(&peer_ip) else {
+            return (0, 0, 0);
+        };
+        let Some(bucket) = topology.buckets.get(&(peer_ip, BucketId::Pool(pool_id))) else {
+            return (0, 0, 0);
+        };
+        let table = bucket.table();
+        let (mut fwd, mut rev) = (0usize, 0usize);
+        for s in table.streams.values() {
+            if s.is_selectable() {
+                match s.direction {
+                    StreamDirection::Forward => fwd += 1,
+                    StreamDirection::Reverse => rev += 1,
+                }
+            }
+        }
+        (fwd + rev, fwd, rev)
+    }
+
+    fn oldest_healthy_reverse_stream(&self, peer_ip: IpAddr) -> Option<Arc<ServerStreamHandle>> {
+        let topology = self.lock();
+        let &pool_id = topology.active_pool_by_peer.get(&peer_ip)?;
+        let bucket = topology.buckets.get(&(peer_ip, BucketId::Pool(pool_id)))?;
+        let table = bucket.table();
+        table
+            .streams
+            .values()
+            .filter(|s| s.is_selectable() && s.direction == StreamDirection::Reverse)
+            .min_by_key(|s| s.created_at)
+            .cloned()
     }
 
     fn publish_sessions(&self, topology: &Topology) {
@@ -1508,6 +2238,11 @@ impl ServerPoolState {
                 bucket
             }
         };
+        if let Some(pid) = pool_id {
+            topology.active_pool_by_peer.insert(stream.peer_ip, pid);
+            stream.hello_received.store(true, Ordering::Release);
+            stream.hello_notify.notify_waiters();
+        }
         self.publish_streams(&topology);
         self.publish_sessions(&topology);
         debug!("Pool stream #{} is in {:?}", stream.id, bucket.key);
@@ -1557,6 +2292,9 @@ impl ServerPoolState {
         }
         self.publish_streams(&topology);
         self.publish_sessions(&topology);
+        drop(topology);
+        stream.hello_notify.notify_waiters();
+        self.replenish_notify.notify_one();
     }
 
     fn reap_idle(&self, ttl_secs: u64, now_sec: u64) {
@@ -1594,6 +2332,7 @@ impl ServerPoolState {
         }
         for stream in &streams {
             stream.cancel.cancel();
+            stream.hello_notify.notify_waiters();
         }
         for peer in &peers {
             topology.forget(peer);
@@ -1763,10 +2502,11 @@ fn promote(
     to
 }
 
-/// Runs `wytunnel_server` in persistent multi-stream pool multiplexing mode.
+/// Runs `wytunnel_server` in persistent multi-stream pool multiplexing mode (backward-compatible
+/// forward-only entry point).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_server_pool(
-    mut stack: Stack,
+    stack: Stack,
     remote_addr: SocketAddr,
     fec_config: Option<FecConfig>,
     keepalive: KeepaliveConfig,
@@ -1777,23 +2517,86 @@ pub async fn run_server_pool(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    run_server_pool_with_config(
+        stack,
+        remote_addr,
+        ServerPoolConfig {
+            connect_mode: ConnectMode::Forward,
+            reverse_remote: None,
+            pool_size: 0,
+            rotate_interval: Duration::ZERO,
+            rotate_drain: Duration::from_secs(5),
+            stagger_min: Duration::from_millis(150),
+            stagger_max: Duration::from_millis(300),
+            client_ttl,
+            auto_preferred: StreamDirection::Forward,
+            auto_failover_delay: Duration::from_secs(15),
+            auto_failback: true,
+            auto_failback_probe: Duration::from_secs(120),
+            canary_observe: DEFAULT_CANARY_OBSERVE,
+            hello_wait_timeout: DEFAULT_SERVER_HELLO_WAIT_TIMEOUT,
+            fec: fec_config,
+            keepalive,
+            handshake,
+            filter_handshake,
+            fwmark,
+            merges: false,
+        },
+        metrics,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs `wytunnel_server` in persistent multi-stream pool multiplexing mode (`forward`, `reverse`,
+/// or `auto`).
+pub async fn run_server_pool_with_config(
+    stack: Stack,
+    remote_addr: SocketAddr,
+    cfg: ServerPoolConfig,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    metrics.set_connect_mode(cfg.connect_mode);
+    let (dialer, mut listener) = stack.split();
     let next_stream_id = Arc::new(AtomicU64::new(1));
     let server_state = ServerPoolState::new(metrics, SERVER_LIMITS);
-    let stream_idle_secs = keepalive.time.map_or(SERVER_MIN_STREAM_IDLE_SECS, |t| {
-        t.as_secs()
-            .saturating_mul(3)
-            .max(SERVER_MIN_STREAM_IDLE_SECS)
-    });
+    let cfg = Arc::new(cfg);
+
+    let stream_idle_secs = match cfg.connect_mode {
+        ConnectMode::Forward => cfg.keepalive.time.map_or(SERVER_MIN_STREAM_IDLE_SECS, |t| {
+            t.as_secs()
+                .saturating_mul(3)
+                .max(SERVER_MIN_STREAM_IDLE_SECS)
+        }),
+        ConnectMode::Reverse | ConnectMode::Auto => {
+            cfg.keepalive.time.map_or(SERVER_MIN_STREAM_IDLE_SECS, |t| {
+                let retries_window = cfg
+                    .keepalive
+                    .interval
+                    .as_secs()
+                    .saturating_mul(u64::from(cfg.keepalive.retries));
+                t.as_secs()
+                    .saturating_add(retries_window)
+                    .saturating_add(10)
+                    .max(SERVER_BIDIR_MIN_STREAM_IDLE_SECS)
+            })
+        }
+    };
 
     info!(
-        "Starting WyTunnel server in --pool-mode (target={}, client_ttl={:?}, stream_idle_timeout={}s)",
-        remote_addr, client_ttl, stream_idle_secs
+        "Starting WyTunnel server in --pool-mode (connect_mode={}, target={}, pool_size={}, client_ttl={:?}, stream_idle_timeout={}s)",
+        cfg.connect_mode.as_str(),
+        remote_addr,
+        cfg.pool_size,
+        cfg.client_ttl,
+        stream_idle_secs
     );
 
     // Idle peer + empty bucket reaper.
     {
         let ss = server_state.clone();
-        let ttl_secs = client_ttl.as_secs();
+        let ttl_secs = cfg.client_ttl.as_secs();
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             let mut ticker = time::interval(Duration::from_secs(30));
@@ -1808,9 +2611,266 @@ pub async fn run_server_pool(
         });
     }
 
+    // Reverse dialer / maintainer (active in `reverse` and `auto`).
+    if let Some(bridge_addr) = cfg.reverse_remote
+        && cfg.pool_size > 0
+        && matches!(cfg.connect_mode, ConnectMode::Reverse | ConnectMode::Auto)
+    {
+        let dialer = dialer.clone();
+        let ss = server_state.clone();
+        let next_id = next_stream_id.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        let is_reserve =
+            cfg.connect_mode == ConnectMode::Auto && cfg.auto_preferred == StreamDirection::Forward;
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(200);
+            let mut degraded_since: Option<Instant> = None;
+            loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
+                let (active_total, _fwd, _rev) = ss.active_bucket_counts(bridge_addr.ip());
+                if active_total < cfg.pool_size {
+                    if is_reserve {
+                        let since = *degraded_since.get_or_insert_with(Instant::now);
+                        let elapsed = since.elapsed();
+                        if elapsed < cfg.auto_failover_delay {
+                            let wait =
+                                (cfg.auto_failover_delay - elapsed).min(Duration::from_millis(250));
+                            tokio::select! {
+                                _ = time::sleep(wait) => {}
+                                _ = shutdown.cancelled() => return,
+                            }
+                            continue;
+                        }
+                    }
+                    let jitter = random_jitter_duration(cfg.stagger_min, cfg.stagger_max);
+                    if !jitter.is_zero() {
+                        tokio::select! {
+                            _ = time::sleep(jitter) => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
+                    let (recheck_total, _, _) = ss.active_bucket_counts(bridge_addr.ip());
+                    if recheck_total >= cfg.pool_size {
+                        degraded_since = None;
+                        continue;
+                    }
+                    match open_server_reverse_stream(
+                        &dialer,
+                        bridge_addr,
+                        remote_addr,
+                        &next_id,
+                        &ss,
+                        &cfg,
+                        stream_idle_secs,
+                        &shutdown,
+                    )
+                    .await
+                    {
+                        Some(handle) => {
+                            info!(
+                                "Established reverse pool stream #{} to {bridge_addr}",
+                                handle.id
+                            );
+                            backoff = Duration::from_millis(200);
+                            continue;
+                        }
+                        None => {
+                            warn!(
+                                "Failed to open reverse pool stream to {bridge_addr}, retrying in {:?}",
+                                backoff
+                            );
+                            tokio::select! {
+                                _ = time::sleep(backoff) => {}
+                                _ = shutdown.cancelled() => return,
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                            continue;
+                        }
+                    }
+                } else {
+                    degraded_since = None;
+                }
+
+                tokio::select! {
+                    _ = ss.replenish_notify.notified() => {}
+                    _ = time::sleep(Duration::from_secs(1)) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+            }
+        });
+    }
+
+    // Reverse rotator (rotates only server-initiated reverse streams).
+    if let Some(bridge_addr) = cfg.reverse_remote
+        && cfg.pool_size > 0
+        && !cfg.rotate_interval.is_zero()
+        && matches!(cfg.connect_mode, ConnectMode::Reverse | ConnectMode::Auto)
+    {
+        let dialer = dialer.clone();
+        let ss = server_state.clone();
+        let next_id = next_stream_id.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                let wait = jittered_rotation_interval(cfg.rotate_interval);
+                tokio::select! {
+                    _ = time::sleep(wait) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                let (active_total, _, rev_count) = ss.active_bucket_counts(bridge_addr.ip());
+                if active_total < cfg.pool_size || rev_count == 0 {
+                    continue;
+                }
+                let Some(oldest) = ss.oldest_healthy_reverse_stream(bridge_addr.ip()) else {
+                    continue;
+                };
+                info!(
+                    "Scheduled reverse pool rotation: opening replacement for oldest reverse stream #{}",
+                    oldest.id
+                );
+                let Some(new_stream) = open_server_reverse_stream(
+                    &dialer,
+                    bridge_addr,
+                    remote_addr,
+                    &next_id,
+                    &ss,
+                    &cfg,
+                    stream_idle_secs,
+                    &shutdown,
+                )
+                .await
+                else {
+                    warn!("Scheduled reverse pool rotation skipped: unable to open replacement");
+                    continue;
+                };
+
+                ss.mark_draining(&oldest);
+                let _ = oldest.send_mux_frame(0, FrameKind::DrainNotice, &[]).await;
+                info!(
+                    "Reverse pool rotation: replacement #{} live, draining stream #{} for {:?}",
+                    new_stream.id, oldest.id, cfg.rotate_drain
+                );
+                tokio::select! {
+                    _ = time::sleep(cfg.rotate_drain) => {}
+                    _ = oldest.cancel.cancelled() => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                ss.remove_stream(&oldest);
+                ss.metrics.inc_rotations();
+            }
+        });
+    }
+
+    // Two-phase canary failback on server (`auto` with `preferred == Reverse` and `auto_failback`).
+    if let Some(bridge_addr) = cfg.reverse_remote
+        && cfg.pool_size > 0
+        && cfg.connect_mode == ConnectMode::Auto
+        && cfg.auto_preferred == StreamDirection::Reverse
+        && cfg.auto_failback
+    {
+        let dialer = dialer.clone();
+        let ss = server_state.clone();
+        let next_id = next_stream_id.clone();
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let mut probe_interval = cfg.auto_failback_probe;
+            loop {
+                tokio::select! {
+                    _ = time::sleep(probe_interval) => {}
+                    _ = shutdown.cancelled() => return,
+                }
+                let (_, fwd_count, _) = ss.active_bucket_counts(bridge_addr.ip());
+                if fwd_count == 0 {
+                    probe_interval = cfg.auto_failback_probe;
+                    continue;
+                }
+
+                // Phase 1 (Canary): open 1 reverse stream; client arbiter trims 1 forward stream.
+                let Some(canary) = open_server_reverse_stream(
+                    &dialer,
+                    bridge_addr,
+                    remote_addr,
+                    &next_id,
+                    &ss,
+                    &cfg,
+                    stream_idle_secs,
+                    &shutdown,
+                )
+                .await
+                else {
+                    probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                    continue;
+                };
+
+                let survived = tokio::select! {
+                    _ = time::sleep(cfg.canary_observe) => !canary.cancel.is_cancelled() && canary.is_selectable(),
+                    _ = canary.cancel.cancelled() => false,
+                    _ = shutdown.cancelled() => return,
+                };
+                if !survived {
+                    probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                    warn!(
+                        "Reverse auto failback canary stream #{} failed within {:?}; backing off to {:?}",
+                        canary.id, cfg.canary_observe, probe_interval
+                    );
+                    continue;
+                }
+
+                // Phase 2 (Bulk): migrate remaining forward streams by opening reverse replacements.
+                probe_interval = cfg.auto_failback_probe;
+                loop {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    let (_, fwd_left, _) = ss.active_bucket_counts(bridge_addr.ip());
+                    if fwd_left == 0 {
+                        break;
+                    }
+                    let jitter = random_jitter_duration(cfg.stagger_min, cfg.stagger_max);
+                    if !jitter.is_zero() {
+                        tokio::select! {
+                            _ = time::sleep(jitter) => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                    }
+                    if open_server_reverse_stream(
+                        &dialer,
+                        bridge_addr,
+                        remote_addr,
+                        &next_id,
+                        &ss,
+                        &cfg,
+                        stream_idle_secs,
+                        &shutdown,
+                    )
+                    .await
+                    .is_none()
+                    {
+                        probe_interval =
+                            next_failback_backoff(probe_interval, cfg.auto_failback_probe);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    // Forward stream acceptor (active in `forward` and `auto`; in `reverse` just awaits shutdown).
+    if cfg.connect_mode == ConnectMode::Reverse {
+        shutdown.cancelled().await;
+        info!("Shutting down server pool");
+        server_state.shutdown_all();
+        return Ok(());
+    }
+
     loop {
         let sock = tokio::select! {
-            s = stack.accept() => s,
+            s = listener.accept() => s,
             _ = shutdown.cancelled() => {
                 info!("Shutting down server pool");
                 server_state.shutdown_all();
@@ -1823,28 +2883,35 @@ pub async fn run_server_pool(
         info!("Accepted pool stream #{id}: {sock}");
 
         let ss = server_state.clone();
-        let hs_spec = handshake.clone();
+        let cfg = cfg.clone();
         let shutdown_child = shutdown.clone();
         tokio::spawn(async move {
-            if let Some(ref p) = hs_spec.build_outgoing(PeerRole::Server) {
+            let hs_role = PeerRole::for_tcp_initiator(false);
+            if let Some(ref p) = cfg.handshake.build_outgoing(hs_role) {
                 if sock.send(p).await.is_none() {
                     error!("Failed to send server handshake packet on pool stream #{id}");
                     return;
                 }
                 debug!(
                     "Sent {} server handshake packet ({} bytes) on pool stream #{id}",
-                    hs_spec.mode_name(),
+                    cfg.handshake.mode_name(),
                     p.len()
                 );
             }
 
-            let fec = fec_config.map(|c| Arc::new(Fec::new(c, format!("srv-pool#{id} {sock}"))));
+            let fec = cfg
+                .fec
+                .map(|c| Arc::new(Fec::new(c, format!("srv-pool#{id} {sock}"))));
             let handle = Arc::new(ServerStreamHandle {
                 id,
+                direction: StreamDirection::Forward,
+                created_at: Instant::now(),
                 peer_ip,
                 sock: Arc::new(sock),
                 fec: fec.clone(),
                 bucket_slot: OnceLock::new(),
+                hello_received: AtomicBool::new(false),
+                hello_notify: Arc::new(Notify::new()),
                 last_rx_sec: AtomicU64::new(now_epoch_secs()),
                 drain_deadline_sec: AtomicU64::new(0),
                 draining: AtomicBool::new(false),
@@ -1855,36 +2922,153 @@ pub async fn run_server_pool(
                 return;
             }
 
-            if let Some(ref fec_arc) = fec {
-                let h = handle.clone();
-                let f = fec_arc.clone();
-                let ss_fec = ss.clone();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _ = f.run_flusher(&h.sock) => ss_fec.remove_stream(&h),
-                        _ = h.cancel.cancelled() => {}
-                    }
-                });
-            }
-
-            let matcher = if filter_handshake {
-                Some(HandshakeMatcher::new(hs_spec, PeerRole::Server))
-            } else {
-                None
-            };
-            server_pool_stream_rx(
-                handle.clone(),
-                ss.clone(),
+            spawn_server_stream_tasks(
+                handle,
+                ss,
                 remote_addr,
-                fwmark,
-                filter_handshake,
-                matcher,
+                cfg.fwmark,
+                cfg.handshake.clone(),
+                cfg.filter_handshake,
+                hs_role,
                 stream_idle_secs,
                 shutdown_child,
-            )
-            .await;
-            ss.remove_stream(&handle);
+            );
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_server_stream_tasks(
+    handle: Arc<ServerStreamHandle>,
+    ss: Arc<ServerPoolState>,
+    remote_addr: SocketAddr,
+    fwmark: Option<u32>,
+    hs_spec: HandshakeSpec,
+    filter_handshake: bool,
+    hs_role: PeerRole,
+    stream_idle_secs: u64,
+    shutdown_child: CancellationToken,
+) {
+    if let Some(ref fec_arc) = handle.fec {
+        let h = handle.clone();
+        let f = fec_arc.clone();
+        let ss_fec = ss.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = f.run_flusher(&h.sock) => ss_fec.remove_stream(&h),
+                _ = h.cancel.cancelled() => {}
+            }
+        });
+    }
+
+    let matcher = if filter_handshake {
+        Some(HandshakeMatcher::new(hs_spec, hs_role))
+    } else {
+        None
+    };
+    tokio::spawn(async move {
+        server_pool_stream_rx(
+            handle.clone(),
+            ss.clone(),
+            remote_addr,
+            fwmark,
+            filter_handshake,
+            matcher,
+            stream_idle_secs,
+            shutdown_child,
+        )
+        .await;
+        ss.remove_stream(&handle);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_server_reverse_stream(
+    dialer: &StackDialer,
+    bridge_addr: SocketAddr,
+    remote_addr: SocketAddr,
+    next_stream_id: &Arc<AtomicU64>,
+    ss: &Arc<ServerPoolState>,
+    cfg: &Arc<ServerPoolConfig>,
+    stream_idle_secs: u64,
+    shutdown: &CancellationToken,
+) -> Option<Arc<ServerStreamHandle>> {
+    let sock = dialer.connect_merging(bridge_addr, cfg.merges).await?;
+    let id = next_stream_id.fetch_add(1, Ordering::Relaxed);
+    let peer_ip = sock.remote_addr().ip();
+
+    // Server initiated SYN -> speaks PeerRole::Client (ClientHello / HTTP GET).
+    let hs_role = PeerRole::for_tcp_initiator(true);
+    if let Some(ref p) = cfg.handshake.build_outgoing(hs_role) {
+        if sock.send(p).await.is_none() {
+            error!("Failed to send reverse handshake packet on server stream #{id}");
+            return None;
+        }
+        debug!(
+            "Sent {} reverse handshake packet ({} bytes, role={:?}) on server stream #{id}",
+            cfg.handshake.mode_name(),
+            p.len(),
+            hs_role
+        );
+    }
+
+    let fec = cfg
+        .fec
+        .map(|c| Arc::new(Fec::new(c, format!("srv-rev-pool#{id} {sock}"))));
+    let handle = Arc::new(ServerStreamHandle {
+        id,
+        direction: StreamDirection::Reverse,
+        created_at: Instant::now(),
+        peer_ip,
+        sock: Arc::new(sock),
+        fec,
+        bucket_slot: OnceLock::new(),
+        hello_received: AtomicBool::new(false),
+        hello_notify: Arc::new(Notify::new()),
+        last_rx_sec: AtomicU64::new(now_epoch_secs()),
+        drain_deadline_sec: AtomicU64::new(0),
+        draining: AtomicBool::new(false),
+        cancel: CancellationToken::new(),
+    });
+
+    if !ss.register_unassigned(&handle) {
+        return None;
+    }
+
+    spawn_server_stream_tasks(
+        handle.clone(),
+        ss.clone(),
+        remote_addr,
+        cfg.fwmark,
+        cfg.handshake.clone(),
+        cfg.filter_handshake,
+        hs_role,
+        stream_idle_secs,
+        shutdown.clone(),
+    );
+
+    // Wait for POOL_HELLO(pool_id) from the bridge so the stream binds to the active bucket.
+    {
+        let notified = handle.hello_notify.notified();
+        if !handle.hello_received.load(Ordering::Acquire) {
+            tokio::select! {
+                _ = notified => {}
+                _ = time::sleep(cfg.hello_wait_timeout) => {}
+                _ = handle.cancel.cancelled() => {}
+                _ = shutdown.cancelled() => {}
+            }
+        }
+    }
+
+    if handle.hello_received.load(Ordering::Acquire) && !handle.cancel.is_cancelled() {
+        Some(handle)
+    } else {
+        warn!(
+            "Reverse pool stream #{id} to {bridge_addr} did not receive POOL_HELLO within {:?}; closing",
+            cfg.hello_wait_timeout
+        );
+        ss.remove_stream(&handle);
+        None
     }
 }
 
@@ -2212,7 +3396,7 @@ mod tests {
         rest[..end].parse().unwrap()
     }
 
-    /// A pool server in front of a UDP socket that stands in for AmneziaWG.
+    /// A pool server in front of a UDP socket that stands in for the upstream UDP peer.
     struct TestServer {
         client: Stack,
         awg: UdpSocket,
@@ -2258,7 +3442,7 @@ mod tests {
                 .expect("connect")
         }
 
-        /// Sends one datagram and returns the address AmneziaWG sees it from.
+        /// Sends one datagram and returns the address the upstream UDP peer sees it from.
         async fn source_of(&self, stream: &Socket, session_id: u32) -> SocketAddr {
             send_frame(stream, session_id, FrameKind::Data, b"up").await;
             let mut buf = [0u8; 64];
@@ -2312,7 +3496,7 @@ mod tests {
         tokio::spawn(run_client_pool(
             client,
             Arc::new(udp.unwrap()),
-            SERVER_ADDR,
+            Some(SERVER_ADDR),
             ClientPoolConfig {
                 pool_size: 1,
                 rotate_interval: Duration::ZERO,
@@ -2328,6 +3512,13 @@ mod tests {
                 handshake: HandshakeSpec::None,
                 filter_handshake: false,
                 merges: false,
+                connect_mode: ConnectMode::Forward,
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_secs(15),
+                auto_failback: true,
+                auto_failback_probe: Duration::from_secs(120),
+                canary_observe: DEFAULT_CANARY_OBSERVE,
+                pong_ready_timeout: DEFAULT_PONG_READY_TIMEOUT,
             },
             Metrics::new("client", "pool", false, None, 1),
             shutdown.clone(),
@@ -2337,7 +3528,17 @@ mod tests {
         let mut kinds = Vec::new();
         while kinds.iter().filter(|&&k| k == FrameKind::Ping).count() < 2 {
             let batch = within("frames", stream.recv_batch()).await.unwrap();
-            kinds.extend(batch.iter().filter_map(mux::decode).map(|f| f.kind));
+            for raw in batch.iter() {
+                if let Some(frame) = mux::decode(raw) {
+                    if frame.kind == FrameKind::Ping
+                        && let Some(ts) = mux::decode_timestamp_us(frame.payload)
+                    {
+                        let pong = mux::encode_pong(0, ts);
+                        let _ = stream.send(&pong).await;
+                    }
+                    kinds.push(frame.kind);
+                }
+            }
         }
         shutdown.cancel();
 
@@ -2411,10 +3612,14 @@ mod tests {
         fn unregistered(&self, id: u64) -> Arc<ServerStreamHandle> {
             Arc::new(ServerStreamHandle {
                 id,
+                direction: StreamDirection::Forward,
+                created_at: Instant::now(),
                 peer_ip: CLIENT_IP.into(),
                 sock: self.sock.clone(),
                 fec: None,
                 bucket_slot: OnceLock::new(),
+                hello_received: AtomicBool::new(false),
+                hello_notify: Arc::new(Notify::new()),
                 last_rx_sec: AtomicU64::new(1),
                 drain_deadline_sec: AtomicU64::new(0),
                 draining: AtomicBool::new(false),
@@ -2803,5 +4008,535 @@ mod tests {
             assert!(j <= Duration::from_secs(3105));
         }
         assert_eq!(jittered_rotation_interval(Duration::ZERO), Duration::ZERO);
+    }
+
+    const CLIENT_LISTEN_PORT: u16 = 14100;
+    const CLIENT_REVERSE_ADDR: SocketAddr =
+        SocketAddr::V4(std::net::SocketAddrV4::new(CLIENT_IP, CLIENT_LISTEN_PORT));
+
+    #[derive(Default)]
+    struct LinkFilter {
+        /// Drop SYN packets going client -> server (blocks forward connect).
+        drop_fwd_syn: AtomicBool,
+        /// Drop data packets going server -> client on forward streams (simulates post-SYN TSPU blackhole).
+        drop_fwd_server_data: AtomicBool,
+        /// Drop all packets going client -> server on forward streams after SYN/ACK.
+        drop_fwd_all: AtomicBool,
+    }
+
+    fn filterable_stacks() -> (Stack, Stack, Arc<LinkFilter>) {
+        let (client_tun, client_end) = Tun::test_pair(false).unwrap();
+        let (server_tun, server_end) = Tun::test_pair(false).unwrap();
+        let (client_end, server_end) = (Arc::new(client_end), Arc::new(server_end));
+        let filter = Arc::new(LinkFilter::default());
+
+        // Client -> Server link
+        {
+            let from = client_end.clone();
+            let to = server_end.clone();
+            let f = filter.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = from.recv(&mut buf).await {
+                    if n >= 40 {
+                        let dport = u16::from_be_bytes([buf[22], buf[23]]);
+                        let flags = buf[33];
+                        let is_fwd = dport == SERVER_ADDR.port();
+                        if is_fwd && f.drop_fwd_all.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if is_fwd && (flags & 0x02) != 0 && f.drop_fwd_syn.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                    }
+                    let _ = to.send(&buf[..n]).await;
+                }
+            });
+        }
+        // Server -> Client link
+        {
+            let from = server_end;
+            let to = client_end;
+            let f = filter.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = from.recv(&mut buf).await {
+                    if n >= 40 {
+                        let sport = u16::from_be_bytes([buf[20], buf[21]]);
+                        let payload_len = n.saturating_sub(40);
+                        let is_fwd = sport == SERVER_ADDR.port();
+                        if is_fwd && f.drop_fwd_all.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        if is_fwd
+                            && payload_len > 0
+                            && f.drop_fwd_server_data.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+                    }
+                    let _ = to.send(&buf[..n]).await;
+                }
+            });
+        }
+
+        let mut client = Stack::new(vec![client_tun], CLIENT_IP, None, Merge::Never);
+        let mut server = Stack::new(vec![server_tun], SERVER_IP, None, Merge::Never);
+        client.listen(CLIENT_LISTEN_PORT);
+        server.listen(SERVER_ADDR.port());
+        (client, server, filter)
+    }
+
+    async fn wait_until<F: Fn() -> bool>(what: &str, timeout: Duration, pred: F) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return;
+            }
+            time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("condition not met within {timeout:?}: {what}");
+    }
+
+    #[tokio::test]
+    async fn client_stream_requires_first_pong_before_healthy() {
+        let (client, mut server) = stacks();
+        let udp =
+            crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap();
+        let metrics = Metrics::new("client", "pool", false, None, 1);
+        let shutdown = CancellationToken::new();
+
+        tokio::spawn(run_client_pool(
+            client,
+            Arc::new(udp),
+            Some(SERVER_ADDR),
+            ClientPoolConfig {
+                pool_size: 1,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(100),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                merges: false,
+                connect_mode: ConnectMode::Forward,
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_secs(5),
+                auto_failback: false,
+                auto_failback_probe: Duration::from_secs(60),
+                canary_observe: Duration::from_millis(200),
+                pong_ready_timeout: Duration::from_millis(400),
+            },
+            metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        let stream = within("accept", server.accept()).await;
+        // Wait for PING, do NOT reply PONG yet -> healthyStreams must stay 0.
+        let mut ping_ts = None;
+        while ping_ts.is_none() {
+            let batch = within("ping", stream.recv_batch()).await.unwrap();
+            for raw in batch.iter() {
+                if let Some(f) = mux::decode(raw)
+                    && f.kind == FrameKind::Ping
+                {
+                    ping_ts = mux::decode_timestamp_us(f.payload);
+                }
+            }
+        }
+        assert_eq!(metric(&metrics, "healthyStreams"), 0);
+        // Reply PONG -> stream becomes healthy!
+        let pong = mux::encode_pong(0, ping_ts.unwrap());
+        stream.send(&pong).await.unwrap();
+        wait_until("healthyStreams == 1", Duration::from_secs(2), || {
+            metric(&metrics, "healthyStreams") == 1
+                && metric(&metrics, "forwardHealthyStreams") == 1
+        })
+        .await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn client_handles_server_drain_notice() {
+        let (client, mut server) = stacks();
+        let udp =
+            crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap();
+        let metrics = Metrics::new("client", "pool", false, None, 1);
+        let shutdown = CancellationToken::new();
+
+        tokio::spawn(run_client_pool(
+            client,
+            Arc::new(udp),
+            Some(SERVER_ADDR),
+            ClientPoolConfig {
+                pool_size: 1,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(120),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                merges: false,
+                connect_mode: ConnectMode::Forward,
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_secs(5),
+                auto_failback: false,
+                auto_failback_probe: Duration::from_secs(60),
+                canary_observe: Duration::from_millis(200),
+                pong_ready_timeout: Duration::from_secs(2),
+            },
+            metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        let stream = within("accept", server.accept()).await;
+        // Reply to first PING so stream becomes healthy.
+        loop {
+            let batch = within("ping", stream.recv_batch()).await.unwrap();
+            if let Some(ts) = batch
+                .iter()
+                .filter_map(mux::decode)
+                .find(|f| f.kind == FrameKind::Ping)
+                .and_then(|f| mux::decode_timestamp_us(f.payload))
+            {
+                let pong = mux::encode_pong(0, ts);
+                stream.send(&pong).await.unwrap();
+                break;
+            }
+        }
+        wait_until("healthy == 1", Duration::from_secs(2), || {
+            metric(&metrics, "healthyStreams") == 1
+        })
+        .await;
+
+        // Server sends DrainNotice -> client marks stream draining immediately.
+        send_frame(&stream, 0, FrameKind::DrainNotice, &[]).await;
+        wait_until("draining >= 1", Duration::from_secs(2), || {
+            metric(&metrics, "drainingStreams") >= 1
+        })
+        .await;
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn reverse_mode_server_dials_and_exchanges_udp_with_dpi_handshake() {
+        let (client_stack, server_stack, _filter) = filterable_stacks();
+        let client_udp = Arc::new(
+            crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
+        );
+        let client_udp_addr = client_udp.local_addr().unwrap();
+        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let awg_addr = awg.local_addr().unwrap();
+
+        let hs = HandshakeSpec::Tls13 {
+            sni: Some("cdn.example.net".to_owned()),
+        };
+        let c_metrics = Metrics::new("client", "pool", false, None, 2);
+        let s_metrics = Metrics::new("server", "pool", false, None, 2);
+        let shutdown = CancellationToken::new();
+
+        tokio::spawn(run_client_pool(
+            client_stack,
+            client_udp,
+            None,
+            ClientPoolConfig {
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(100),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: hs.clone(),
+                filter_handshake: true,
+                merges: false,
+                connect_mode: ConnectMode::Reverse,
+                auto_preferred: StreamDirection::Reverse,
+                auto_failover_delay: Duration::from_secs(5),
+                auto_failback: false,
+                auto_failback_probe: Duration::from_secs(60),
+                canary_observe: Duration::from_millis(200),
+                pong_ready_timeout: Duration::from_secs(2),
+            },
+            c_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        tokio::spawn(run_server_pool_with_config(
+            server_stack,
+            awg_addr,
+            ServerPoolConfig {
+                connect_mode: ConnectMode::Reverse,
+                reverse_remote: Some(CLIENT_REVERSE_ADDR),
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(100),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                auto_preferred: StreamDirection::Reverse,
+                auto_failover_delay: Duration::from_secs(5),
+                auto_failback: false,
+                auto_failback_probe: Duration::from_secs(60),
+                canary_observe: Duration::from_millis(200),
+                hello_wait_timeout: Duration::from_secs(3),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: hs,
+                filter_handshake: true,
+                fwmark: None,
+                merges: false,
+            },
+            s_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        wait_until("2 reverse streams ready", Duration::from_secs(4), || {
+            metric(&c_metrics, "healthyStreams") == 2
+                && metric(&c_metrics, "reverseHealthyStreams") == 2
+                && metric(&s_metrics, "reverseHealthyStreams") == 2
+        })
+        .await;
+
+        // End-to-end UDP round-trip through reverse FakeTCP + TLS 1.3 handshake!
+        let user_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        user_udp
+            .send_to(b"hello-reverse", client_udp_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (n, src) = within("awg recv", awg.recv_from(&mut buf)).await.unwrap();
+        assert_eq!(&buf[..n], b"hello-reverse");
+        awg.send_to(b"world-reverse", src).await.unwrap();
+        let (n2, _) = within("user recv", user_udp.recv_from(&mut buf))
+            .await
+            .unwrap();
+        assert_eq!(&buf[..n2], b"world-reverse");
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn auto_forward_post_syn_blackhole_does_not_evict_reverse() {
+        let (client_stack, server_stack, filter) = filterable_stacks();
+        // Start with forward SYN blocked so reverse fills the pool.
+        filter.drop_fwd_syn.store(true, Ordering::Relaxed);
+        // Also blackhole forward server->client data (post-SYN TSPU drop) even if SYN opens.
+        filter.drop_fwd_server_data.store(true, Ordering::Relaxed);
+
+        let client_udp = Arc::new(
+            crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
+        );
+        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let c_metrics = Metrics::new("client", "pool", false, None, 2);
+        let s_metrics = Metrics::new("server", "pool", false, None, 2);
+        let shutdown = CancellationToken::new();
+
+        tokio::spawn(run_client_pool(
+            client_stack,
+            client_udp,
+            Some(SERVER_ADDR),
+            ClientPoolConfig {
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(80),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                merges: false,
+                connect_mode: ConnectMode::Auto,
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_millis(200),
+                auto_failback: true,
+                auto_failback_probe: Duration::from_millis(250),
+                canary_observe: Duration::from_millis(250),
+                pong_ready_timeout: Duration::from_millis(200),
+            },
+            c_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        tokio::spawn(run_server_pool_with_config(
+            server_stack,
+            awg.local_addr().unwrap(),
+            ServerPoolConfig {
+                connect_mode: ConnectMode::Auto,
+                reverse_remote: Some(CLIENT_REVERSE_ADDR),
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(80),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_millis(200),
+                auto_failback: true,
+                auto_failback_probe: Duration::from_millis(250),
+                canary_observe: Duration::from_millis(250),
+                hello_wait_timeout: Duration::from_secs(2),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                fwmark: None,
+                merges: false,
+            },
+            s_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        wait_until("reverse fills to 2", Duration::from_secs(4), || {
+            metric(&c_metrics, "reverseHealthyStreams") == 2
+        })
+        .await;
+
+        // Now allow forward SYN/SYN-ACK/ACK, while keeping server->client data blackholed!
+        filter.drop_fwd_syn.store(false, Ordering::Relaxed);
+        time::sleep(Duration::from_millis(700)).await;
+
+        assert_eq!(
+            metric(&c_metrics, "reverseHealthyStreams"),
+            2,
+            "post-SYN blackholed forward probe must never evict live reverse streams"
+        );
+        assert_eq!(metric(&c_metrics, "forwardHealthyStreams"), 0);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn auto_failover_and_two_phase_canary_failback() {
+        let (client_stack, server_stack, filter) = filterable_stacks();
+        filter.drop_fwd_syn.store(true, Ordering::Relaxed);
+
+        let client_udp = Arc::new(
+            crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
+        );
+        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let c_metrics = Metrics::new("client", "pool", false, None, 2);
+        let s_metrics = Metrics::new("server", "pool", false, None, 2);
+        let shutdown = CancellationToken::new();
+
+        tokio::spawn(run_client_pool(
+            client_stack,
+            client_udp,
+            Some(SERVER_ADDR),
+            ClientPoolConfig {
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(60),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                merges: false,
+                connect_mode: ConnectMode::Auto,
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_millis(200),
+                auto_failback: true,
+                auto_failback_probe: Duration::from_millis(250),
+                canary_observe: Duration::from_millis(200),
+                pong_ready_timeout: Duration::from_secs(2),
+            },
+            c_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        tokio::spawn(run_server_pool_with_config(
+            server_stack,
+            awg.local_addr().unwrap(),
+            ServerPoolConfig {
+                connect_mode: ConnectMode::Auto,
+                reverse_remote: Some(CLIENT_REVERSE_ADDR),
+                pool_size: 2,
+                rotate_interval: Duration::ZERO,
+                rotate_drain: Duration::from_millis(60),
+                stagger_min: Duration::ZERO,
+                stagger_max: Duration::ZERO,
+                client_ttl: Duration::from_secs(60),
+                auto_preferred: StreamDirection::Forward,
+                auto_failover_delay: Duration::from_millis(200),
+                auto_failback: true,
+                auto_failback_probe: Duration::from_millis(250),
+                canary_observe: Duration::from_millis(200),
+                hello_wait_timeout: Duration::from_secs(2),
+                fec: None,
+                keepalive: KeepaliveConfig::default(),
+                handshake: HandshakeSpec::None,
+                filter_handshake: false,
+                fwmark: None,
+                merges: false,
+            },
+            s_metrics.clone(),
+            shutdown.clone(),
+        ));
+
+        // 1. Failover to reverse while forward SYN is blocked.
+        wait_until("failover to 2 reverse", Duration::from_secs(4), || {
+            metric(&c_metrics, "reverseHealthyStreams") == 2
+                && metric(&c_metrics, "healthyStreams") == 2
+        })
+        .await;
+
+        // 2. Unblock forward -> canary + bulk failback returns cleanly to 2 forward, 0 reverse.
+        filter.drop_fwd_syn.store(false, Ordering::Relaxed);
+        wait_until(
+            "canary+bulk failback to 2 forward",
+            Duration::from_secs(5),
+            || {
+                metric(&c_metrics, "forwardHealthyStreams") == 2
+                    && metric(&c_metrics, "reverseHealthyStreams") == 0
+                    && metric(&c_metrics, "healthyStreams") == 2
+                    && metric(&c_metrics, "failbacksTotal") >= 2
+            },
+        )
+        .await;
+
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn auto_failback_canary_death_backs_off_and_preserves_reserve() {
+        let base = Duration::from_secs(120);
+        assert_eq!(next_failback_backoff(base, base), Duration::from_secs(240));
+        assert_eq!(
+            next_failback_backoff(Duration::from_secs(240), base),
+            Duration::from_secs(480)
+        );
+        assert_eq!(
+            next_failback_backoff(Duration::from_secs(480), base),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            next_failback_backoff(Duration::from_secs(600), base),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_active_pool_id_handles_client_restart() {
+        let t = TestState::new(SERVER_LIMITS).await;
+        let old_s = t.stream(1);
+        t.state.bind_stream(&old_s, Some(100)).unwrap();
+        assert_eq!(t.state.active_bucket_counts(CLIENT_IP.into()), (1, 1, 0));
+
+        // Client restarts with a new pool_id=200 while old_s is still open/draining.
+        let new_s = t.stream(2);
+        t.state.bind_stream(&new_s, Some(200)).unwrap();
+        // Active bucket counts must reflect only the newest active pool_id (200), not 100+200.
+        assert_eq!(t.state.active_bucket_counts(CLIENT_IP.into()), (1, 1, 0));
     }
 }
