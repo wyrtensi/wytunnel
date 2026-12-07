@@ -213,7 +213,7 @@ async fn main() -> io::Result<()> {
         (true, None) => Merge::Always,
         (true, Some(_)) => Merge::WithPeer,
     };
-    let mut stack = Stack::new_with_options(tun, tun_local, tun_local6, merge, legacy_seq);
+    let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
     metrics.set_stack_stats(stack.stats());
     stack.listen(local_port);
     info!("Listening on {}", local_port);

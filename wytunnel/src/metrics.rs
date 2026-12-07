@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +23,69 @@ const MAX_METRICS_CONCURRENT_CONNS: usize = 16;
 const METRICS_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 const METRICS_MAX_REQ_BYTES: usize = 4096;
 
+/// FakeTCP initiation mode for pool transport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConnectMode {
+    #[default]
+    Forward = 0,
+    Reverse = 1,
+    Auto = 2,
+}
+
+impl ConnectMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Reverse,
+            2 => Self::Auto,
+            _ => Self::Forward,
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "forward" => Some(Self::Forward),
+            "reverse" => Some(Self::Reverse),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// TCP initiation direction of an individual pool stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamDirection {
+    /// Initiated by `wytunnel_client` (bridge -> node).
+    Forward,
+    /// Initiated by `wytunnel_server` (node -> bridge).
+    Reverse,
+}
+
+impl StreamDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Forward => "forward",
+            Self::Reverse => "reverse",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "forward" => Some(Self::Forward),
+            "reverse" => Some(Self::Reverse),
+            _ => None,
+        }
+    }
+}
+
 /// Shared atomic runtime metrics updated across direct or pool data paths.
 pub struct Metrics {
     started_at: Instant,
@@ -30,8 +93,11 @@ pub struct Metrics {
     mode: &'static str,
     ebpf_enabled: bool,
     fec_config: Option<(usize, usize)>,
+    connect_mode: AtomicU8,
     target_streams: AtomicUsize,
     healthy_streams: AtomicUsize,
+    forward_healthy_streams: AtomicUsize,
+    reverse_healthy_streams: AtomicUsize,
     draining_streams: AtomicUsize,
     active_sessions: AtomicUsize,
     /// Exponentially smoothed RTT in microseconds (`0` = not yet measured).
@@ -42,6 +108,7 @@ pub struct Metrics {
     fec_lost_groups: AtomicU64,
     keepalive_resets: AtomicU64,
     failovers_total: AtomicU64,
+    failbacks_total: AtomicU64,
     rotations_total: AtomicU64,
     provisional_streams: AtomicUsize,
     unreplied_sessions: AtomicUsize,
@@ -65,8 +132,11 @@ impl Metrics {
             mode,
             ebpf_enabled,
             fec_config: fec_config.map(|c| (c.data_shards, c.parity_shards)),
+            connect_mode: AtomicU8::new(ConnectMode::Forward as u8),
             target_streams: AtomicUsize::new(target_streams),
             healthy_streams: AtomicUsize::new(0),
+            forward_healthy_streams: AtomicUsize::new(0),
+            reverse_healthy_streams: AtomicUsize::new(0),
             draining_streams: AtomicUsize::new(0),
             active_sessions: AtomicUsize::new(0),
             pool_rtt_us: AtomicU64::new(0),
@@ -76,6 +146,7 @@ impl Metrics {
             fec_lost_groups: AtomicU64::new(0),
             keepalive_resets: AtomicU64::new(0),
             failovers_total: AtomicU64::new(0),
+            failbacks_total: AtomicU64::new(0),
             rotations_total: AtomicU64::new(0),
             provisional_streams: AtomicUsize::new(0),
             unreplied_sessions: AtomicUsize::new(0),
@@ -124,9 +195,24 @@ impl Metrics {
         self.active_sessions.fetch_sub(1, Ordering::Relaxed);
     }
 
+    pub fn set_connect_mode(&self, mode: ConnectMode) {
+        self.connect_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
     pub fn set_stream_counts(&self, healthy: usize, draining: usize) {
         self.healthy_streams.store(healthy, Ordering::Relaxed);
         self.draining_streams.store(draining, Ordering::Relaxed);
+    }
+
+    pub fn set_stream_directions(&self, forward_healthy: usize, reverse_healthy: usize) {
+        self.forward_healthy_streams
+            .store(forward_healthy, Ordering::Relaxed);
+        self.reverse_healthy_streams
+            .store(reverse_healthy, Ordering::Relaxed);
+    }
+
+    pub fn inc_failbacks(&self) {
+        self.failbacks_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_rtt_us(&self, sample_us: u64) {
@@ -189,8 +275,17 @@ impl Metrics {
         } else {
             format!("{:.2}", rtt_us as f64 / 1000.0)
         };
+        let connect_mode = ConnectMode::from_u8(self.connect_mode.load(Ordering::Relaxed)).as_str();
         let target_streams = self.target_streams.load(Ordering::Relaxed);
         let healthy_streams = self.healthy_streams.load(Ordering::Relaxed);
+        let forward_healthy_streams = self.forward_healthy_streams.load(Ordering::Relaxed);
+        let reverse_healthy_streams = self.reverse_healthy_streams.load(Ordering::Relaxed);
+        let active_direction = match (forward_healthy_streams, reverse_healthy_streams) {
+            (0, 0) => "none",
+            (_, 0) => "forward",
+            (0, _) => "reverse",
+            _ => "mixed",
+        };
         let draining_streams = self.draining_streams.load(Ordering::Relaxed);
         let active_sessions = self.active_sessions.load(Ordering::Relaxed);
         let rx_packets = self.rx_packets.load(Ordering::Relaxed);
@@ -199,46 +294,59 @@ impl Metrics {
         let fec_lost_groups = self.fec_lost_groups.load(Ordering::Relaxed);
         let keepalive_resets = self.keepalive_resets.load(Ordering::Relaxed);
         let failovers_total = self.failovers_total.load(Ordering::Relaxed);
+        let failbacks_total = self.failbacks_total.load(Ordering::Relaxed);
         let rotations_total = self.rotations_total.load(Ordering::Relaxed);
         let provisional_streams = self.provisional_streams.load(Ordering::Relaxed);
         let unreplied_sessions = self.unreplied_sessions.load(Ordering::Relaxed);
         let sessions_evicted_unreplied = self.sessions_evicted_unreplied.load(Ordering::Relaxed);
         let sessions_evicted_replied = self.sessions_evicted_replied.load(Ordering::Relaxed);
         let sessions_rejected = self.sessions_rejected.load(Ordering::Relaxed);
-        let (rx_queue_drops, half_open_drops) = self.stack.get().map_or((0, 0), |s| {
-            (
-                s.rx_queue_drops.load(Ordering::Relaxed),
-                s.half_open_drops.load(Ordering::Relaxed),
-            )
-        });
+        let (rx_queue_drops, half_open_drops, rejected_syn) =
+            self.stack.get().map_or((0, 0, 0), |s| {
+                (
+                    s.rx_queue_drops.load(Ordering::Relaxed),
+                    s.half_open_drops.load(Ordering::Relaxed),
+                    s.rejected_syn.load(Ordering::Relaxed),
+                )
+            });
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
             concat!(
                 "{{\"version\":\"{version}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
+                "\"connectMode\":\"{connect_mode}\",\"activeDirection\":\"{active_direction}\",",
                 "\"uptimeSec\":{uptime_sec},\"activeSessions\":{active_sessions},",
                 "\"ebpfMode\":\"{ebpf_mode}\",\"fecConfig\":{fec_json},",
-                "\"healthyStreams\":{healthy_streams},\"targetStreams\":{target_streams},",
+                "\"healthyStreams\":{healthy_streams},",
+                "\"forwardHealthyStreams\":{forward_healthy_streams},",
+                "\"reverseHealthyStreams\":{reverse_healthy_streams},",
+                "\"targetStreams\":{target_streams},",
                 "\"drainingStreams\":{draining_streams},\"poolRttMs\":{rtt_json},",
                 "\"rxPackets\":{rx_packets},\"txPackets\":{tx_packets},",
                 "\"fecRecovered\":{fec_recovered},\"fecLostGroups\":{fec_lost_groups},",
                 "\"keepaliveResets\":{keepalive_resets},\"failoversTotal\":{failovers_total},",
+                "\"failbacksTotal\":{failbacks_total},",
                 "\"rotationsTotal\":{rotations_total},",
                 "\"provisionalStreams\":{provisional_streams},",
                 "\"unrepliedSessions\":{unreplied_sessions},",
                 "\"sessionsEvictedUnreplied\":{sessions_evicted_unreplied},",
                 "\"sessionsEvictedReplied\":{sessions_evicted_replied},",
                 "\"sessionsRejected\":{sessions_rejected},",
-                "\"rxQueueDrops\":{rx_queue_drops},\"halfOpenDrops\":{half_open_drops}}}"
+                "\"rxQueueDrops\":{rx_queue_drops},\"halfOpenDrops\":{half_open_drops},",
+                "\"rejectedSyn\":{rejected_syn}}}"
             ),
             version = version,
             role = self.role,
             mode = self.mode,
+            connect_mode = connect_mode,
+            active_direction = active_direction,
             uptime_sec = uptime_sec,
             active_sessions = active_sessions,
             ebpf_mode = ebpf_mode,
             fec_json = fec_json,
             healthy_streams = healthy_streams,
+            forward_healthy_streams = forward_healthy_streams,
+            reverse_healthy_streams = reverse_healthy_streams,
             target_streams = target_streams,
             draining_streams = draining_streams,
             rtt_json = rtt_json,
@@ -248,6 +356,7 @@ impl Metrics {
             fec_lost_groups = fec_lost_groups,
             keepalive_resets = keepalive_resets,
             failovers_total = failovers_total,
+            failbacks_total = failbacks_total,
             rotations_total = rotations_total,
             provisional_streams = provisional_streams,
             unreplied_sessions = unreplied_sessions,
@@ -256,6 +365,7 @@ impl Metrics {
             sessions_rejected = sessions_rejected,
             rx_queue_drops = rx_queue_drops,
             half_open_drops = half_open_drops,
+            rejected_syn = rejected_syn,
         )
     }
 }
@@ -473,5 +583,37 @@ mod tests {
         client.read_to_string(&mut resp).await.unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("\"healthyStreams\":8"));
+    }
+
+    #[test]
+    fn render_json_includes_bidirectional_fields_and_active_direction() {
+        let m = Metrics::new("client", "pool", false, None, 10);
+        m.set_connect_mode(ConnectMode::Auto);
+        let stack_stats = Arc::new(StackStats::default());
+        stack_stats.rejected_syn.store(3, Ordering::Relaxed);
+        m.set_stack_stats(stack_stats);
+
+        m.set_stream_directions(0, 0);
+        let j_none = m.to_json();
+        assert!(j_none.contains("\"connectMode\":\"auto\""));
+        assert!(j_none.contains("\"activeDirection\":\"none\""));
+        assert!(j_none.contains("\"forwardHealthyStreams\":0"));
+        assert!(j_none.contains("\"reverseHealthyStreams\":0"));
+        assert!(j_none.contains("\"failbacksTotal\":0"));
+        assert!(j_none.contains("\"rejectedSyn\":3"));
+
+        m.set_stream_directions(6, 0);
+        assert!(m.to_json().contains("\"activeDirection\":\"forward\""));
+
+        m.set_stream_directions(0, 6);
+        assert!(m.to_json().contains("\"activeDirection\":\"reverse\""));
+
+        m.set_stream_directions(4, 2);
+        m.inc_failbacks();
+        let j_mixed = m.to_json();
+        assert!(j_mixed.contains("\"activeDirection\":\"mixed\""));
+        assert!(j_mixed.contains("\"forwardHealthyStreams\":4"));
+        assert!(j_mixed.contains("\"reverseHealthyStreams\":2"));
+        assert!(j_mixed.contains("\"failbacksTotal\":1"));
     }
 }

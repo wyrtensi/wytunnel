@@ -35,6 +35,20 @@ pub enum PeerRole {
     Server,
 }
 
+impl PeerRole {
+    /// Selects the DPI handshake role from TCP SYN initiation: the active dialer always speaks
+    /// `Client` (ClientHello / HTTP GET), while the passive listener always speaks `Server`
+    /// (ServerHello / HTTP 101), regardless of whether the process is `wytunnel_client` or
+    /// `wytunnel_server`.
+    pub const fn for_tcp_initiator(initiated_syn: bool) -> Self {
+        if initiated_syn {
+            Self::Client
+        } else {
+            Self::Server
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum HandshakeSpec {
     #[default]
@@ -860,5 +874,23 @@ mod tests {
             .try_get_matches_from(["test", "--handshake-mode", "custom"])
             .unwrap();
         assert!(HandshakeConfig::from_matches(&missing_custom).is_err());
+    }
+
+    #[test]
+    fn dialer_always_sends_client_hello_and_listener_sends_server_hello() {
+        let spec = HandshakeSpec::Tls13 {
+            sni: Some("cdn.example.net".to_owned()),
+        };
+        let dialer_role = PeerRole::for_tcp_initiator(true);
+        let listener_role = PeerRole::for_tcp_initiator(false);
+        assert_eq!(dialer_role, PeerRole::Client);
+        assert_eq!(listener_role, PeerRole::Server);
+
+        let from_dialer = spec.build_outgoing(dialer_role).unwrap();
+        let from_listener = spec.build_outgoing(listener_role).unwrap();
+        assert!(spec.matches_incoming(listener_role, &from_dialer));
+        assert!(spec.matches_incoming(dialer_role, &from_listener));
+        assert!(!spec.matches_incoming(listener_role, &from_listener));
+        assert!(!spec.matches_incoming(dialer_role, &from_dialer));
     }
 }
