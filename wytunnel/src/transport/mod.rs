@@ -148,7 +148,7 @@ pub fn args() -> [Arg; 16] {
             .long("fallback-delay")
             .required(false)
             .value_name("SECS")
-            .value_parser(value_parser!(u64).range(3..=120))
+            .value_parser(value_parser!(u64).range(3..=300))
             .default_value("10")
             .help("Seconds without confirmation before probing fallback wire transports"),
         Arg::new("fallback_failback")
@@ -203,8 +203,8 @@ pub fn args() -> [Arg; 16] {
             .long("raw-fwmark")
             .required(false)
             .value_name("MARK")
-            .value_parser(value_parser!(u32))
-            .help("Optional Linux SO_MARK applied to outer raw sockets for policy routing"),
+            .value_parser(parse_u32_mark)
+            .help("Optional Linux SO_MARK (decimal or 0x hex) applied to outer raw sockets for policy routing"),
     ]
 }
 
@@ -216,6 +216,17 @@ pub fn uni_tcp_port_arg() -> Arg {
         .value_name("PORT")
         .value_parser(value_parser!(u16).range(1..=65535))
         .help("Explicit TCP port for unidirectional stateless FakeTCP (when FakeTCP is only in TX or RX)")
+}
+
+fn parse_u32_mark(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex fwmark: {raw}"))
+    } else {
+        trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("invalid decimal fwmark: {raw}"))
+    }
 }
 
 /// Validated wire transport configuration parsed from CLI arguments.
@@ -563,5 +574,25 @@ mod tests {
         assert!(!cfg.symmetric_faketcp());
         assert!(!cfg.needs_tun());
         assert!(cfg.uses_coordinator());
+    }
+
+    #[test]
+    fn accepts_fallback_delay_up_to_300_and_hex_raw_fwmark() {
+        let m = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--transport",
+                "esp",
+                "--fallback-delay",
+                "300",
+                "--raw-fwmark",
+                "0xc9",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        let cfg = TransportConfig::from_matches(&m, 0).unwrap();
+        assert_eq!(cfg.fallback_delay, Duration::from_secs(300));
+        assert_eq!(cfg.raw_fwmark, Some(201));
     }
 }

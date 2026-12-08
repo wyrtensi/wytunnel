@@ -11,7 +11,7 @@ use crate::transport::{CipherMode, Direction, TransportKind};
 use crate::utils::{connect_udp_ephemeral_now, udp_recv_pktinfo, udp_send_pktinfo};
 use log::{debug, info, trace, warn};
 use rand::RngCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -23,6 +23,8 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 const MAX_PENDING_CHALLENGES: usize = 4;
+const MAX_PENDING_PINGS: usize = 32;
+const RAW_FAILBACK_BURST_PROBES: u8 = 3;
 const RAW_RX_CHANNEL_CAP: usize = 4096;
 const BRIDGE_CHANNEL_CAP: usize = 4096;
 const SERVER_TX_CHANNEL_CAP: usize = 4096;
@@ -139,6 +141,46 @@ impl BootHandshakeState {
     }
 }
 
+/// Bounded ring of outstanding `(probe_id, tx_transport, challenge)` tuples used to verify
+/// inbound `TransportPong` responses and reject replayed or forged pongs.
+#[derive(Default)]
+pub struct PendingPings {
+    entries: VecDeque<(u32, TransportKind, u64)>,
+}
+
+impl PendingPings {
+    pub fn record(&mut self, probe_id: u32, kind: TransportKind, challenge: u64) {
+        if challenge == 0 {
+            return;
+        }
+        if self.entries.len() >= MAX_PENDING_PINGS {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((probe_id, kind, challenge));
+    }
+
+    pub fn verify_and_consume(
+        &mut self,
+        probe_id: u32,
+        kind: TransportKind,
+        echoed_challenge: u64,
+    ) -> bool {
+        if echoed_challenge == 0 {
+            return false;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|&(p, k, c)| p == probe_id && k == kind && c == echoed_challenge)
+        {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Pure failover/failback state machine for independent TX selection and symmetric FakeTCP pause/canary.
 pub struct FailoverController {
     pub tx_candidates: Vec<TransportKind>,
@@ -155,6 +197,7 @@ pub struct FailoverController {
     ever_confirmed: bool,
     probing_candidates: bool,
     last_raw_failback_probe: Option<Instant>,
+    raw_failback_burst_remaining: u8,
     last_canary_at: Option<Instant>,
     failback_hits: HashMap<TransportKind, u8>,
 }
@@ -188,7 +231,8 @@ impl FailoverController {
             ever_confirmed: false,
             probing_candidates: false,
             last_raw_failback_probe: None,
-            last_canary_at: if faketcp_paused { Some(now) } else { None },
+            raw_failback_burst_remaining: 0,
+            last_canary_at: None,
             failback_hits: HashMap::new(),
         }
     }
@@ -239,6 +283,8 @@ impl FailoverController {
                 self.probing_candidates = false;
                 self.failovers_total += 1;
                 self.failback_hits.clear();
+                self.last_raw_failback_probe = Some(now);
+                self.raw_failback_burst_remaining = 0;
                 if self.symmetric_faketcp {
                     self.faketcp_paused = self.active_tx != TransportKind::Faketcp;
                     if self.faketcp_paused {
@@ -263,6 +309,8 @@ impl FailoverController {
             self.probing_candidates = false;
             self.failbacks_total += 1;
             self.failback_hits.clear();
+            self.last_raw_failback_probe = Some(now);
+            self.raw_failback_burst_remaining = 0;
             if self.symmetric_faketcp {
                 self.faketcp_paused = self.active_tx != TransportKind::Faketcp;
                 if self.faketcp_paused {
@@ -296,10 +344,7 @@ impl FailoverController {
         let mut out = vec![self.active_tx];
         let active_idx = self.candidate_index(self.active_tx).unwrap_or(0);
         if self.failback && active_idx > 0 {
-            let due = self
-                .last_raw_failback_probe
-                .is_none_or(|t| now.saturating_duration_since(t) >= self.probe_interval);
-            if due {
+            if self.raw_failback_burst_remaining > 0 {
                 let mut added_any = false;
                 for &k in &self.tx_candidates[..active_idx] {
                     if k == TransportKind::Faketcp && self.symmetric_faketcp {
@@ -309,31 +354,67 @@ impl FailoverController {
                     added_any = true;
                 }
                 if added_any {
-                    self.last_raw_failback_probe = Some(now);
+                    self.raw_failback_burst_remaining -= 1;
+                } else {
+                    self.raw_failback_burst_remaining = 0;
+                }
+            } else {
+                let due = self
+                    .last_raw_failback_probe
+                    .is_none_or(|t| now.saturating_duration_since(t) >= self.probe_interval);
+                if due {
+                    self.failback_hits.clear();
+                    let mut added_any = false;
+                    for &k in &self.tx_candidates[..active_idx] {
+                        if k == TransportKind::Faketcp && self.symmetric_faketcp {
+                            continue;
+                        }
+                        out.push(k);
+                        added_any = true;
+                    }
+                    if added_any {
+                        self.last_raw_failback_probe = Some(now);
+                        self.raw_failback_burst_remaining =
+                            RAW_FAILBACK_BURST_PROBES.saturating_sub(1);
+                    }
                 }
             }
         }
         out
     }
 
-    /// Returns `true` at most once per `probe_interval` when symmetric FakeTCP is paused
-    /// and a higher-priority FakeTCP failback canary should be dialed.
-    pub fn should_canary_probe_faketcp(&mut self, now: Instant) -> bool {
+    pub fn has_active_raw_failback_burst(&self) -> bool {
+        self.raw_failback_burst_remaining > 0
+    }
+
+    /// True when symmetric FakeTCP is paused but a failback or emergency probe is wanted.
+    pub fn wants_faketcp_probe(&self, now: Instant) -> bool {
         if !self.symmetric_faketcp || !self.faketcp_paused {
             return false;
         }
-        let faketcp_idx = match self.candidate_index(TransportKind::Faketcp) {
-            Some(i) => i,
-            None => return false,
+        let Some(faketcp_idx) = self.candidate_index(TransportKind::Faketcp) else {
+            return false;
         };
         let active_idx = self.candidate_index(self.active_tx).unwrap_or(0);
-        let active_unhealthy = self.is_active_unhealthy(now);
-        if !active_unhealthy && (!self.failback || faketcp_idx >= active_idx) {
+        self.is_active_unhealthy(now) || (self.failback && faketcp_idx < active_idx)
+    }
+
+    /// Returns `true` when symmetric FakeTCP is paused and a canary should be dialed —
+    /// immediately (with 5s retry floor) during emergency failover, or once per `probe_interval`
+    /// for scheduled failback.
+    pub fn should_canary_probe_faketcp(&mut self, now: Instant) -> bool {
+        if !self.wants_faketcp_probe(now) {
             return false;
         }
+        let active_unhealthy = self.is_active_unhealthy(now);
+        let interval = if active_unhealthy {
+            self.probe_interval.min(Duration::from_secs(5))
+        } else {
+            self.probe_interval
+        };
         if self
             .last_canary_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= self.probe_interval)
+            .is_none_or(|t| now.saturating_duration_since(t) >= interval)
         {
             self.last_canary_at = Some(now);
             return true;
@@ -518,7 +599,12 @@ impl TxEngine {
         }
     }
 
-    fn send_control(&self, kind: TransportKind, frame_kind: FrameKind, ctrl: &TransportControlPayload) {
+    fn send_control(
+        &self,
+        kind: TransportKind,
+        frame_kind: FrameKind,
+        ctrl: &TransportControlPayload,
+    ) -> bool {
         let frame = mux::encode_transport_control(0, frame_kind, ctrl);
         if kind == TransportKind::Faketcp && self.cfg.symmetric_faketcp {
             if self
@@ -527,32 +613,47 @@ impl TxEngine {
                 .is_some_and(|c| c.healthy_streams() > 0)
                 && let Some(ref tx) = self.faketcp_tx
             {
-                let _ = tx.try_send(frame);
+                return tx.try_send(frame).is_ok();
             }
-            return;
+            return false;
         }
         let Some(sock) = self.raw_tx.get(&kind) else {
-            return;
+            return false;
         };
         if let Some(sealed) =
             seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
-            && let Err(e) = sock.send_packet(&sealed)
         {
-            debug!("Raw TX {:?} control send error: {e}", kind);
+            match sock.send_packet(&sealed) {
+                Ok(n) => return n > 0,
+                Err(e) => {
+                    debug!("Raw TX {:?} control send error: {e}", kind);
+                    return false;
+                }
+            }
         }
+        false
     }
 
-    fn send_ping(&self, kind: TransportKind, active_rx: Option<TransportKind>) {
+    fn send_ping(&self, kind: TransportKind, active_rx: Option<TransportKind>) -> Option<(u32, u64)> {
+        let probe_id = self.next_probe_id();
+        let mut challenge = rand::random::<u64>();
+        if challenge == 0 {
+            challenge = 1;
+        }
         let ctrl = TransportControlPayload {
-            probe_id: self.next_probe_id(),
+            probe_id,
             tx_transport_id: kind.as_u8(),
             rx_transport_id: active_rx.unwrap_or(self.cfg.rx_candidates[0]).as_u8(),
             boot_id: self.local_boot_id,
-            challenge: 0,
+            challenge,
             echoed_challenge: 0,
             timestamp_us: now_epoch_us(),
         };
-        self.send_control(kind, FrameKind::TransportPing, &ctrl);
+        if self.send_control(kind, FrameKind::TransportPing, &ctrl) {
+            Some((probe_id, challenge))
+        } else {
+            None
+        }
     }
 
     fn reprime_uni_syn(&self) {
@@ -606,6 +707,7 @@ struct CoordRuntime {
     tx: Arc<TxEngine>,
     rx_dir_keys: DirectionalKeys,
     rx_handshake: BootHandshakeState,
+    pending_pings: PendingPings,
     fc: FailoverController,
     active_rx: Option<TransportKind>,
     last_rx_at: Option<Instant>,
@@ -656,6 +758,7 @@ impl CoordRuntime {
             tx,
             rx_dir_keys,
             rx_handshake,
+            pending_pings: PendingPings::default(),
             fc,
             active_rx: None,
             last_rx_at: None,
@@ -663,6 +766,12 @@ impl CoordRuntime {
             recovered: Vec::new(),
             prev_fec_recovered: 0,
             prev_fec_lost_groups: 0,
+        }
+    }
+
+    fn send_ping(&mut self, kind: TransportKind) {
+        if let Some((probe_id, challenge)) = self.tx.send_ping(kind, self.active_rx) {
+            self.pending_pings.record(probe_id, kind, challenge);
         }
     }
 
@@ -677,7 +786,11 @@ impl CoordRuntime {
                 .faketcp_control
                 .as_ref()
                 .map_or(0, |c| c.healthy_streams())
-        } else if self.fc.is_confirmed() && self.active_rx.is_some() && rx_fresh {
+        } else if self.fc.is_confirmed()
+            && self.rx_handshake.peer_session_key.is_some()
+            && self.active_rx.is_some()
+            && rx_fresh
+        {
             1
         } else {
             0
@@ -693,12 +806,14 @@ impl CoordRuntime {
             return;
         };
         let now = Instant::now();
-        self.active_rx = Some(rx_kind);
-        self.last_rx_at = Some(now);
 
         match mux_frame.kind {
             FrameKind::TransportPing => {
-                let (b_chal, _accepted) = self.rx_handshake.on_peer_ping(&self.tx.cfg.psk, &ctrl);
+                let (b_chal, accepted) = self.rx_handshake.on_peer_ping(&self.tx.cfg.psk, &ctrl);
+                if accepted {
+                    self.active_rx = Some(rx_kind);
+                    self.last_rx_at = Some(now);
+                }
                 let pong = TransportControlPayload {
                     probe_id: ctrl.probe_id,
                     tx_transport_id: ctrl.tx_transport_id,
@@ -709,73 +824,92 @@ impl CoordRuntime {
                     timestamp_us: ctrl.timestamp_us,
                 };
                 if self.fc.is_confirmed() {
-                    self.tx
+                    let _ = self.tx
                         .send_control(self.fc.active_tx, FrameKind::TransportPong, &pong);
                 } else {
                     // Unconfirmed own TX: blast Pong across all candidates so peer gets it.
                     for &k in &self.tx.cfg.tx_candidates {
-                        self.tx.send_control(k, FrameKind::TransportPong, &pong);
+                        let _ = self.tx.send_control(k, FrameKind::TransportPong, &pong);
                     }
                 }
             }
             FrameKind::TransportPong => {
-                if let Some(confirmed_tx) = TransportKind::from_u8(ctrl.tx_transport_id) {
-                    let (switched, is_failover, is_failback) =
-                        self.fc.note_tx_confirmed_event(confirmed_tx, now);
-                    if is_failover {
-                        self.metrics.inc_transport_failovers();
-                        info!(
-                            "Transport failover -> active_tx={:?} (failovers={})",
-                            self.fc.active_tx, self.fc.failovers_total
+                let Some(confirmed_tx) = TransportKind::from_u8(ctrl.tx_transport_id) else {
+                    return;
+                };
+                if !self.pending_pings.verify_and_consume(
+                    ctrl.probe_id,
+                    confirmed_tx,
+                    ctrl.echoed_challenge,
+                ) {
+                    debug!(
+                        "Ignoring unsolicited or replayed TransportPong (probe_id={}, tx={:?})",
+                        ctrl.probe_id, confirmed_tx
+                    );
+                    return;
+                }
+                self.active_rx = Some(rx_kind);
+                self.last_rx_at = Some(now);
+                let (switched, is_failover, is_failback) =
+                    self.fc.note_tx_confirmed_event(confirmed_tx, now);
+                if is_failover {
+                    self.metrics.inc_transport_failovers();
+                    info!(
+                        "Transport failover -> active_tx={:?} (failovers={})",
+                        self.fc.active_tx, self.fc.failovers_total
+                    );
+                }
+                if is_failback {
+                    self.metrics.inc_transport_failbacks();
+                    info!(
+                        "Transport failback -> active_tx={:?} (failbacks={})",
+                        self.fc.active_tx, self.fc.failbacks_total
+                    );
+                }
+                if switched.is_some()
+                    && let Some(ref pc) = self.tx.faketcp_control
+                {
+                    pc.set_paused(self.fc.faketcp_paused);
+                }
+                if ctrl.timestamp_us > 0 {
+                    let rtt_us = now_epoch_us().saturating_sub(ctrl.timestamp_us);
+                    if rtt_us > 0 && rtt_us < 30_000_000 {
+                        self.metrics.record_rtt_us(rtt_us);
+                    }
+                }
+                if ctrl.challenge != 0 {
+                    let confirm = TransportControlPayload {
+                        probe_id: ctrl.probe_id,
+                        tx_transport_id: confirmed_tx.as_u8(),
+                        rx_transport_id: rx_kind.as_u8(),
+                        boot_id: self.tx.local_boot_id,
+                        challenge: 0,
+                        echoed_challenge: ctrl.challenge,
+                        timestamp_us: ctrl.timestamp_us,
+                    };
+                    let _ = self
+                        .tx
+                        .send_control(confirmed_tx, FrameKind::TransportConfirm, &confirm);
+                    if self.fc.active_tx != confirmed_tx {
+                        let _ = self.tx.send_control(
+                            self.fc.active_tx,
+                            FrameKind::TransportConfirm,
+                            &confirm,
                         );
-                    }
-                    if is_failback {
-                        self.metrics.inc_transport_failbacks();
-                        info!(
-                            "Transport failback -> active_tx={:?} (failbacks={})",
-                            self.fc.active_tx, self.fc.failbacks_total
-                        );
-                    }
-                    if switched.is_some()
-                        && let Some(ref pc) = self.tx.faketcp_control
-                    {
-                        pc.set_paused(self.fc.faketcp_paused);
-                    }
-                    if ctrl.timestamp_us > 0 {
-                        let rtt_us = now_epoch_us().saturating_sub(ctrl.timestamp_us);
-                        if rtt_us > 0 && rtt_us < 30_000_000 {
-                            self.metrics.record_rtt_us(rtt_us);
-                        }
-                    }
-                    if ctrl.challenge != 0 {
-                        let confirm = TransportControlPayload {
-                            probe_id: ctrl.probe_id,
-                            tx_transport_id: confirmed_tx.as_u8(),
-                            rx_transport_id: rx_kind.as_u8(),
-                            boot_id: self.tx.local_boot_id,
-                            challenge: 0,
-                            echoed_challenge: ctrl.challenge,
-                            timestamp_us: ctrl.timestamp_us,
-                        };
-                        self.tx
-                            .send_control(confirmed_tx, FrameKind::TransportConfirm, &confirm);
-                        if self.fc.active_tx != confirmed_tx {
-                            self.tx.send_control(
-                                self.fc.active_tx,
-                                FrameKind::TransportConfirm,
-                                &confirm,
-                            );
-                        }
                     }
                 }
             }
             FrameKind::TransportConfirm => {
                 let was_installed = self.rx_handshake.peer_boot_id == Some(ctrl.boot_id);
-                if self.rx_handshake.on_peer_confirm(&self.tx.cfg.psk, &ctrl) && !was_installed {
-                    info!(
-                        "Installed peer session key for boot_id={:02x?} via {:?}",
-                        ctrl.boot_id, rx_kind
-                    );
+                if self.rx_handshake.on_peer_confirm(&self.tx.cfg.psk, &ctrl) {
+                    self.active_rx = Some(rx_kind);
+                    self.last_rx_at = Some(now);
+                    if !was_installed {
+                        info!(
+                            "Installed peer session key for boot_id={:02x?} via {:?}",
+                            ctrl.boot_id, rx_kind
+                        );
+                    }
                 }
             }
             _ => {}
@@ -853,19 +987,25 @@ impl CoordRuntime {
     fn on_tick(&mut self, now: Instant) {
         let probes = self.fc.tick(now);
         for kind in probes {
-            self.tx.send_ping(kind, self.active_rx);
+            self.send_ping(kind);
         }
+        let wants_faketcp = self.fc.wants_faketcp_probe(now);
+        let trigger_canary = self.fc.should_canary_probe_faketcp(now);
+        let mut send_faketcp_ping = false;
         if let Some(ref pc) = self.tx.faketcp_control {
             pc.set_paused(self.fc.faketcp_paused);
-            if self.fc.should_canary_probe_faketcp(now) {
-                info!("Triggering symmetric FakeTCP failback canary probe");
+            if trigger_canary {
+                info!("Triggering symmetric FakeTCP canary probe");
                 pc.trigger_canary();
             }
-            // If symmetric FakeTCP is paused (failed over to raw) but a canary or peer stream is
-            // now healthy, send a TransportPing over FakeTCP to drive 2-hit failback convergence.
-            if self.fc.faketcp_paused && pc.healthy_streams() > 0 {
-                self.tx.send_ping(TransportKind::Faketcp, self.active_rx);
+            // If symmetric FakeTCP is paused but a failback/emergency probe is wanted and a
+            // canary or peer stream is healthy, send a TransportPing over FakeTCP to converge.
+            if wants_faketcp && pc.healthy_streams() > 0 {
+                send_faketcp_ping = true;
             }
+        }
+        if send_faketcp_ping {
+            self.send_ping(TransportKind::Faketcp);
         }
         self.publish_health(now);
     }
@@ -1058,7 +1198,8 @@ pub async fn run_client_coordinator(
                 let now = Instant::now();
                 let fast = !rt.fc.is_confirmed()
                     || rt.rx_handshake.peer_session_key.is_none()
-                    || (rt.fc.faketcp_paused
+                    || rt.fc.has_active_raw_failback_burst()
+                    || (rt.fc.wants_faketcp_probe(now)
                         && rt.tx.faketcp_control.as_ref().is_some_and(|c| c.healthy_streams() > 0));
                 if fast || now.saturating_duration_since(last_steady_probe) >= Duration::from_secs(2) {
                     last_steady_probe = now;
@@ -1264,7 +1405,8 @@ pub async fn run_server_coordinator(
                 let now = Instant::now();
                 let fast = !rt.fc.is_confirmed()
                     || rt.rx_handshake.peer_session_key.is_none()
-                    || (rt.fc.faketcp_paused
+                    || rt.fc.has_active_raw_failback_burst()
+                    || (rt.fc.wants_faketcp_probe(now)
                         && rt.tx.faketcp_control.as_ref().is_some_and(|c| c.healthy_streams() > 0));
                 if fast || now.saturating_duration_since(last_steady_probe) >= Duration::from_secs(2) {
                     last_steady_probe = now;
@@ -1406,8 +1548,10 @@ mod tests {
         assert!(fc.faketcp_paused);
         assert_eq!(fc.failovers_total, 1);
 
-        // Before probe_interval: no canary probe.
+        // Keep Esp healthy while waiting for probe_interval: no canary probe yet.
+        fc.note_tx_confirmed(TransportKind::Esp, t1 + Duration::from_secs(25));
         assert!(!fc.should_canary_probe_faketcp(t1 + Duration::from_secs(30)));
+        fc.note_tx_confirmed(TransportKind::Esp, t1 + Duration::from_secs(60));
         // At probe_interval: exactly one canary probe allowed.
         assert!(fc.should_canary_probe_faketcp(t1 + Duration::from_secs(65)));
         assert!(!fc.should_canary_probe_faketcp(t1 + Duration::from_secs(66)));
@@ -1418,6 +1562,99 @@ mod tests {
         fc.note_tx_confirmed(TransportKind::Faketcp, t2 + Duration::from_millis(100));
         assert_eq!(fc.active_tx, TransportKind::Faketcp);
         assert!(!fc.faketcp_paused);
+        assert_eq!(fc.failbacks_total, 1);
+    }
+
+    #[test]
+    fn replayed_pong_cannot_verify_or_double_count() {
+        let mut pending = PendingPings::default();
+        pending.record(7, TransportKind::Esp, 0xdead_beef_cafe_0001);
+        // Wrong challenge / zero challenge / wrong transport / wrong probe_id all rejected.
+        assert!(!pending.verify_and_consume(7, TransportKind::Esp, 0));
+        assert!(!pending.verify_and_consume(7, TransportKind::Esp, 0x1234));
+        assert!(!pending.verify_and_consume(7, TransportKind::L2tpv3, 0xdead_beef_cafe_0001));
+        assert!(!pending.verify_and_consume(8, TransportKind::Esp, 0xdead_beef_cafe_0001));
+        // Exact match succeeds once.
+        assert!(pending.verify_and_consume(7, TransportKind::Esp, 0xdead_beef_cafe_0001));
+        // Replay of the exact same Pong is rejected.
+        assert!(!pending.verify_and_consume(7, TransportKind::Esp, 0xdead_beef_cafe_0001));
+    }
+
+    #[test]
+    fn raw_primary_emergency_failover_to_symmetric_faketcp_does_not_wait_probe_interval() {
+        let t0 = Instant::now();
+        let mut fc = FailoverController::new(
+            vec![TransportKind::Esp, TransportKind::Faketcp],
+            true,
+            Duration::from_secs(10),
+            true,
+            Duration::from_secs(120),
+        );
+        assert!(fc.faketcp_paused);
+        fc.note_tx_confirmed(TransportKind::Esp, t0);
+        // While Esp is healthy, no canary probe (FakeTCP is lower priority).
+        assert!(!fc.should_canary_probe_faketcp(t0 + Duration::from_secs(5)));
+        // Once Esp goes unhealthy after fallback_delay (10s), emergency canary fires immediately
+        // without waiting the 120s probe_interval!
+        let t_fail = t0 + Duration::from_secs(11);
+        assert!(fc.should_canary_probe_faketcp(t_fail));
+        // Retries use <=5s emergency cap instead of 120s.
+        assert!(!fc.should_canary_probe_faketcp(t_fail + Duration::from_secs(2)));
+        assert!(fc.should_canary_probe_faketcp(t_fail + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn raw_to_raw_failback_clears_stale_hits_and_bursts_three_probes() {
+        let t0 = Instant::now();
+        let mut fc = FailoverController::new(
+            vec![TransportKind::Esp, TransportKind::L2tpv3],
+            false,
+            Duration::from_secs(10),
+            true,
+            Duration::from_secs(60),
+        );
+        // Fail over from Esp to L2tpv3 after cold outage.
+        let t_fail = t0 + Duration::from_secs(6);
+        let _ = fc.tick(t_fail);
+        fc.note_tx_confirmed(TransportKind::L2tpv3, t_fail);
+        assert_eq!(fc.active_tx, TransportKind::L2tpv3);
+
+        // Immediately after failover: must NOT probe Esp yet.
+        assert_eq!(fc.tick(t_fail + Duration::from_secs(1)), vec![TransportKind::L2tpv3]);
+
+        // At +60s probe_interval: starts a 3-ping failback burst for Esp.
+        let t_round1 = t_fail + Duration::from_secs(60);
+        fc.note_tx_confirmed(TransportKind::L2tpv3, t_round1);
+        assert_eq!(fc.tick(t_round1), vec![TransportKind::L2tpv3, TransportKind::Esp]);
+        assert!(fc.has_active_raw_failback_burst());
+        assert_eq!(
+            fc.tick(t_round1 + Duration::from_millis(250)),
+            vec![TransportKind::L2tpv3, TransportKind::Esp]
+        );
+        assert_eq!(
+            fc.tick(t_round1 + Duration::from_millis(500)),
+            vec![TransportKind::L2tpv3, TransportKind::Esp]
+        );
+        assert!(!fc.has_active_raw_failback_burst());
+        assert_eq!(
+            fc.tick(t_round1 + Duration::from_millis(750)),
+            vec![TransportKind::L2tpv3]
+        );
+
+        // Only 1 hit arrives during round 1 -> not enough for failback.
+        fc.note_tx_confirmed(TransportKind::Esp, t_round1 + Duration::from_millis(300));
+        assert_eq!(fc.active_tx, TransportKind::L2tpv3);
+
+        // At round 2 (+120s): stale hit from round 1 MUST be cleared.
+        let t_round2 = t_round1 + Duration::from_secs(60);
+        fc.note_tx_confirmed(TransportKind::L2tpv3, t_round2);
+        assert_eq!(fc.tick(t_round2), vec![TransportKind::L2tpv3, TransportKind::Esp]);
+        // A single hit in round 2 must NOT combine with round 1's stale hit.
+        fc.note_tx_confirmed(TransportKind::Esp, t_round2 + Duration::from_millis(100));
+        assert_eq!(fc.active_tx, TransportKind::L2tpv3);
+        // Second hit within round 2 DOES trigger failback.
+        fc.note_tx_confirmed(TransportKind::Esp, t_round2 + Duration::from_millis(300));
+        assert_eq!(fc.active_tx, TransportKind::Esp);
         assert_eq!(fc.failbacks_total, 1);
     }
 }

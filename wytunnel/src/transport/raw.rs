@@ -147,7 +147,12 @@ pub fn parse_uni_faketcp_ipv4_packet(
     if src != expected_src {
         return None;
     }
-    let tcp = &raw_ipv4_packet[ihl..];
+    let total_len = usize::from(u16::from_be_bytes([raw_ipv4_packet[2], raw_ipv4_packet[3]]));
+    let end = total_len.min(raw_ipv4_packet.len());
+    if end < ihl + TCP_HDR_LEN {
+        return None;
+    }
+    let tcp = &raw_ipv4_packet[ihl..end];
     let dport = u16::from_be_bytes([tcp[2], tcp[3]]);
     if dport != expected_dst_port {
         return None;
@@ -246,13 +251,19 @@ pub fn build_rx_bpf_filter(
     filter
 }
 
-/// Detects the kernel-selected local source IPv4 used to reach `peer_ip`.
-pub fn detect_local_ipv4(peer_ip: Ipv4Addr) -> io::Result<Ipv4Addr> {
-    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-    sock.connect(SocketAddrV4::new(peer_ip, 80))?;
-    match sock.local_addr()? {
-        std::net::SocketAddr::V4(v4) => Ok(*v4.ip()),
-        std::net::SocketAddr::V6(_) => Err(io::Error::new(
+/// Detects the kernel-selected local source IPv4 used to reach `peer_ip`,
+/// honoring `raw_fwmark` (`SO_MARK`) when configured so policy routing selects the matching source IP.
+pub fn detect_local_ipv4(peer_ip: Ipv4Addr, raw_fwmark: Option<u32>) -> io::Result<Ipv4Addr> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_cloexec(true)?;
+    if let Some(mark) = raw_fwmark {
+        sock.set_mark(mark)?;
+    }
+    sock.bind(&SockAddr::from(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))?;
+    sock.connect(&SockAddr::from(SocketAddrV4::new(peer_ip, 80)))?;
+    match sock.local_addr()?.as_socket() {
+        Some(std::net::SocketAddr::V4(v4)) => Ok(*v4.ip()),
+        _ => Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "expected IPv4 local address",
         )),
@@ -290,7 +301,16 @@ impl RawTxSocket {
         }
         let src_ip = match cfg.bind_ip {
             Some(ip) => ip,
-            None => detect_local_ipv4(cfg.peer_ip).unwrap_or(Ipv4Addr::UNSPECIFIED),
+            None => match detect_local_ipv4(cfg.peer_ip, cfg.raw_fwmark) {
+                Ok(ip) if !ip.is_unspecified() => ip,
+                Ok(_) | Err(_) if matches!(kind, TransportKind::Faketcp) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "unable to detect local IPv4 source address for uni_faketcp (set --bind-ip)",
+                    ));
+                }
+                Ok(_) | Err(_) => Ipv4Addr::UNSPECIFIED,
+            },
         };
         if matches!(kind, TransportKind::Faketcp) {
             let one: libc::c_int = 1;
@@ -439,8 +459,13 @@ impl RawRxSocket {
             let res = guard.try_io(|_| {
                 let mut iov: [libc::iovec; RX_BATCH] = unsafe { std::mem::zeroed() };
                 let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
-                for (i, (iov, msg)) in iov.iter_mut().zip(msgs.iter_mut()).enumerate() {
-                    iov.iov_base = self.bufs[i * RX_SLOT_LEN..].as_mut_ptr().cast();
+                for ((slot, iov), msg) in self
+                    .bufs
+                    .chunks_exact_mut(RX_SLOT_LEN)
+                    .zip(iov.iter_mut())
+                    .zip(msgs.iter_mut())
+                {
+                    iov.iov_base = slot.as_mut_ptr().cast();
                     iov.iov_len = RX_SLOT_LEN;
                     msg.msg_hdr.msg_iov = iov;
                     msg.msg_hdr.msg_iovlen = 1;
@@ -502,11 +527,23 @@ mod tests {
         assert_eq!(pkt[6] & 0x40, 0x40); // DF set
         assert_eq!(pkt[9], 6); // TCP
         assert_eq!(internet_checksum(&pkt[..IPV4_HDR_LEN]), 0);
+        assert_eq!(tcp_checksum_v4(src, dst, &pkt[IPV4_HDR_LEN..]), 0);
         let extracted =
             parse_uni_faketcp_ipv4_packet(&pkt, src, 14104).expect("parse uni-faketcp");
         assert_eq!(extracted, payload);
         assert!(parse_uni_faketcp_ipv4_packet(&pkt, dst, 14104).is_none());
         assert!(parse_uni_faketcp_ipv4_packet(&pkt, src, 9999).is_none());
+
+        // Odd-length payload checksum + trailing-padding clamp check.
+        let odd_payload = b"odd-len-payload-7";
+        let mut odd_pkt =
+            build_uni_faketcp_ipv4_packet(src, dst, 41234, 14104, 1001, 2, 0x18, odd_payload)
+                .expect("build odd packet");
+        assert_eq!(tcp_checksum_v4(src, dst, &odd_pkt[IPV4_HDR_LEN..]), 0);
+        odd_pkt.extend_from_slice(&[0u8; 6]);
+        let extracted_odd =
+            parse_uni_faketcp_ipv4_packet(&odd_pkt, src, 14104).expect("parse padded odd packet");
+        assert_eq!(extracted_odd, odd_payload);
     }
 
     #[test]

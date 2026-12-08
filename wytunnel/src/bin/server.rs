@@ -331,7 +331,8 @@ async fn main() -> io::Result<()> {
     }
     info!("Created TUN device {}", tun[0].name());
 
-    let offload = if pool_mode {
+    let pool_enabled = pool_mode || transport_cfg.uses_coordinator();
+    let offload = if pool_enabled {
         info!("Pool mode enabled: using userspace client-mux + TUN GRO");
         None
     } else {
@@ -340,7 +341,7 @@ async fn main() -> io::Result<()> {
 
     let metrics = Metrics::new(
         "server",
-        if pool_mode { "pool" } else { "direct" },
+        if pool_enabled { "pool" } else { "direct" },
         offload.is_some(),
         fec_config,
         pool_size_arg,

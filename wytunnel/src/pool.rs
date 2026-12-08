@@ -1206,11 +1206,17 @@ async fn run_client_pool_inner(
                 if let Some(ref ctrl) = state.control
                     && ctrl.is_paused()
                 {
-                    if !ctrl.take_canary() {
+                    let wake = ctrl.notified_wake();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if ctrl.is_paused() && !ctrl.take_canary() {
                         tokio::select! {
-                            _ = ctrl.notified_wake() => {}
+                            _ = wake => {}
                             _ = shutdown.cancelled() => return,
                         }
+                        continue;
+                    }
+                    if !ctrl.is_paused() {
                         continue;
                     }
                     // Canary budget consumed: attempt exactly one dial.
@@ -3027,11 +3033,17 @@ async fn run_server_pool_inner(
                 if let Some(ref ctrl) = ss.control
                     && ctrl.is_paused()
                 {
-                    if !ctrl.take_canary() {
+                    let wake = ctrl.notified_wake();
+                    tokio::pin!(wake);
+                    wake.as_mut().enable();
+                    if ctrl.is_paused() && !ctrl.take_canary() {
                         tokio::select! {
-                            _ = ctrl.notified_wake() => {}
+                            _ = wake => {}
                             _ = shutdown.cancelled() => return,
                         }
+                        continue;
+                    }
+                    if !ctrl.is_paused() {
                         continue;
                     }
                     let _ = open_server_reverse_stream(
