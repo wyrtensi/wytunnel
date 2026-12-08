@@ -1,6 +1,6 @@
 # WyTunnel
 
-**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory FakeTCP UDP tunnel written in Rust, designed for bridging UDP protocols (WireGuard, QUIC, custom UDP encapsulations) across links where raw UDP is throttled or dropped and classic single-TCP-stream tunnels suffer from Head-of-Line (HoL) blocking.
+**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory UDP tunnel written in Rust supporting **FakeTCP**, raw **IPsec ESP (`IP proto 50`)**, and **L2TPv3 over IP (`IP proto 115`)** with **independent TX/RX transport selection** and **optional automatic failover/failback**. It is designed for bridging UDP protocols (WireGuard, QUIC, custom UDP encapsulations) across links where raw UDP or TCP is throttled, filtered, or asymmetrically blocked.
 
 ## Features
 
@@ -104,6 +104,42 @@ wytunnel_client \
   --metrics-listen /run/wytunnel/client-esp.sock
 ```
 
+**Pure L2TPv3 over IP (`IP proto 115`, no TUN device created):**
+```bash
+# Server
+wytunnel_server \
+  --remote 127.0.0.1:51820 --peer-ip <CLIENT_IP> \
+  --transport l2tpv3 --cipher chacha20poly1305 --psk-file /etc/wytunnel/route.psk \
+  --metrics-listen /run/wytunnel/server-l2tpv3.sock
+
+# Client
+wytunnel_client \
+  --local 0.0.0.0:41004 --peer-ip <SERVER_IP> \
+  --transport l2tpv3 --cipher chacha20poly1305 --psk-file /etc/wytunnel/route.psk \
+  --metrics-listen /run/wytunnel/client-l2tpv3.sock
+```
+
+**Symmetric FakeTCP primary with raw ESP/L2TPv3 fallback (requires pool mode):**
+```bash
+# Client
+wytunnel_client \
+  --local 0.0.0.0:41004 --remote <SERVER_IP>:14104 --peer-ip <SERVER_IP> \
+  --tun wtc-0 --tun-local 10.250.0.1 --tun-peer 10.250.0.2 --ipv4-only \
+  --pool-size 10 \
+  --transport faketcp --fallback-transport esp,l2tpv3 \
+  --fallback-delay 10 --fallback-probe-interval 60 \
+  --psk-file /etc/wytunnel/route.psk
+
+# Server
+wytunnel_server \
+  --local 14104 --remote 127.0.0.1:51820 --peer-ip <CLIENT_IP> \
+  --tun wts-0 --tun-local 10.251.0.1 --tun-peer 10.251.0.2 --ipv4-only \
+  --pool-mode \
+  --transport faketcp --fallback-transport esp,l2tpv3 \
+  --fallback-delay 10 --fallback-probe-interval 60 \
+  --psk-file /etc/wytunnel/route.psk
+```
+
 **Asymmetric (`uni_faketcp` client->server, `esp` server->client) with L2TPv3 fallback:**
 ```bash
 # Client
@@ -123,7 +159,31 @@ wytunnel_server \
   --psk-file /etc/wytunnel/route.psk
 ```
 
-Pass `--cipher none` when inner traffic (e.g. WireGuard) is already encrypted and you want minimal CPU overhead while keeping BLAKE2s-64 packet authentication and 64-packet anti-replay protection. Use `--bind-ip <IPV4>` and `--raw-fwmark <MARK>` on multi-homed or policy-routed hosts.
+Pass `--cipher none` when inner traffic (e.g. WireGuard) is already encrypted and you want minimal CPU overhead while keeping BLAKE2s-64 packet authentication and a sliding 64-packet anti-replay window with 1-RTT per-boot challenge confirmation. Use `--bind-ip <IPV4>` and `--raw-fwmark <MARK>` (decimal or `0x`-hex) on multi-homed or policy-routed hosts.
+
+#### Wire Transport Flags Reference (`v0.4.0`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--transport <faketcp\|esp\|l2tpv3>` | `faketcp` | Shorthand setting both TX and RX primary wire transport |
+| `--tx-transport <MODE>` / `--rx-transport <MODE>` | `faketcp` | Independent primary outbound (TX) and inbound (RX) wire transport |
+| `--fallback-transport <LIST>` | *(none)* | Comma-separated fallback transports for both TX and RX |
+| `--fallback-tx <LIST>` / `--fallback-rx <LIST>` | *(none)* | Independent per-direction fallback transport priority lists |
+| `--fallback-delay <3..300>` | `10` | Seconds without TX confirmation before probing fallbacks |
+| `--fallback-probe-interval <5..3600>` | `60` | Interval in seconds between failback probes |
+| `--fallback-failback` / `--no-fallback-failback` | enabled | Toggle automatic return to higher-priority transports |
+| `--psk <HEX_OR_B64>` / `--psk-file <PATH>` | *(required for raw/asym/fallback)* | 32-byte pre-shared key (64 hex chars or base64; `0600` file recommended) |
+| `--cipher <chacha20poly1305\|none>` | `chacha20poly1305` | Wire AEAD (`chacha20poly1305`) or BLAKE2s-64 auth-only (`none`) |
+| `--peer-ip <IPV4>` | from `--remote` / `--allow-peer` | Explicit peer IPv4 for raw and unidirectional sockets |
+| `--bind-ip <IPV4>` | auto | Explicit local source IPv4 for outbound raw sockets |
+| `--raw-fwmark <DEC\|0xHEX>` | *(none)* | Linux `SO_MARK` applied to outer raw sockets for policy routing |
+| `--uni-tcp-port <1..65535>` | remote/local port | TCP port used when `faketcp` is configured on only TX or only RX |
+
+#### Host Firewall Rules for Raw & Unidirectional Modes
+
+- **`esp` (`IP proto 50`)**: allow inbound `-p 50 -s <PEER_IP>/32 -j ACCEPT` on `INPUT`, and drop kernel `OUTPUT -d <PEER_IP>/32 -p icmp --icmp-type protocol-unreachable -j DROP`.
+- **`l2tpv3` (`IP proto 115`)**: allow inbound `-p 115 -s <PEER_IP>/32 -j ACCEPT` on `INPUT`, and drop kernel `OUTPUT -d <PEER_IP>/32 -p icmp --icmp-type protocol-unreachable -j DROP`.
+- **Unidirectional `faketcp` RX (`uni_faketcp`)**: allow inbound `-p tcp --dport <PORT> -s <PEER_IP>/32 -j ACCEPT` on `INPUT` and suppress kernel TCP RSTs with `OUTPUT -d <PEER_IP>/32 -p tcp --sport <PORT> --tcp-flags RST RST -j DROP` (no TUN DNAT rule needed).
 
 ### 4. Classic Direct Mode (Per-Client FakeTCP + eBPF `clsact` Offload)
 
@@ -208,18 +268,11 @@ cargo build --release
 
 ## Releases
 
-Release tarballs (`wytunnel-linux-amd64-musl.tar.gz`, `wytunnel-linux-arm64-musl.tar.gz`) and `SHA256SUMS` are built by `ci-templates/workflows/release.yml` whenever a `v*` tag is pushed.
+Release tarballs (`wytunnel-linux-amd64-musl.tar.gz`, `wytunnel-linux-arm64-musl.tar.gz`) and `SHA256SUMS` are built automatically by `.github/workflows/release.yml` whenever a `v*` tag is pushed:
 
-1. Activate workflows once (GitHub requires the `workflow` OAuth scope to push `.github/workflows/`):
-   ```bash
-   gh auth refresh -s workflow
-   mkdir -p .github/workflows && cp ci-templates/workflows/*.yml .github/workflows/
-   git add .github/workflows && git commit -m "ci: enable CI and release workflows" && git push origin main
-   ```
-2. Cut and push a release tag:
-   ```bash
-   ./scripts/release.sh v0.4.0 --push
-   ```
+```bash
+./scripts/release.sh v0.4.0 --push
+```
 
 ## Credits & License
 
