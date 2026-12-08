@@ -534,10 +534,11 @@ impl TxEngine {
         let Some(sock) = self.raw_tx.get(&kind) else {
             return;
         };
-        if let Some(sealed) = seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame) {
-            if let Err(e) = sock.send_packet(&sealed) {
-                debug!("Raw TX {:?} control send error: {e}", kind);
-            }
+        if let Some(sealed) =
+            seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
+            && let Err(e) = sock.send_packet(&sealed)
+        {
+            debug!("Raw TX {:?} control send error: {e}", kind);
         }
     }
 

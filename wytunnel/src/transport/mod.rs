@@ -3,6 +3,12 @@ pub mod coordinator;
 pub mod crypto;
 pub mod raw;
 
+use crate::transport::crypto::PskMaterial;
+use clap::{Arg, ArgAction, ArgMatches, value_parser};
+use std::io;
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
 /// Wire transport protocol identifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -99,5 +105,463 @@ impl Direction {
             Self::ClientToServer => Self::ServerToClient,
             Self::ServerToClient => Self::ClientToServer,
         }
+    }
+}
+
+/// CLI arguments configuring wire transport selection, fallbacks, PSK, and raw socket options.
+pub fn args() -> [Arg; 16] {
+    [
+        Arg::new("transport")
+            .long("transport")
+            .required(false)
+            .value_name("MODE")
+            .value_parser(["faketcp", "esp", "l2tpv3"])
+            .help("Shorthand setting both TX and RX primary wire transport (faketcp|esp|l2tpv3)"),
+        Arg::new("tx_transport")
+            .long("tx-transport")
+            .required(false)
+            .value_name("MODE")
+            .value_parser(["faketcp", "esp", "l2tpv3"])
+            .help("Primary outbound (TX) wire transport (faketcp|esp|l2tpv3)"),
+        Arg::new("rx_transport")
+            .long("rx-transport")
+            .required(false)
+            .value_name("MODE")
+            .value_parser(["faketcp", "esp", "l2tpv3"])
+            .help("Primary inbound (RX) wire transport (faketcp|esp|l2tpv3)"),
+        Arg::new("fallback_transport")
+            .long("fallback-transport")
+            .required(false)
+            .value_name("LIST")
+            .help("Comma-separated fallback wire transports for both TX and RX"),
+        Arg::new("fallback_tx")
+            .long("fallback-tx")
+            .required(false)
+            .value_name("LIST")
+            .help("Comma-separated fallback outbound (TX) wire transports"),
+        Arg::new("fallback_rx")
+            .long("fallback-rx")
+            .required(false)
+            .value_name("LIST")
+            .help("Comma-separated fallback inbound (RX) wire transports"),
+        Arg::new("fallback_delay")
+            .long("fallback-delay")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64).range(3..=120))
+            .default_value("10")
+            .help("Seconds without confirmation before probing fallback wire transports"),
+        Arg::new("fallback_failback")
+            .long("fallback-failback")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .conflicts_with("no_fallback_failback")
+            .help("Probe higher-priority wire transports for automatic failback (default: enabled)"),
+        Arg::new("no_fallback_failback")
+            .long("no-fallback-failback")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .conflicts_with("fallback_failback")
+            .help("Disable automatic failback to higher-priority wire transports"),
+        Arg::new("fallback_probe_interval")
+            .long("fallback-probe-interval")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(value_parser!(u64).range(5..=3600))
+            .default_value("60")
+            .help("Interval in seconds between failback probes"),
+        Arg::new("psk")
+            .long("psk")
+            .required(false)
+            .value_name("HEX_OR_BASE64")
+            .conflicts_with("psk_file")
+            .help("32-byte pre-shared key (64 hex chars or base64) for raw/asymmetric transports"),
+        Arg::new("psk_file")
+            .long("psk-file")
+            .required(false)
+            .value_name("PATH")
+            .conflicts_with("psk")
+            .help("Path to 0600 file containing the 32-byte pre-shared key"),
+        Arg::new("cipher")
+            .long("cipher")
+            .required(false)
+            .value_name("MODE")
+            .value_parser(["chacha20poly1305", "none"])
+            .default_value("chacha20poly1305")
+            .help("Wire protection cipher for raw/asymmetric transports (chacha20poly1305|none)"),
+        Arg::new("peer_ip")
+            .long("peer-ip")
+            .required(false)
+            .value_name("IPV4")
+            .help("Explicit peer IPv4 address for raw transports (defaults to --remote/--reverse-remote/--allow-peer)"),
+        Arg::new("bind_ip")
+            .long("bind-ip")
+            .required(false)
+            .value_name("IPV4")
+            .help("Explicit local source IPv4 address for outbound raw sockets"),
+        Arg::new("raw_fwmark")
+            .long("raw-fwmark")
+            .required(false)
+            .value_name("MARK")
+            .value_parser(value_parser!(u32))
+            .help("Optional Linux SO_MARK applied to outer raw sockets for policy routing"),
+    ]
+}
+
+/// Optional CLI arg for explicit unidirectional stateless FakeTCP port.
+pub fn uni_tcp_port_arg() -> Arg {
+    Arg::new("uni_tcp_port")
+        .long("uni-tcp-port")
+        .required(false)
+        .value_name("PORT")
+        .value_parser(value_parser!(u16).range(1..=65535))
+        .help("Explicit TCP port for unidirectional stateless FakeTCP (when FakeTCP is only in TX or RX)")
+}
+
+/// Validated wire transport configuration parsed from CLI arguments.
+#[derive(Clone, Debug)]
+pub struct TransportConfig {
+    pub tx_primary: TransportKind,
+    pub rx_primary: TransportKind,
+    pub fallback_tx: Vec<TransportKind>,
+    pub fallback_rx: Vec<TransportKind>,
+    pub fallback_delay: Duration,
+    pub fallback_failback: bool,
+    pub fallback_probe_interval: Duration,
+    pub cipher: CipherMode,
+    pub psk: Option<PskMaterial>,
+    pub peer_ip: Option<Ipv4Addr>,
+    pub bind_ip: Option<Ipv4Addr>,
+    pub raw_fwmark: Option<u32>,
+    pub uni_tcp_port: Option<u16>,
+}
+
+impl TransportConfig {
+    pub fn tx_candidates(&self) -> Vec<TransportKind> {
+        let mut out = Vec::with_capacity(1 + self.fallback_tx.len());
+        out.push(self.tx_primary);
+        out.extend_from_slice(&self.fallback_tx);
+        out
+    }
+
+    pub fn rx_candidates(&self) -> Vec<TransportKind> {
+        let mut out = Vec::with_capacity(1 + self.fallback_rx.len());
+        out.push(self.rx_primary);
+        out.extend_from_slice(&self.fallback_rx);
+        out
+    }
+
+    /// True iff `faketcp` is present in BOTH TX and RX candidate sets (requires bidirectional TUN pool).
+    pub fn symmetric_faketcp(&self) -> bool {
+        self.tx_candidates().contains(&TransportKind::Faketcp)
+            && self.rx_candidates().contains(&TransportKind::Faketcp)
+    }
+
+    /// True iff a TUN device is required (either legacy pure FakeTCP or symmetric FakeTCP + fallbacks).
+    pub fn needs_tun(&self) -> bool {
+        self.symmetric_faketcp()
+    }
+
+    /// True iff pure symmetric `faketcp/faketcp` with zero fallbacks (selects legacy v0.3.0 path).
+    pub fn is_legacy_pure_faketcp(&self) -> bool {
+        self.tx_primary == TransportKind::Faketcp
+            && self.rx_primary == TransportKind::Faketcp
+            && self.fallback_tx.is_empty()
+            && self.fallback_rx.is_empty()
+    }
+
+    /// True iff the multi-transport coordinator should run.
+    pub fn uses_coordinator(&self) -> bool {
+        !self.is_legacy_pure_faketcp()
+    }
+
+    pub fn from_matches(matches: &ArgMatches, pool_size: usize) -> io::Result<Self> {
+        let base_primary = matches
+            .get_one::<String>("transport")
+            .map(|s| {
+                TransportKind::parse_str(s).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --transport value: {s}"),
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(TransportKind::Faketcp);
+
+        let tx_primary = matches
+            .get_one::<String>("tx_transport")
+            .map(|s| {
+                TransportKind::parse_str(s).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --tx-transport value: {s}"),
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(base_primary);
+
+        let rx_primary = matches
+            .get_one::<String>("rx_transport")
+            .map(|s| {
+                TransportKind::parse_str(s).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --rx-transport value: {s}"),
+                    )
+                })
+            })
+            .transpose()?
+            .unwrap_or(base_primary);
+
+        let parse_fallback_list = |raw: &str, primary: TransportKind, flag: &str| -> io::Result<Vec<TransportKind>> {
+            let mut out = Vec::new();
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let kind = TransportKind::parse_str(item).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid transport '{item}' in {flag}"),
+                    )
+                })?;
+                if kind == primary {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{flag} must not repeat primary transport '{}'", primary.as_str()),
+                    ));
+                }
+                if out.contains(&kind) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{flag} contains duplicate transport '{}'", kind.as_str()),
+                    ));
+                }
+                out.push(kind);
+            }
+            Ok(out)
+        };
+
+        let shared_fb_raw = matches.get_one::<String>("fallback_transport");
+        let fallback_tx = match matches.get_one::<String>("fallback_tx").or(shared_fb_raw) {
+            Some(raw) => parse_fallback_list(raw, tx_primary, "--fallback-tx")?,
+            None => Vec::new(),
+        };
+        let fallback_rx = match matches.get_one::<String>("fallback_rx").or(shared_fb_raw) {
+            Some(raw) => parse_fallback_list(raw, rx_primary, "--fallback-rx")?,
+            None => Vec::new(),
+        };
+
+        let fallback_delay = Duration::from_secs(*matches.get_one::<u64>("fallback_delay").unwrap_or(&10));
+        let fallback_failback = !matches.get_flag("no_fallback_failback");
+        let fallback_probe_interval =
+            Duration::from_secs(*matches.get_one::<u64>("fallback_probe_interval").unwrap_or(&60));
+
+        let cipher = matches
+            .get_one::<String>("cipher")
+            .and_then(|s| CipherMode::parse_str(s))
+            .unwrap_or(CipherMode::ChaCha20Poly1305);
+
+        let psk = if let Some(inline) = matches.get_one::<String>("psk") {
+            Some(PskMaterial::parse_str(inline)?)
+        } else if let Some(path) = matches.get_one::<String>("psk_file") {
+            Some(PskMaterial::from_file(std::path::Path::new(path))?)
+        } else {
+            None
+        };
+
+        let peer_ip = matches
+            .get_one::<String>("peer_ip")
+            .map(|s| {
+                s.parse::<Ipv4Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --peer-ip IPv4 address: {s}"),
+                    )
+                })
+            })
+            .transpose()?;
+
+        let bind_ip = matches
+            .get_one::<String>("bind_ip")
+            .map(|s| {
+                s.parse::<Ipv4Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid --bind-ip IPv4 address: {s}"),
+                    )
+                })
+            })
+            .transpose()?;
+
+        let raw_fwmark = matches.get_one::<u32>("raw_fwmark").copied();
+        let uni_tcp_port = matches.get_one::<u16>("uni_tcp_port").copied();
+
+        let cfg = Self {
+            tx_primary,
+            rx_primary,
+            fallback_tx,
+            fallback_rx,
+            fallback_delay,
+            fallback_failback,
+            fallback_probe_interval,
+            cipher,
+            psk,
+            peer_ip,
+            bind_ip,
+            raw_fwmark,
+            uni_tcp_port,
+        };
+
+        if cfg.uses_coordinator() {
+            if cfg.psk.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--psk or --psk-file is required when using esp, l2tpv3, asymmetric FakeTCP, or fallbacks",
+                ));
+            }
+            if cfg.symmetric_faketcp() && pool_size == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "symmetric FakeTCP with fallbacks requires pool mode (--pool-size >= 1 or --pool-mode)",
+                ));
+            }
+        }
+
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Command;
+
+    fn test_cmd() -> Command {
+        Command::new("test")
+            .args(args())
+            .arg(uni_tcp_port_arg())
+            .arg(
+                Arg::new("pool_size")
+                    .long("pool-size")
+                    .value_parser(value_parser!(u16))
+                    .default_value("0"),
+            )
+    }
+
+    const HEX_PSK: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    #[test]
+    fn rejects_pool_size_zero_when_faketcp_has_fallbacks() {
+        let m = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--transport",
+                "faketcp",
+                "--fallback-transport",
+                "esp",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        let err = TransportConfig::from_matches(&m, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn accepts_pure_raw_with_pool_size_zero_without_tun() {
+        let m = test_cmd()
+            .try_get_matches_from(["test", "--transport", "esp", "--psk", HEX_PSK])
+            .unwrap();
+        let cfg = TransportConfig::from_matches(&m, 0).unwrap();
+        assert!(!cfg.needs_tun());
+        assert!(cfg.uses_coordinator());
+        assert_eq!(cfg.tx_primary, TransportKind::Esp);
+        assert_eq!(cfg.rx_primary, TransportKind::Esp);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_self_referencing_fallback() {
+        let m1 = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--tx-transport",
+                "esp",
+                "--rx-transport",
+                "esp",
+                "--fallback-tx",
+                "esp",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        assert!(TransportConfig::from_matches(&m1, 0).is_err());
+
+        let m2 = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--tx-transport",
+                "esp",
+                "--rx-transport",
+                "esp",
+                "--fallback-tx",
+                "l2tpv3,l2tpv3",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        assert!(TransportConfig::from_matches(&m2, 0).is_err());
+    }
+
+    #[test]
+    fn requires_psk_for_raw_or_asymmetric_and_forbids_both_psk_flags() {
+        let m_raw = test_cmd()
+            .try_get_matches_from(["test", "--transport", "esp"])
+            .unwrap();
+        assert!(TransportConfig::from_matches(&m_raw, 0).is_err());
+
+        let m_asym = test_cmd()
+            .try_get_matches_from(["test", "--tx-transport", "faketcp", "--rx-transport", "esp"])
+            .unwrap();
+        assert!(TransportConfig::from_matches(&m_asym, 0).is_err());
+
+        let both = test_cmd().try_get_matches_from([
+            "test",
+            "--transport",
+            "esp",
+            "--psk",
+            HEX_PSK,
+            "--psk-file",
+            "/tmp/nope.psk",
+        ]);
+        assert!(both.is_err());
+    }
+
+    #[test]
+    fn pure_faketcp_without_fallbacks_needs_no_psk_and_selects_legacy_path() {
+        let m = test_cmd().try_get_matches_from(["test"]).unwrap();
+        let cfg = TransportConfig::from_matches(&m, 0).unwrap();
+        assert!(cfg.is_legacy_pure_faketcp());
+        assert!(!cfg.uses_coordinator());
+        assert!(cfg.needs_tun());
+        assert!(cfg.psk.is_none());
+    }
+
+    #[test]
+    fn asymmetric_tx_faketcp_rx_esp_needs_no_tun_and_uses_coordinator() {
+        let m = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--tx-transport",
+                "faketcp",
+                "--rx-transport",
+                "esp",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        let cfg = TransportConfig::from_matches(&m, 0).unwrap();
+        assert!(!cfg.symmetric_faketcp());
+        assert!(!cfg.needs_tun());
+        assert!(cfg.uses_coordinator());
     }
 }

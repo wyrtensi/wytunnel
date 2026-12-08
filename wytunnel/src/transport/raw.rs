@@ -33,11 +33,11 @@ pub struct RawSocketConfig {
 
 fn internet_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, rem) = data.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rem.first() {
         sum += u32::from(last) << 8;
     }
     while (sum >> 16) != 0 {
@@ -48,19 +48,19 @@ fn internet_checksum(data: &[u8]) -> u16 {
 
 fn tcp_checksum_v4(src: Ipv4Addr, dst: Ipv4Addr, tcp_segment: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    for chunk in src.octets().chunks_exact(2) {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in src.octets().as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    for chunk in dst.octets().chunks_exact(2) {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    for chunk in dst.octets().as_chunks::<2>().0 {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
     sum += u32::from(libc::IPPROTO_TCP as u16);
     sum += tcp_segment.len() as u32;
-    let mut chunks = tcp_segment.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+    let (chunks, rem) = tcp_segment.as_chunks::<2>();
+    for chunk in chunks {
+        sum += u32::from(u16::from_be_bytes(*chunk));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rem.first() {
         sum += u32::from(last) << 8;
     }
     while (sum >> 16) != 0 {

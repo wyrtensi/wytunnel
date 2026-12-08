@@ -13,6 +13,10 @@ use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ServerPoolConfig};
+use wytunnel::transport::coordinator::{
+    self, CoordinatorConfig, make_symmetric_faketcp_bridge,
+};
+use wytunnel::transport::{self, TransportConfig, TransportKind};
 use wytunnel::utils::{assign_address, connect_udp_ephemeral, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
 use wytunnel_faketcp::{Merge, Stack};
@@ -133,6 +137,8 @@ async fn main() -> io::Result<()> {
         .args(forward::args())
         .args(KeepaliveConfig::args())
         .args(pool::server_args())
+        .args(transport::args())
+        .arg(transport::uni_tcp_port_arg())
         .get_matches();
 
     let connect_mode = matches
@@ -162,8 +168,14 @@ async fn main() -> io::Result<()> {
         });
     let pool_mode = matches.get_flag("pool_mode");
     let pool_size_arg = usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0));
+    let effective_pool = if pool_mode {
+        pool_size_arg.max(1)
+    } else {
+        pool_size_arg
+    };
+    let transport_cfg = TransportConfig::from_matches(&matches, effective_pool)?;
 
-    if matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+    if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
         if !pool_mode || pool_size_arg == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -177,7 +189,7 @@ async fn main() -> io::Result<()> {
             ));
         }
     }
-    if connect_mode != ConnectMode::Reverse && local_port.is_none() {
+    if transport_cfg.needs_tun() && connect_mode != ConnectMode::Reverse && local_port.is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "--local <PORT> is required unless --connect-mode reverse is set",
@@ -237,6 +249,80 @@ async fn main() -> io::Result<()> {
     let num_cpus = num_cpus::get();
     info!("{} cores available", num_cpus);
 
+    // Pure raw or asymmetric transport path: skip TUN creation and eBPF offload completely.
+    if !transport_cfg.needs_tun() {
+        let peer_ip = transport_cfg
+            .peer_ip
+            .or_else(|| match reverse_remote {
+                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
+                _ => None,
+            })
+            .or_else(|| {
+                allowed_peers.as_ref().and_then(|set| {
+                    set.iter().find_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(*v4),
+                        IpAddr::V6(_) => None,
+                    })
+                })
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "raw/asymmetric server transport requires --peer-ip <IPV4>, --reverse-remote, or --allow-peer <IPV4>",
+                )
+            })?;
+        let metrics = Metrics::new("server", "pool", false, fec_config, 1);
+        let _metrics_guard = match matches.get_one::<String>("metrics_listen") {
+            Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
+            None => None,
+        };
+        let client_ttl = Duration::from_secs(
+            *matches.get_one::<u64>("pool_client_ttl").unwrap_or(&300),
+        );
+        let coord_cfg = CoordinatorConfig {
+            tx_candidates: transport_cfg.tx_candidates(),
+            rx_candidates: transport_cfg.rx_candidates(),
+            symmetric_faketcp: false,
+            cipher: transport_cfg.cipher,
+            psk: transport_cfg.psk.clone().expect("validated PSK"),
+            peer_ip,
+            bind_ip: transport_cfg.bind_ip,
+            raw_fwmark: transport_cfg.raw_fwmark,
+            uni_tcp_dst_port: transport_cfg
+                .uni_tcp_port
+                .or_else(|| reverse_remote.map(|a| a.port()))
+                .unwrap_or(4567),
+            uni_tcp_listen_port: transport_cfg
+                .uni_tcp_port
+                .or(local_port)
+                .unwrap_or(4567),
+            fallback_delay: transport_cfg.fallback_delay,
+            fallback_failback: transport_cfg.fallback_failback,
+            fallback_probe_interval: transport_cfg.fallback_probe_interval,
+            fec: fec_config,
+            client_ttl,
+            udp_fwmark: fwmark,
+        };
+        let shutdown = CancellationToken::new();
+        let coord_shutdown = shutdown.clone();
+        let mut coord_task = tokio::spawn(coordinator::run_server_coordinator(
+            remote_addr,
+            coord_cfg,
+            None,
+            metrics,
+            coord_shutdown,
+        ));
+        return tokio::select! {
+            res = &mut coord_task => res.unwrap(),
+            _ = shutdown_signal() => {
+                info!("Exiting");
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                Ok(())
+            }
+        };
+    }
+
     let gso = forward::gso(&matches);
     let tun = Tun::create(tun_name, num_cpus, gso)?;
     assign_address(tun[0].name(), tun_local.into(), tun_peer.into());
@@ -271,8 +357,8 @@ async fn main() -> io::Result<()> {
         (true, Some(_)) => Merge::WithPeer,
     };
     let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
-    if let Some(peers) = allowed_peers {
-        stack.set_allowed_peers(Some(peers));
+    if let Some(ref peers) = allowed_peers {
+        stack.set_allowed_peers(Some(peers.clone()));
     }
     metrics.set_stack_stats(stack.stats());
     if let Some(port) = local_port {
@@ -281,6 +367,93 @@ async fn main() -> io::Result<()> {
     }
 
     let shutdown = CancellationToken::new();
+
+    if transport_cfg.uses_coordinator() {
+        let peer_ip = transport_cfg
+            .peer_ip
+            .or_else(|| match reverse_remote {
+                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
+                _ => None,
+            })
+            .or_else(|| {
+                allowed_peers.as_ref().and_then(|set| {
+                    set.iter().find_map(|ip| match ip {
+                        IpAddr::V4(v4) => Some(*v4),
+                        IpAddr::V6(_) => None,
+                    })
+                })
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "symmetric FakeTCP with raw fallbacks requires --peer-ip <IPV4>, --reverse-remote, or --allow-peer <IPV4>",
+                )
+            })?;
+        let server_pool_cfg = ServerPoolConfig::from_matches(
+            &matches,
+            reverse_remote,
+            fec_config,
+            keepalive,
+            handshake_cfg.spec.clone(),
+            handshake_cfg.filter_handshake,
+            fwmark,
+            gro,
+        );
+        let initially_paused = transport_cfg.tx_primary != TransportKind::Faketcp;
+        let (bridge, faketcp_handle) = make_symmetric_faketcp_bridge(initially_paused);
+        let coord_cfg = CoordinatorConfig {
+            tx_candidates: transport_cfg.tx_candidates(),
+            rx_candidates: transport_cfg.rx_candidates(),
+            symmetric_faketcp: true,
+            cipher: transport_cfg.cipher,
+            psk: transport_cfg.psk.clone().expect("validated PSK"),
+            peer_ip,
+            bind_ip: transport_cfg.bind_ip,
+            raw_fwmark: transport_cfg.raw_fwmark,
+            uni_tcp_dst_port: reverse_remote.map_or(4567, |a| a.port()),
+            uni_tcp_listen_port: local_port.unwrap_or(4567),
+            fallback_delay: transport_cfg.fallback_delay,
+            fallback_failback: transport_cfg.fallback_failback,
+            fallback_probe_interval: transport_cfg.fallback_probe_interval,
+            fec: fec_config,
+            client_ttl: server_pool_cfg.client_ttl,
+            udp_fwmark: fwmark,
+        };
+        let mut pool_task = tokio::spawn(pool::run_server_pool_coordinated(
+            stack,
+            remote_addr,
+            server_pool_cfg,
+            metrics.clone(),
+            bridge,
+            shutdown.clone(),
+        ));
+        let mut coord_task = tokio::spawn(coordinator::run_server_coordinator(
+            remote_addr,
+            coord_cfg,
+            Some(faketcp_handle),
+            metrics,
+            shutdown.clone(),
+        ));
+        return tokio::select! {
+            res = &mut coord_task => {
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+                res.unwrap()
+            }
+            res = &mut pool_task => {
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                res.unwrap()
+            }
+            _ = shutdown_signal() => {
+                info!("Exiting");
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+                Ok(())
+            }
+        };
+    }
 
     if pool_mode {
         let server_pool_cfg = ServerPoolConfig::from_matches(
