@@ -13,9 +13,7 @@ use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ServerPoolConfig};
-use wytunnel::transport::coordinator::{
-    self, CoordinatorConfig, make_symmetric_faketcp_bridge,
-};
+use wytunnel::transport::coordinator::{self, CoordinatorConfig, make_symmetric_faketcp_bridge};
 use wytunnel::transport::{self, TransportConfig, TransportKind};
 use wytunnel::utils::{assign_address, connect_udp_ephemeral, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
@@ -175,7 +173,8 @@ async fn main() -> io::Result<()> {
     };
     let transport_cfg = TransportConfig::from_matches(&matches, effective_pool)?;
 
-    if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+    if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto)
+    {
         if !pool_mode || pool_size_arg == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -276,9 +275,8 @@ async fn main() -> io::Result<()> {
             Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
             None => None,
         };
-        let client_ttl = Duration::from_secs(
-            *matches.get_one::<u64>("pool_client_ttl").unwrap_or(&300),
-        );
+        let client_ttl =
+            Duration::from_secs(*matches.get_one::<u64>("pool_client_ttl").unwrap_or(&300));
         let coord_cfg = CoordinatorConfig {
             tx_candidates: transport_cfg.tx_candidates(),
             rx_candidates: transport_cfg.rx_candidates(),
@@ -292,10 +290,7 @@ async fn main() -> io::Result<()> {
                 .uni_tcp_port
                 .or_else(|| reverse_remote.map(|a| a.port()))
                 .unwrap_or(4567),
-            uni_tcp_listen_port: transport_cfg
-                .uni_tcp_port
-                .or(local_port)
-                .unwrap_or(4567),
+            uni_tcp_listen_port: transport_cfg.uni_tcp_port.or(local_port).unwrap_or(4567),
             fallback_delay: transport_cfg.fallback_delay,
             fallback_failback: transport_cfg.fallback_failback,
             fallback_probe_interval: transport_cfg.fallback_probe_interval,

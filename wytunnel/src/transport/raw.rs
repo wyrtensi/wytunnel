@@ -198,10 +198,18 @@ pub fn build_rx_bpf_filter(
     // Each check is (load_opcode, offset_or_k, expected_value) after X = IHL.
     match kind {
         TransportKind::Esp => {
-            checks.push((libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, rx_keys.esp_spi));
+            checks.push((
+                libc::BPF_LD | libc::BPF_W | libc::BPF_IND,
+                0,
+                rx_keys.esp_spi,
+            ));
         }
         TransportKind::L2tpv3 => {
-            checks.push((libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, rx_keys.l2tp_sid));
+            checks.push((
+                libc::BPF_LD | libc::BPF_W | libc::BPF_IND,
+                0,
+                rx_keys.l2tp_sid,
+            ));
             checks.push((
                 libc::BPF_LD | libc::BPF_W | libc::BPF_IND,
                 4,
@@ -528,8 +536,7 @@ mod tests {
         assert_eq!(pkt[9], 6); // TCP
         assert_eq!(internet_checksum(&pkt[..IPV4_HDR_LEN]), 0);
         assert_eq!(tcp_checksum_v4(src, dst, &pkt[IPV4_HDR_LEN..]), 0);
-        let extracted =
-            parse_uni_faketcp_ipv4_packet(&pkt, src, 14104).expect("parse uni-faketcp");
+        let extracted = parse_uni_faketcp_ipv4_packet(&pkt, src, 14104).expect("parse uni-faketcp");
         assert_eq!(extracted, payload);
         assert!(parse_uni_faketcp_ipv4_packet(&pkt, dst, 14104).is_none());
         assert!(parse_uni_faketcp_ipv4_packet(&pkt, src, 9999).is_none());
@@ -559,7 +566,11 @@ mod tests {
         let psk = PskMaterial::from_bytes([0x21; 32]);
         let keys = psk.for_direction(Direction::ClientToServer);
         let peer = Ipv4Addr::new(203, 0, 113, 9);
-        for kind in [TransportKind::Esp, TransportKind::L2tpv3, TransportKind::Faketcp] {
+        for kind in [
+            TransportKind::Esp,
+            TransportKind::L2tpv3,
+            TransportKind::Faketcp,
+        ] {
             let filter = build_rx_bpf_filter(kind, peer, 14104, keys);
             assert!(filter.len() >= 6, "filter too short for {kind:?}");
         }
@@ -578,7 +589,11 @@ mod tests {
             rx_keys: dir.clone(),
         };
 
-        for kind in [TransportKind::Esp, TransportKind::L2tpv3, TransportKind::Faketcp] {
+        for kind in [
+            TransportKind::Esp,
+            TransportKind::L2tpv3,
+            TransportKind::Faketcp,
+        ] {
             let rx = match RawRxSocket::open(kind, &cfg) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,

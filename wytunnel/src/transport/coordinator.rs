@@ -116,11 +116,7 @@ impl BootHandshakeState {
     /// Processes an inbound `TransportConfirm`.
     /// Installs `peer_session_key` and resets the replay window only if `echoed_challenge`
     /// matches a fresh challenge issued for `ctrl.boot_id`.
-    pub fn on_peer_confirm(
-        &mut self,
-        psk: &PskMaterial,
-        ctrl: &TransportControlPayload,
-    ) -> bool {
+    pub fn on_peer_confirm(&mut self, psk: &PskMaterial, ctrl: &TransportControlPayload) -> bool {
         if self.peer_boot_id == Some(ctrl.boot_id) {
             return true;
         }
@@ -620,8 +616,7 @@ impl TxEngine {
         let Some(sock) = self.raw_tx.get(&kind) else {
             return false;
         };
-        if let Some(sealed) =
-            seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
+        if let Some(sealed) = seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
         {
             match sock.send_packet(&sealed) {
                 Ok(n) => return n > 0,
@@ -634,7 +629,11 @@ impl TxEngine {
         false
     }
 
-    fn send_ping(&self, kind: TransportKind, active_rx: Option<TransportKind>) -> Option<(u32, u64)> {
+    fn send_ping(
+        &self,
+        kind: TransportKind,
+        active_rx: Option<TransportKind>,
+    ) -> Option<(u32, u64)> {
         let probe_id = self.next_probe_id();
         let mut challenge = rand::random::<u64>();
         if challenge == 0 {
@@ -718,11 +717,7 @@ struct CoordRuntime {
 }
 
 impl CoordRuntime {
-    fn new(
-        tx: Arc<TxEngine>,
-        rx_dir: Direction,
-        metrics: Arc<Metrics>,
-    ) -> Self {
+    fn new(tx: Arc<TxEngine>, rx_dir: Direction, metrics: Arc<Metrics>) -> Self {
         let cfg = &tx.cfg;
         let rx_dir_keys = cfg.psk.for_direction(rx_dir).clone();
         let rx_handshake = BootHandshakeState::new(rx_dir, tx.local_boot_id);
@@ -778,23 +773,25 @@ impl CoordRuntime {
     fn publish_health(&self, now: Instant) {
         self.metrics
             .set_active_wire_transports(Some(self.fc.active_tx), self.active_rx);
-        let rx_fresh = self
-            .last_rx_at
-            .is_some_and(|t| now.saturating_duration_since(t) < self.tx.cfg.fallback_delay.max(Duration::from_secs(10)));
-        let healthy = if self.fc.active_tx == TransportKind::Faketcp && self.tx.cfg.symmetric_faketcp {
-            self.tx
-                .faketcp_control
-                .as_ref()
-                .map_or(0, |c| c.healthy_streams())
-        } else if self.fc.is_confirmed()
-            && self.rx_handshake.peer_session_key.is_some()
-            && self.active_rx.is_some()
-            && rx_fresh
-        {
-            1
-        } else {
-            0
-        };
+        let rx_fresh = self.last_rx_at.is_some_and(|t| {
+            now.saturating_duration_since(t)
+                < self.tx.cfg.fallback_delay.max(Duration::from_secs(10))
+        });
+        let healthy =
+            if self.fc.active_tx == TransportKind::Faketcp && self.tx.cfg.symmetric_faketcp {
+                self.tx
+                    .faketcp_control
+                    .as_ref()
+                    .map_or(0, |c| c.healthy_streams())
+            } else if self.fc.is_confirmed()
+                && self.rx_handshake.peer_session_key.is_some()
+                && self.active_rx.is_some()
+                && rx_fresh
+            {
+                1
+            } else {
+                0
+            };
         self.metrics.set_stream_counts(healthy, 0);
     }
 
@@ -824,8 +821,9 @@ impl CoordRuntime {
                     timestamp_us: ctrl.timestamp_us,
                 };
                 if self.fc.is_confirmed() {
-                    let _ = self.tx
-                        .send_control(self.fc.active_tx, FrameKind::TransportPong, &pong);
+                    let _ =
+                        self.tx
+                            .send_control(self.fc.active_tx, FrameKind::TransportPong, &pong);
                 } else {
                     // Unconfirmed own TX: blast Pong across all candidates so peer gets it.
                     for &k in &self.tx.cfg.tx_candidates {
@@ -887,9 +885,9 @@ impl CoordRuntime {
                         echoed_challenge: ctrl.challenge,
                         timestamp_us: ctrl.timestamp_us,
                     };
-                    let _ = self
-                        .tx
-                        .send_control(confirmed_tx, FrameKind::TransportConfirm, &confirm);
+                    let _ =
+                        self.tx
+                            .send_control(confirmed_tx, FrameKind::TransportConfirm, &confirm);
                     if self.fc.active_tx != confirmed_tx {
                         let _ = self.tx.send_control(
                             self.fc.active_tx,
@@ -917,7 +915,12 @@ impl CoordRuntime {
         self.publish_health(now);
     }
 
-    fn process_raw_packet(&mut self, rx_kind: TransportKind, pkt: &[u8], mut on_data: impl FnMut(&[u8])) {
+    fn process_raw_packet(
+        &mut self,
+        rx_kind: TransportKind,
+        pkt: &[u8],
+        mut on_data: impl FnMut(&[u8]),
+    ) {
         if is_control_packet(rx_kind, pkt) {
             if let Some(pt) =
                 open_control_packet(rx_kind, self.tx.cfg.cipher, &self.rx_dir_keys, pkt)
@@ -1109,7 +1112,11 @@ pub async fn run_client_coordinator(
         });
     }
 
-    let mut rt = CoordRuntime::new(tx_engine.clone(), Direction::ServerToClient, metrics.clone());
+    let mut rt = CoordRuntime::new(
+        tx_engine.clone(),
+        Direction::ServerToClient,
+        metrics.clone(),
+    );
     let mut sessions = ClientUdpTable::new();
     let mut udp_buf = [0u8; UDP_BUF_LEN];
     let mut probe_tick = time::interval(Duration::from_millis(250));
@@ -1264,7 +1271,11 @@ pub async fn run_server_coordinator(
         });
     }
 
-    let mut rt = CoordRuntime::new(tx_engine.clone(), Direction::ClientToServer, metrics.clone());
+    let mut rt = CoordRuntime::new(
+        tx_engine.clone(),
+        Direction::ClientToServer,
+        metrics.clone(),
+    );
     let mut peers: HashMap<u32, Arc<ServerRawPeer>> = HashMap::new();
     let (downlink_tx, mut downlink_rx) = mpsc::channel::<Vec<u8>>(SERVER_TX_CHANNEL_CAP);
     let mut probe_tick = time::interval(Duration::from_millis(250));
@@ -1496,14 +1507,22 @@ mod tests {
     fn asymmetric_tx_rx_converges_when_tx_only_passes_esp_and_rx_only_passes_l2tpv3() {
         let t0 = Instant::now();
         let mut client_fc = FailoverController::new(
-            vec![TransportKind::Faketcp, TransportKind::Esp, TransportKind::L2tpv3],
+            vec![
+                TransportKind::Faketcp,
+                TransportKind::Esp,
+                TransportKind::L2tpv3,
+            ],
             false,
             Duration::from_secs(10),
             true,
             Duration::from_secs(60),
         );
         let mut server_fc = FailoverController::new(
-            vec![TransportKind::Faketcp, TransportKind::L2tpv3, TransportKind::Esp],
+            vec![
+                TransportKind::Faketcp,
+                TransportKind::L2tpv3,
+                TransportKind::Esp,
+            ],
             false,
             Duration::from_secs(10),
             true,
@@ -1620,12 +1639,18 @@ mod tests {
         assert_eq!(fc.active_tx, TransportKind::L2tpv3);
 
         // Immediately after failover: must NOT probe Esp yet.
-        assert_eq!(fc.tick(t_fail + Duration::from_secs(1)), vec![TransportKind::L2tpv3]);
+        assert_eq!(
+            fc.tick(t_fail + Duration::from_secs(1)),
+            vec![TransportKind::L2tpv3]
+        );
 
         // At +60s probe_interval: starts a 3-ping failback burst for Esp.
         let t_round1 = t_fail + Duration::from_secs(60);
         fc.note_tx_confirmed(TransportKind::L2tpv3, t_round1);
-        assert_eq!(fc.tick(t_round1), vec![TransportKind::L2tpv3, TransportKind::Esp]);
+        assert_eq!(
+            fc.tick(t_round1),
+            vec![TransportKind::L2tpv3, TransportKind::Esp]
+        );
         assert!(fc.has_active_raw_failback_burst());
         assert_eq!(
             fc.tick(t_round1 + Duration::from_millis(250)),
@@ -1648,7 +1673,10 @@ mod tests {
         // At round 2 (+120s): stale hit from round 1 MUST be cleared.
         let t_round2 = t_round1 + Duration::from_secs(60);
         fc.note_tx_confirmed(TransportKind::L2tpv3, t_round2);
-        assert_eq!(fc.tick(t_round2), vec![TransportKind::L2tpv3, TransportKind::Esp]);
+        assert_eq!(
+            fc.tick(t_round2),
+            vec![TransportKind::L2tpv3, TransportKind::Esp]
+        );
         // A single hit in round 2 must NOT combine with round 1's stale hit.
         fc.note_tx_confirmed(TransportKind::Esp, t_round2 + Duration::from_millis(100));
         assert_eq!(fc.active_tx, TransportKind::L2tpv3);

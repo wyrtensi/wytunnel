@@ -296,10 +296,14 @@ impl Metrics {
         active_tx: Option<TransportKind>,
         active_rx: Option<TransportKind>,
     ) {
-        self.active_tx_transport
-            .store(active_tx.map_or(u8::MAX, TransportKind::as_u8), Ordering::Relaxed);
-        self.active_rx_transport
-            .store(active_rx.map_or(u8::MAX, TransportKind::as_u8), Ordering::Relaxed);
+        self.active_tx_transport.store(
+            active_tx.map_or(u8::MAX, TransportKind::as_u8),
+            Ordering::Relaxed,
+        );
+        self.active_rx_transport.store(
+            active_rx.map_or(u8::MAX, TransportKind::as_u8),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn inc_transport_failovers(&self) {
@@ -368,23 +372,29 @@ impl Metrics {
                     s.rejected_syn.load(Ordering::Relaxed),
                 )
             });
-        let tx_transport =
-            TransportKind::from_u8(self.tx_transport.load(Ordering::Relaxed))
-                .unwrap_or(TransportKind::Faketcp)
-                .as_str();
-        let rx_transport =
-            TransportKind::from_u8(self.rx_transport.load(Ordering::Relaxed))
-                .unwrap_or(TransportKind::Faketcp)
-                .as_str();
+        let tx_transport = TransportKind::from_u8(self.tx_transport.load(Ordering::Relaxed))
+            .unwrap_or(TransportKind::Faketcp)
+            .as_str();
+        let rx_transport = TransportKind::from_u8(self.rx_transport.load(Ordering::Relaxed))
+            .unwrap_or(TransportKind::Faketcp)
+            .as_str();
         let active_tx_raw = self.active_tx_transport.load(Ordering::Relaxed);
         let active_tx_transport = if active_tx_raw == u8::MAX {
-            if healthy_streams > 0 { tx_transport } else { "none" }
+            if healthy_streams > 0 {
+                tx_transport
+            } else {
+                "none"
+            }
         } else {
             TransportKind::from_u8(active_tx_raw).map_or("none", TransportKind::as_str)
         };
         let active_rx_raw = self.active_rx_transport.load(Ordering::Relaxed);
         let active_rx_transport = if active_rx_raw == u8::MAX {
-            if healthy_streams > 0 { rx_transport } else { "none" }
+            if healthy_streams > 0 {
+                rx_transport
+            } else {
+                "none"
+            }
         } else {
             TransportKind::from_u8(active_rx_raw).map_or("none", TransportKind::as_str)
         };

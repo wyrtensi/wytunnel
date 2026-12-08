@@ -1102,7 +1102,16 @@ pub async fn run_client_pool(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
-    run_client_pool_inner(stack, Some(udp_sock), remote_addr, cfg, metrics, None, shutdown).await
+    run_client_pool_inner(
+        stack,
+        Some(udp_sock),
+        remote_addr,
+        cfg,
+        metrics,
+        None,
+        shutdown,
+    )
+    .await
 }
 
 /// Runs the symmetric FakeTCP pool on the client side as a coordinated mux-frame leg.
@@ -1114,7 +1123,16 @@ pub async fn run_client_pool_coordinated(
     bridge: PoolFrameBridge,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
-    run_client_pool_inner(stack, None, remote_addr, cfg, metrics, Some(bridge), shutdown).await
+    run_client_pool_inner(
+        stack,
+        None,
+        remote_addr,
+        cfg,
+        metrics,
+        Some(bridge),
+        shutdown,
+    )
+    .await
 }
 
 async fn run_client_pool_inner(
@@ -1358,9 +1376,15 @@ async fn run_client_pool_inner(
                 let failback_grace =
                     cfg.pong_ready_timeout + cfg.rotate_drain + Duration::from_secs(8);
                 state.set_rotation_grace(failback_grace);
-                let Some(canary) =
-                    connect_pool_stream(&dialer, target_addr, &cfg, &state, udp_sock.as_ref(), &shutdown)
-                        .await
+                let Some(canary) = connect_pool_stream(
+                    &dialer,
+                    target_addr,
+                    &cfg,
+                    &state,
+                    udp_sock.as_ref(),
+                    &shutdown,
+                )
+                .await
                 else {
                     probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
                     debug!(
@@ -1481,9 +1505,15 @@ async fn run_client_pool_inner(
                     oldest.id
                 );
                 state.set_rotation_grace(cfg.rotate_drain + Duration::from_secs(5));
-                let Some(new_stream) =
-                    connect_pool_stream(&dialer, target_addr, &cfg, &state, udp_sock.as_ref(), &shutdown)
-                        .await
+                let Some(new_stream) = connect_pool_stream(
+                    &dialer,
+                    target_addr,
+                    &cfg,
+                    &state,
+                    udp_sock.as_ref(),
+                    &shutdown,
+                )
+                .await
                 else {
                     warn!("Scheduled pool rotation skipped: unable to open replacement stream");
                     continue;
@@ -1610,8 +1640,9 @@ async fn run_client_pool_inner(
                     buf.clear();
                     buf.resize(HEADROOM, 0);
                     buf.extend_from_slice(&frame);
-                    let _ = fec::send_datagram(&alt_stream.sock, alt_stream.fec.as_deref(), &mut buf)
-                        .await;
+                    let _ =
+                        fec::send_datagram(&alt_stream.sock, alt_stream.fec.as_deref(), &mut buf)
+                            .await;
                 }
             }
         }

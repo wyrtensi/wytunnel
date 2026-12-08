@@ -24,7 +24,12 @@ pub const fn transport_header_len(kind: TransportKind) -> usize {
 }
 
 pub const fn max_inner_payload_len(kind: TransportKind, cipher: CipherMode) -> usize {
-    let outer = IPV4_HDR_LEN + if matches!(kind, TransportKind::Faketcp) { TCP_HDR_LEN } else { 0 };
+    let outer = IPV4_HDR_LEN
+        + if matches!(kind, TransportKind::Faketcp) {
+            TCP_HDR_LEN
+        } else {
+            0
+        };
     let hdr = transport_header_len(kind);
     let crypto = match cipher {
         CipherMode::ChaCha20Poly1305 => AEAD_IV_LEN + AEAD_TAG_LEN,
@@ -33,7 +38,12 @@ pub const fn max_inner_payload_len(kind: TransportKind, cipher: CipherMode) -> u
     OUTER_MTU_MAX - outer - hdr - crypto
 }
 
-fn write_transport_header(kind: TransportKind, dir_keys: &DirectionalKeys, seq32: u32, dst: &mut Vec<u8>) {
+fn write_transport_header(
+    kind: TransportKind,
+    dir_keys: &DirectionalKeys,
+    seq32: u32,
+    dst: &mut Vec<u8>,
+) {
     match kind {
         TransportKind::Esp => {
             dst.extend_from_slice(&dir_keys.esp_spi.to_be_bytes());
@@ -293,7 +303,11 @@ mod tests {
         let sess = psk.derive_session_key(Direction::ClientToServer, [7; 8]);
         let payload = b"hello-wire-payload";
 
-        for kind in [TransportKind::Esp, TransportKind::L2tpv3, TransportKind::Faketcp] {
+        for kind in [
+            TransportKind::Esp,
+            TransportKind::L2tpv3,
+            TransportKind::Faketcp,
+        ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 assert!(max_inner_payload_len(kind, cipher) >= 1400);
                 let pkt = seal_data_packet(kind, cipher, dir, &sess, 42, payload)
@@ -315,7 +329,11 @@ mod tests {
         let sess_c2s = psk.derive_session_key(Direction::ClientToServer, [3; 8]);
         let sess_s2c = psk.derive_session_key(Direction::ServerToClient, [3; 8]);
 
-        for kind in [TransportKind::Esp, TransportKind::L2tpv3, TransportKind::Faketcp] {
+        for kind in [
+            TransportKind::Esp,
+            TransportKind::L2tpv3,
+            TransportKind::Faketcp,
+        ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 let pkt = seal_data_packet(kind, cipher, c2s, &sess_c2s, 1, b"secret-data")
                     .expect("seal");
@@ -339,7 +357,11 @@ mod tests {
         let s2c = psk.for_direction(Direction::ServerToClient);
         let ctrl = b"transport-ping-control-body";
 
-        for kind in [TransportKind::Esp, TransportKind::L2tpv3, TransportKind::Faketcp] {
+        for kind in [
+            TransportKind::Esp,
+            TransportKind::L2tpv3,
+            TransportKind::Faketcp,
+        ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 let pkt = seal_control_packet(kind, cipher, c2s, ctrl).expect("seal control");
                 assert!(is_control_packet(kind, &pkt));

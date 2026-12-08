@@ -220,7 +220,10 @@ pub fn uni_tcp_port_arg() -> Arg {
 
 fn parse_u32_mark(raw: &str) -> Result<u32, String> {
     let trimmed = raw.trim();
-    if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         u32::from_str_radix(hex, 16).map_err(|_| format!("invalid hex fwmark: {raw}"))
     } else {
         trimmed
@@ -326,31 +329,35 @@ impl TransportConfig {
             .transpose()?
             .unwrap_or(base_primary);
 
-        let parse_fallback_list = |raw: &str, primary: TransportKind, flag: &str| -> io::Result<Vec<TransportKind>> {
-            let mut out = Vec::new();
-            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let kind = TransportKind::parse_str(item).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("invalid transport '{item}' in {flag}"),
-                    )
-                })?;
-                if kind == primary {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{flag} must not repeat primary transport '{}'", primary.as_str()),
-                    ));
+        let parse_fallback_list =
+            |raw: &str, primary: TransportKind, flag: &str| -> io::Result<Vec<TransportKind>> {
+                let mut out = Vec::new();
+                for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let kind = TransportKind::parse_str(item).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid transport '{item}' in {flag}"),
+                        )
+                    })?;
+                    if kind == primary {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "{flag} must not repeat primary transport '{}'",
+                                primary.as_str()
+                            ),
+                        ));
+                    }
+                    if out.contains(&kind) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("{flag} contains duplicate transport '{}'", kind.as_str()),
+                        ));
+                    }
+                    out.push(kind);
                 }
-                if out.contains(&kind) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{flag} contains duplicate transport '{}'", kind.as_str()),
-                    ));
-                }
-                out.push(kind);
-            }
-            Ok(out)
-        };
+                Ok(out)
+            };
 
         let shared_fb_raw = matches.get_one::<String>("fallback_transport");
         let fallback_tx = match matches.get_one::<String>("fallback_tx").or(shared_fb_raw) {
@@ -362,10 +369,14 @@ impl TransportConfig {
             None => Vec::new(),
         };
 
-        let fallback_delay = Duration::from_secs(*matches.get_one::<u64>("fallback_delay").unwrap_or(&10));
+        let fallback_delay =
+            Duration::from_secs(*matches.get_one::<u64>("fallback_delay").unwrap_or(&10));
         let fallback_failback = !matches.get_flag("no_fallback_failback");
-        let fallback_probe_interval =
-            Duration::from_secs(*matches.get_one::<u64>("fallback_probe_interval").unwrap_or(&60));
+        let fallback_probe_interval = Duration::from_secs(
+            *matches
+                .get_one::<u64>("fallback_probe_interval")
+                .unwrap_or(&60),
+        );
 
         let cipher = matches
             .get_one::<String>("cipher")

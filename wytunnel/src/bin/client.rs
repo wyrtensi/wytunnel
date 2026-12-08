@@ -14,9 +14,7 @@ use wytunnel::keepalive::KeepaliveConfig;
 use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ClientPoolConfig};
-use wytunnel::transport::coordinator::{
-    self, CoordinatorConfig, make_symmetric_faketcp_bridge,
-};
+use wytunnel::transport::coordinator::{self, CoordinatorConfig, make_symmetric_faketcp_bridge};
 use wytunnel::transport::{self, TransportConfig, TransportKind};
 use wytunnel::utils::{assign_address, new_udp_listener, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
@@ -163,7 +161,8 @@ async fn main() -> io::Result<()> {
     let pool_size_arg = usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0));
     let transport_cfg = TransportConfig::from_matches(&matches, pool_size_arg)?;
 
-    if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto) {
+    if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto)
+    {
         if pool_size_arg == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -271,9 +270,8 @@ async fn main() -> io::Result<()> {
             None => None,
         };
         let udp_sock = Arc::new(new_udp_listener(local_addr, false, fwmark)?);
-        let client_ttl = Duration::from_secs(
-            *matches.get_one::<u64>("pool_client_ttl").unwrap_or(&300),
-        );
+        let client_ttl =
+            Duration::from_secs(*matches.get_one::<u64>("pool_client_ttl").unwrap_or(&300));
         let coord_cfg = CoordinatorConfig {
             tx_candidates: transport_cfg.tx_candidates(),
             rx_candidates: transport_cfg.rx_candidates(),
@@ -287,10 +285,7 @@ async fn main() -> io::Result<()> {
                 .uni_tcp_port
                 .or_else(|| remote_addr.map(|a| a.port()))
                 .unwrap_or(4567),
-            uni_tcp_listen_port: transport_cfg
-                .uni_tcp_port
-                .or(listen_port)
-                .unwrap_or(4567),
+            uni_tcp_listen_port: transport_cfg.uni_tcp_port.or(listen_port).unwrap_or(4567),
             fallback_delay: transport_cfg.fallback_delay,
             fallback_failback: transport_cfg.fallback_failback,
             fallback_probe_interval: transport_cfg.fallback_probe_interval,

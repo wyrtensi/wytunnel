@@ -1,8 +1,8 @@
 use crate::transport::Direction;
 use crate::utils::decode_base64_lenient;
-use blake2::digest::consts::{U8, U16, U32};
-use blake2::digest::Mac;
 use blake2::Blake2sMac;
+use blake2::digest::Mac;
+use blake2::digest::consts::{U8, U16, U32};
 use std::fs;
 use std::io;
 use std::path::Path;
