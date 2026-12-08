@@ -4,6 +4,7 @@
 //! memory footprint (< 200 KiB RSS, zero external HTTP crate dependencies).
 
 use crate::fec::FecConfig;
+use crate::transport::{CipherMode, TransportKind};
 use log::{debug, info, warn};
 use std::fs;
 use std::io;
@@ -115,6 +116,15 @@ pub struct Metrics {
     sessions_evicted_unreplied: AtomicU64,
     sessions_evicted_replied: AtomicU64,
     sessions_rejected: AtomicU64,
+    tx_transport: AtomicU8,
+    rx_transport: AtomicU8,
+    active_tx_transport: AtomicU8,
+    active_rx_transport: AtomicU8,
+    fallback_tx_transports: OnceLock<Vec<TransportKind>>,
+    fallback_rx_transports: OnceLock<Vec<TransportKind>>,
+    cipher_mode: AtomicU8,
+    transport_failovers_total: AtomicU64,
+    transport_failbacks_total: AtomicU64,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -153,6 +163,15 @@ impl Metrics {
             sessions_evicted_unreplied: AtomicU64::new(0),
             sessions_evicted_replied: AtomicU64::new(0),
             sessions_rejected: AtomicU64::new(0),
+            tx_transport: AtomicU8::new(TransportKind::Faketcp.as_u8()),
+            rx_transport: AtomicU8::new(TransportKind::Faketcp.as_u8()),
+            active_tx_transport: AtomicU8::new(u8::MAX),
+            active_rx_transport: AtomicU8::new(u8::MAX),
+            fallback_tx_transports: OnceLock::new(),
+            fallback_rx_transports: OnceLock::new(),
+            cipher_mode: AtomicU8::new(CipherMode::ChaCha20Poly1305.as_u8()),
+            transport_failovers_total: AtomicU64::new(0),
+            transport_failbacks_total: AtomicU64::new(0),
             stack: OnceLock::new(),
         })
     }
@@ -253,6 +272,46 @@ impl Metrics {
         self.failovers_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn set_target_streams(&self, target: usize) {
+        self.target_streams.store(target, Ordering::Relaxed);
+    }
+
+    pub fn set_wire_transports(
+        &self,
+        tx: TransportKind,
+        rx: TransportKind,
+        fallback_tx: &[TransportKind],
+        fallback_rx: &[TransportKind],
+        cipher: CipherMode,
+    ) {
+        self.tx_transport.store(tx.as_u8(), Ordering::Relaxed);
+        self.rx_transport.store(rx.as_u8(), Ordering::Relaxed);
+        let _ = self.fallback_tx_transports.set(fallback_tx.to_vec());
+        let _ = self.fallback_rx_transports.set(fallback_rx.to_vec());
+        self.cipher_mode.store(cipher as u8, Ordering::Relaxed);
+    }
+
+    pub fn set_active_wire_transports(
+        &self,
+        active_tx: Option<TransportKind>,
+        active_rx: Option<TransportKind>,
+    ) {
+        self.active_tx_transport
+            .store(active_tx.map_or(u8::MAX, TransportKind::as_u8), Ordering::Relaxed);
+        self.active_rx_transport
+            .store(active_rx.map_or(u8::MAX, TransportKind::as_u8), Ordering::Relaxed);
+    }
+
+    pub fn inc_transport_failovers(&self) {
+        self.transport_failovers_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_transport_failbacks(&self) {
+        self.transport_failbacks_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_rotations(&self) {
         self.rotations_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -309,12 +368,56 @@ impl Metrics {
                     s.rejected_syn.load(Ordering::Relaxed),
                 )
             });
+        let tx_transport =
+            TransportKind::from_u8(self.tx_transport.load(Ordering::Relaxed))
+                .unwrap_or(TransportKind::Faketcp)
+                .as_str();
+        let rx_transport =
+            TransportKind::from_u8(self.rx_transport.load(Ordering::Relaxed))
+                .unwrap_or(TransportKind::Faketcp)
+                .as_str();
+        let active_tx_raw = self.active_tx_transport.load(Ordering::Relaxed);
+        let active_tx_transport = if active_tx_raw == u8::MAX {
+            if healthy_streams > 0 { tx_transport } else { "none" }
+        } else {
+            TransportKind::from_u8(active_tx_raw).map_or("none", TransportKind::as_str)
+        };
+        let active_rx_raw = self.active_rx_transport.load(Ordering::Relaxed);
+        let active_rx_transport = if active_rx_raw == u8::MAX {
+            if healthy_streams > 0 { rx_transport } else { "none" }
+        } else {
+            TransportKind::from_u8(active_rx_raw).map_or("none", TransportKind::as_str)
+        };
+        let fmt_list = |opt: Option<&Vec<TransportKind>>| -> String {
+            match opt {
+                Some(list) if !list.is_empty() => {
+                    let joined = list
+                        .iter()
+                        .map(|t| format!("\"{}\"", t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    format!("[{joined}]")
+                }
+                _ => "[]".to_string(),
+            }
+        };
+        let fallback_tx_json = fmt_list(self.fallback_tx_transports.get());
+        let fallback_rx_json = fmt_list(self.fallback_rx_transports.get());
+        let cipher = CipherMode::from_u8(self.cipher_mode.load(Ordering::Relaxed)).as_str();
+        let transport_failovers_total = self.transport_failovers_total.load(Ordering::Relaxed);
+        let transport_failbacks_total = self.transport_failbacks_total.load(Ordering::Relaxed);
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
             concat!(
                 "{{\"version\":\"{version}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
                 "\"connectMode\":\"{connect_mode}\",\"activeDirection\":\"{active_direction}\",",
+                "\"txTransport\":\"{tx_transport}\",\"rxTransport\":\"{rx_transport}\",",
+                "\"activeTxTransport\":\"{active_tx_transport}\",\"activeRxTransport\":\"{active_rx_transport}\",",
+                "\"fallbackTxTransports\":{fallback_tx_json},\"fallbackRxTransports\":{fallback_rx_json},",
+                "\"cipher\":\"{cipher}\",",
+                "\"transportFailoversTotal\":{transport_failovers_total},",
+                "\"transportFailbacksTotal\":{transport_failbacks_total},",
                 "\"uptimeSec\":{uptime_sec},\"activeSessions\":{active_sessions},",
                 "\"ebpfMode\":\"{ebpf_mode}\",\"fecConfig\":{fec_json},",
                 "\"healthyStreams\":{healthy_streams},",
@@ -340,6 +443,15 @@ impl Metrics {
             mode = self.mode,
             connect_mode = connect_mode,
             active_direction = active_direction,
+            tx_transport = tx_transport,
+            rx_transport = rx_transport,
+            active_tx_transport = active_tx_transport,
+            active_rx_transport = active_rx_transport,
+            fallback_tx_json = fallback_tx_json,
+            fallback_rx_json = fallback_rx_json,
+            cipher = cipher,
+            transport_failovers_total = transport_failovers_total,
+            transport_failbacks_total = transport_failbacks_total,
             uptime_sec = uptime_sec,
             active_sessions = active_sessions,
             ebpf_mode = ebpf_mode,
@@ -615,5 +727,31 @@ mod tests {
         assert!(j_mixed.contains("\"forwardHealthyStreams\":4"));
         assert!(j_mixed.contains("\"reverseHealthyStreams\":2"));
         assert!(j_mixed.contains("\"failbacksTotal\":1"));
+    }
+
+    #[test]
+    fn render_json_includes_wire_transport_and_fallback_fields() {
+        use crate::transport::{CipherMode, TransportKind};
+        let m = Metrics::new("client", "pool", false, None, 1);
+        m.set_wire_transports(
+            TransportKind::Faketcp,
+            TransportKind::Faketcp,
+            &[TransportKind::Esp, TransportKind::L2tpv3],
+            &[TransportKind::L2tpv3],
+            CipherMode::ChaCha20Poly1305,
+        );
+        m.set_active_wire_transports(Some(TransportKind::Esp), Some(TransportKind::L2tpv3));
+        m.inc_transport_failovers();
+        m.inc_transport_failbacks();
+        let json = m.to_json();
+        assert!(json.contains("\"txTransport\":\"faketcp\""));
+        assert!(json.contains("\"rxTransport\":\"faketcp\""));
+        assert!(json.contains("\"activeTxTransport\":\"esp\""));
+        assert!(json.contains("\"activeRxTransport\":\"l2tpv3\""));
+        assert!(json.contains("\"fallbackTxTransports\":[\"esp\",\"l2tpv3\"]"));
+        assert!(json.contains("\"fallbackRxTransports\":[\"l2tpv3\"]"));
+        assert!(json.contains("\"cipher\":\"chacha20poly1305\""));
+        assert!(json.contains("\"transportFailoversTotal\":1"));
+        assert!(json.contains("\"transportFailbacksTotal\":1"));
     }
 }

@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::time;
+use tokio_util::sync::CancellationToken;
 use wytunnel_faketcp::Socket;
 use wytunnel_faketcp::packet::MAX_PACKET_LEN;
 
@@ -1093,6 +1094,70 @@ impl Fec {
             sent_data: sent.sent_data,
             sent_parity: sent.sent_parity,
             ..received
+        }
+    }
+
+    /// Encodes `buf[HEADROOM..]` in-place (filling `buf[..HEADROOM]` with the FEC data header)
+    /// and returns any parity shards ready to send immediately.
+    pub fn encode_datagram(&self, buf: &mut [u8]) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        let closed = {
+            let mut encoder = self.encoder.lock().unwrap();
+            let closed = encoder.push(buf, now);
+            if std::mem::take(&mut encoder.started_group) {
+                self.wake.notify_one();
+            }
+            closed
+        };
+        closed.map_or_else(Vec::new, |closed| self.schedule(closed.encode(), now))
+    }
+
+    /// Transport-agnostic parity flusher for raw transports (calls `send_parity` for each due shard).
+    pub async fn run_flusher_with<F>(&self, shutdown: CancellationToken, mut send_parity: F)
+    where
+        F: FnMut(Vec<u8>),
+    {
+        let mut out = Vec::new();
+        let mut reported = Stats::default();
+        let mut next_report =
+            (!self.stats_interval.is_zero()).then(|| Instant::now() + self.stats_interval);
+        loop {
+            let deadline = self.encoder.lock().unwrap().deadline();
+            let due = self.pacer.lock().unwrap().next();
+            match deadline.into_iter().chain(due).chain(next_report).min() {
+                Some(next) => tokio::select! {
+                    _ = time::sleep_until(next.into()) => {}
+                    _ = self.wake.notified() => {}
+                    _ = shutdown.cancelled() => return,
+                },
+                None => tokio::select! {
+                    _ = self.wake.notified() => {}
+                    _ = shutdown.cancelled() => return,
+                },
+            }
+
+            let now = Instant::now();
+            let closed = self.encoder.lock().unwrap().flush_expired(now);
+            if let Some(closed) = closed {
+                out.extend(self.schedule(closed.encode(), now));
+            }
+            self.pacer.lock().unwrap().pop_due(now, &mut out);
+            for p in out.drain(..) {
+                send_parity(p);
+            }
+
+            if next_report.is_some_and(|t| t <= now) {
+                let stats = self.stats();
+                let period = stats.since(&reported);
+                if !period.is_empty() {
+                    info!(
+                        "FEC stats of {} in the last {:?}: {}",
+                        self.name, self.stats_interval, period
+                    );
+                }
+                reported = stats;
+                next_report = Some(now + self.stats_interval);
+            }
         }
     }
 

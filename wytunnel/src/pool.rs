@@ -25,11 +25,11 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, MutexGuard, OnceLock, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 use tokio::net::UdpSocket;
-use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use wytunnel_faketcp::packet::MAX_PACKET_LEN;
@@ -47,6 +47,88 @@ pub const DEFAULT_SERVER_HELLO_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub fn next_failback_backoff(current: Duration, base: Duration) -> Duration {
     let cap = base.saturating_mul(4).max(Duration::from_secs(600));
     current.saturating_mul(2).min(cap)
+}
+
+/// Coordination handle allowing `transport::coordinator` to pause/resume a symmetric
+/// FakeTCP pool during raw-transport failover and trigger single canary failback probes.
+pub struct PoolControl {
+    paused: AtomicBool,
+    canary_budget: AtomicUsize,
+    healthy_streams: AtomicUsize,
+    wake: Notify,
+    healthy_notify: Notify,
+}
+
+impl PoolControl {
+    pub fn new(initially_paused: bool) -> Arc<Self> {
+        Arc::new(Self {
+            paused: AtomicBool::new(initially_paused),
+            canary_budget: AtomicUsize::new(0),
+            healthy_streams: AtomicUsize::new(0),
+            wake: Notify::new(),
+            healthy_notify: Notify::new(),
+        })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let prev = self.paused.swap(paused, Ordering::AcqRel);
+        if prev != paused {
+            self.wake.notify_waiters();
+        }
+    }
+
+    pub fn trigger_canary(&self) {
+        self.canary_budget.store(1, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+
+    pub fn take_canary(&self) -> bool {
+        let mut cur = self.canary_budget.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.canary_budget.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+        false
+    }
+
+    pub fn healthy_streams(&self) -> usize {
+        self.healthy_streams.load(Ordering::Acquire)
+    }
+
+    pub fn set_healthy_streams(&self, count: usize) {
+        self.healthy_streams.store(count, Ordering::Release);
+        if count > 0 {
+            self.healthy_notify.notify_waiters();
+        }
+    }
+
+    pub fn notified_wake(&self) -> tokio::sync::futures::Notified<'_> {
+        self.wake.notified()
+    }
+
+    pub fn notified_healthy(&self) -> tokio::sync::futures::Notified<'_> {
+        self.healthy_notify.notified()
+    }
+}
+
+/// Frame bridge connecting `transport::coordinator` to a symmetric FakeTCP pool leg.
+pub struct PoolFrameBridge {
+    pub control: Arc<PoolControl>,
+    /// Outbound mux frames (without FEC headroom) sent by the coordinator over FakeTCP.
+    pub tx_rx: mpsc::Receiver<Vec<u8>>,
+    /// Inbound mux frames received from any healthy FakeTCP stream, forwarded to coordinator.
+    pub rx_tx: mpsc::Sender<Vec<u8>>,
 }
 
 /// Client-side pool configuration.
@@ -767,13 +849,19 @@ struct PoolState {
     healthy_ids: RwLock<Arc<Vec<u64>>>,
     clients: RwLock<ClientRegistry>,
     metrics: Arc<Metrics>,
+    control: Option<Arc<PoolControl>>,
+    bridge_rx_tx: Option<mpsc::Sender<Vec<u8>>>,
     replenish_notify: Notify,
     trim_notify: Notify,
     rotation_grace_until_ms: AtomicU64,
 }
 
 impl PoolState {
-    fn new(metrics: Arc<Metrics>) -> Arc<Self> {
+    fn new(
+        metrics: Arc<Metrics>,
+        control: Option<Arc<PoolControl>>,
+        bridge_rx_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> Arc<Self> {
         let pool_id = rand::random::<u64>().max(1);
         Arc::new(Self {
             pool_id,
@@ -782,10 +870,16 @@ impl PoolState {
             healthy_ids: RwLock::new(Arc::new(Vec::new())),
             clients: RwLock::new(ClientRegistry::new()),
             metrics,
+            control,
+            bridge_rx_tx,
             replenish_notify: Notify::new(),
             trim_notify: Notify::new(),
             rotation_grace_until_ms: AtomicU64::new(0),
         })
+    }
+
+    fn is_paused(&self) -> bool {
+        self.control.as_ref().is_some_and(|c| c.is_paused())
     }
 
     fn set_rotation_grace(&self, duration: Duration) {
@@ -817,7 +911,11 @@ impl PoolState {
         healthy.sort_unstable();
         let healthy_len = healthy.len();
         *healthy_ids = Arc::new(healthy);
-        self.metrics.set_stream_counts(healthy_len, draining);
+        if let Some(ref ctrl) = self.control {
+            ctrl.set_healthy_streams(healthy_len);
+        } else {
+            self.metrics.set_stream_counts(healthy_len, draining);
+        }
         self.metrics.set_stream_directions(fwd_healthy, rev_healthy);
         (healthy_len, draining)
     }
@@ -865,7 +963,11 @@ impl PoolState {
             s.ready_notify.notify_waiters();
         }
         *self.healthy_ids.write().await = Arc::new(Vec::new());
-        self.metrics.set_stream_counts(0, 0);
+        if let Some(ref ctrl) = self.control {
+            ctrl.set_healthy_streams(0);
+        } else {
+            self.metrics.set_stream_counts(0, 0);
+        }
         self.metrics.set_stream_directions(0, 0);
     }
 
@@ -1000,9 +1102,37 @@ pub async fn run_client_pool(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    run_client_pool_inner(stack, Some(udp_sock), remote_addr, cfg, metrics, None, shutdown).await
+}
+
+/// Runs the symmetric FakeTCP pool on the client side as a coordinated mux-frame leg.
+pub async fn run_client_pool_coordinated(
+    stack: Stack,
+    remote_addr: Option<SocketAddr>,
+    cfg: ClientPoolConfig,
+    metrics: Arc<Metrics>,
+    bridge: PoolFrameBridge,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    run_client_pool_inner(stack, None, remote_addr, cfg, metrics, Some(bridge), shutdown).await
+}
+
+async fn run_client_pool_inner(
+    stack: Stack,
+    udp_sock: Option<Arc<UdpSocket>>,
+    remote_addr: Option<SocketAddr>,
+    cfg: ClientPoolConfig,
+    metrics: Arc<Metrics>,
+    bridge: Option<PoolFrameBridge>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
     metrics.set_connect_mode(cfg.connect_mode);
     let (dialer, mut listener) = stack.split();
-    let state = PoolState::new(metrics.clone());
+    let (control, bridge_tx_rx, bridge_rx_tx) = match bridge {
+        Some(b) => (Some(b.control), Some(b.tx_rx), Some(b.rx_tx)),
+        None => (None, None, None),
+    };
+    let state = PoolState::new(metrics.clone(), control, bridge_rx_tx);
     let cfg = Arc::new(cfg);
 
     info!(
@@ -1037,7 +1167,7 @@ pub async fn run_client_pool(
                         StreamDirection::Reverse,
                         &cfg,
                         &state,
-                        &udp_sock,
+                        udp_sock.as_ref(),
                         &shutdown,
                     )
                     .await
@@ -1073,6 +1203,28 @@ pub async fn run_client_pool(
                 if shutdown.is_cancelled() {
                     return;
                 }
+                if let Some(ref ctrl) = state.control
+                    && ctrl.is_paused()
+                {
+                    if !ctrl.take_canary() {
+                        tokio::select! {
+                            _ = ctrl.notified_wake() => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                        continue;
+                    }
+                    // Canary budget consumed: attempt exactly one dial.
+                    let _ = connect_pool_stream(
+                        &dialer,
+                        target_addr,
+                        &cfg,
+                        &state,
+                        udp_sock.as_ref(),
+                        &shutdown,
+                    )
+                    .await;
+                    continue;
+                }
                 let current_healthy = state.healthy_ids.read().await.len();
                 if current_healthy < cfg.pool_size {
                     if is_reserve {
@@ -1104,7 +1256,7 @@ pub async fn run_client_pool(
                         target_addr,
                         &cfg,
                         &state,
-                        &udp_sock,
+                        udp_sock.as_ref(),
                         &shutdown,
                     )
                     .await
@@ -1187,6 +1339,9 @@ pub async fn run_client_pool(
                     _ = time::sleep(probe_interval) => {}
                     _ = shutdown.cancelled() => return,
                 }
+                if state.is_paused() {
+                    continue;
+                }
                 let (_fwd, rev) = state.direction_counts().await;
                 if rev == 0 {
                     probe_interval = cfg.auto_failback_probe;
@@ -1198,7 +1353,7 @@ pub async fn run_client_pool(
                     cfg.pong_ready_timeout + cfg.rotate_drain + Duration::from_secs(8);
                 state.set_rotation_grace(failback_grace);
                 let Some(canary) =
-                    connect_pool_stream(&dialer, target_addr, &cfg, &state, &udp_sock, &shutdown)
+                    connect_pool_stream(&dialer, target_addr, &cfg, &state, udp_sock.as_ref(), &shutdown)
                         .await
                 else {
                     probe_interval = next_failback_backoff(probe_interval, cfg.auto_failback_probe);
@@ -1260,7 +1415,7 @@ pub async fn run_client_pool(
                         target_addr,
                         &cfg,
                         &state,
-                        &udp_sock,
+                        udp_sock.as_ref(),
                         &shutdown,
                     )
                     .await
@@ -1303,6 +1458,9 @@ pub async fn run_client_pool(
                     _ = time::sleep(wait) => {}
                     _ = shutdown.cancelled() => return,
                 }
+                if state.is_paused() {
+                    continue;
+                }
                 if state.healthy_ids.read().await.len() < cfg.pool_size {
                     continue;
                 }
@@ -1318,7 +1476,7 @@ pub async fn run_client_pool(
                 );
                 state.set_rotation_grace(cfg.rotate_drain + Duration::from_secs(5));
                 let Some(new_stream) =
-                    connect_pool_stream(&dialer, target_addr, &cfg, &state, &udp_sock, &shutdown)
+                    connect_pool_stream(&dialer, target_addr, &cfg, &state, udp_sock.as_ref(), &shutdown)
                         .await
                 else {
                     warn!("Scheduled pool rotation skipped: unable to open replacement stream");
@@ -1393,6 +1551,71 @@ pub async fn run_client_pool(
             }
         });
     }
+
+    // 4a. Coordinated bridge TX loop (replaces direct UDP ingress when managed by coordinator).
+    if let Some(mut tx_rx) = bridge_tx_rx {
+        let mut buf = Vec::with_capacity(HEADROOM + MUX_HEADER_LEN + MAX_PACKET_LEN);
+        loop {
+            let frame = tokio::select! {
+                res = tx_rx.recv() => match res {
+                    Some(f) => f,
+                    None => {
+                        state.shutdown_all().await;
+                        return Ok(());
+                    }
+                },
+                _ = shutdown.cancelled() => {
+                    state.shutdown_all().await;
+                    return Ok(());
+                }
+            };
+            let healthy = state.healthy_ids.read().await.clone();
+            if healthy.is_empty() || frame.len() < MUX_HEADER_LEN {
+                continue;
+            }
+            let session_id = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+            let Some(stream_id) = (if session_id == 0 {
+                healthy.first().copied()
+            } else {
+                mux::select_sticky_stream_by_id(session_id, &healthy)
+            }) else {
+                continue;
+            };
+            buf.clear();
+            buf.resize(HEADROOM, 0);
+            buf.extend_from_slice(&frame);
+            let mut sent = false;
+            if let Some(stream) = state.get_stream(stream_id).await
+                && stream.is_selectable()
+            {
+                sent = fec::send_datagram(&stream.sock, stream.fec.as_deref(), &mut buf)
+                    .await
+                    .is_some();
+                if !sent {
+                    state.remove_stream(stream_id, true).await;
+                }
+            }
+            if !sent {
+                let alt_healthy = state.healthy_ids.read().await.clone();
+                if let Some(alt_id) = mux::select_sticky_stream_by_id(session_id, &alt_healthy)
+                    && let Some(alt_stream) = state.get_stream(alt_id).await
+                    && alt_stream.is_selectable()
+                {
+                    buf.clear();
+                    buf.resize(HEADROOM, 0);
+                    buf.extend_from_slice(&frame);
+                    let _ = fec::send_datagram(&alt_stream.sock, alt_stream.fec.as_deref(), &mut buf)
+                        .await;
+                }
+            }
+        }
+    }
+
+    let Some(udp_sock) = udp_sock else {
+        shutdown.cancelled().await;
+        state.shutdown_all().await;
+        return Ok(());
+    };
 
     // 4. Main client UDP ingress loop: read datagram -> sticky stream -> mux DATA frame.
     let mut buf = [0u8; HEADROOM + MUX_HEADER_LEN + MAX_PACKET_LEN];
@@ -1506,7 +1729,7 @@ async fn connect_pool_stream(
     remote_addr: SocketAddr,
     cfg: &Arc<ClientPoolConfig>,
     state: &Arc<PoolState>,
-    udp_sock: &Arc<UdpSocket>,
+    udp_sock: Option<&Arc<UdpSocket>>,
     shutdown: &CancellationToken,
 ) -> Option<Arc<PoolStream>> {
     let sock = dialer.connect_merging(remote_addr, cfg.merges).await?;
@@ -1526,7 +1749,7 @@ async fn attach_client_stream(
     direction: StreamDirection,
     cfg: &Arc<ClientPoolConfig>,
     state: &Arc<PoolState>,
-    udp_sock: &Arc<UdpSocket>,
+    udp_sock: Option<&Arc<UdpSocket>>,
     shutdown: &CancellationToken,
 ) -> Option<Arc<PoolStream>> {
     let hs_role = PeerRole::for_tcp_initiator(direction == StreamDirection::Forward);
@@ -1595,7 +1818,7 @@ async fn attach_client_stream(
     {
         let s = stream.clone();
         let st = state.clone();
-        let udp = udp_sock.clone();
+        let udp = udp_sock.cloned();
         let filter_hs = cfg.filter_handshake;
         let drain_dur = cfg.rotate_drain;
         let sd = shutdown.clone();
@@ -1652,7 +1875,7 @@ async fn attach_client_stream(
 async fn pool_client_rx_loop(
     stream: Arc<PoolStream>,
     state: Arc<PoolState>,
-    udp_sock: Arc<UdpSocket>,
+    udp_sock: Option<Arc<UdpSocket>>,
     mut filter_handshake: bool,
     handshake_matcher: Option<HandshakeMatcher>,
     drain_dur: Duration,
@@ -1709,8 +1932,15 @@ async fn pool_client_rx_loop(
         match stream.fec {
             None => {
                 for raw in datagrams.iter().skip(skip_first) {
-                    handle_client_mux_frame(raw, &stream, &state, &udp_sock, drain_dur, &shutdown)
-                        .await;
+                    handle_client_mux_frame(
+                        raw,
+                        &stream,
+                        &state,
+                        udp_sock.as_ref(),
+                        drain_dur,
+                        &shutdown,
+                    )
+                    .await;
                 }
             }
             Some(ref fec) => {
@@ -1721,7 +1951,12 @@ async fn pool_client_rx_loop(
                 }
                 for frame in &decoded_frames {
                     handle_client_mux_frame(
-                        frame, &stream, &state, &udp_sock, drain_dur, &shutdown,
+                        frame,
+                        &stream,
+                        &state,
+                        udp_sock.as_ref(),
+                        drain_dur,
+                        &shutdown,
                     )
                     .await;
                 }
@@ -1745,7 +1980,7 @@ async fn handle_client_mux_frame(
     frame: &[u8],
     stream: &Arc<PoolStream>,
     state: &Arc<PoolState>,
-    udp_sock: &Arc<UdpSocket>,
+    udp_sock: Option<&Arc<UdpSocket>>,
     drain_dur: Duration,
     shutdown: &CancellationToken,
 ) {
@@ -1755,6 +1990,13 @@ async fn handle_client_mux_frame(
     };
     match mux_frame.kind {
         FrameKind::Data => {
+            if let Some(ref bridge_tx) = state.bridge_rx_tx {
+                let _ = bridge_tx.try_send(frame.to_vec());
+                return;
+            }
+            let Some(udp_sock) = udp_sock else {
+                return;
+            };
             let session_id = mux_frame.session_id;
             let target = state
                 .clients
@@ -1809,11 +2051,12 @@ async fn handle_client_mux_frame(
                 });
             }
         }
-        FrameKind::Ping
-        | FrameKind::PoolHello
-        | FrameKind::TransportPing
-        | FrameKind::TransportPong
-        | FrameKind::TransportConfirm => {}
+        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
+            if let Some(ref bridge_tx) = state.bridge_rx_tx {
+                let _ = bridge_tx.try_send(frame.to_vec());
+            }
+        }
+        FrameKind::Ping | FrameKind::PoolHello => {}
     }
 }
 
@@ -2126,18 +2369,67 @@ struct ServerPoolState {
     /// One for each session socket, held until the task that reads it ends.
     session_permits: Arc<Semaphore>,
     metrics: Arc<Metrics>,
+    control: Option<Arc<PoolControl>>,
+    bridge_rx_tx: Option<mpsc::Sender<Vec<u8>>>,
     replenish_notify: Notify,
 }
 
 impl ServerPoolState {
-    fn new(metrics: Arc<Metrics>, limits: SessionLimits) -> Arc<Self> {
+    fn new(
+        metrics: Arc<Metrics>,
+        limits: SessionLimits,
+        control: Option<Arc<PoolControl>>,
+        bridge_rx_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             topology: std::sync::Mutex::default(),
             limits,
             session_permits: Arc::new(Semaphore::new(limits.max + SESSION_PERMIT_SLACK)),
             metrics,
+            control,
+            bridge_rx_tx,
             replenish_notify: Notify::new(),
         })
+    }
+
+    fn is_paused(&self) -> bool {
+        self.control.as_ref().is_some_and(|c| c.is_paused())
+    }
+
+    fn pick_coordinated_stream(&self, session_id: u32) -> Option<Arc<ServerStreamHandle>> {
+        let topology = self.lock();
+        // Prefer an active pool bucket; fall back to any bucket that has healthy streams.
+        for (&peer_ip, &pool_id) in &topology.active_pool_by_peer {
+            if let Some(bucket) = topology.buckets.get(&(peer_ip, BucketId::Pool(pool_id))) {
+                let table = bucket.table();
+                let target_id = if session_id == 0 {
+                    table.healthy.first().copied()
+                } else {
+                    mux::select_sticky_stream_by_id(session_id, &table.healthy)
+                };
+                if let Some(sid) = target_id
+                    && let Some(stream) = table.streams.get(&sid)
+                    && stream.is_selectable()
+                {
+                    return Some(stream.clone());
+                }
+            }
+        }
+        for bucket in topology.buckets.values() {
+            let table = bucket.table();
+            let target_id = if session_id == 0 {
+                table.healthy.first().copied()
+            } else {
+                mux::select_sticky_stream_by_id(session_id, &table.healthy)
+            };
+            if let Some(sid) = target_id
+                && let Some(stream) = table.streams.get(&sid)
+                && stream.is_selectable()
+            {
+                return Some(stream.clone());
+            }
+        }
+        None
     }
 
     fn lock(&self) -> MutexGuard<'_, Topology> {
@@ -2165,7 +2457,11 @@ impl ServerPoolState {
                 provisional += table.streams.len();
             }
         }
-        self.metrics.set_stream_counts(healthy, draining);
+        if let Some(ref ctrl) = self.control {
+            ctrl.set_healthy_streams(healthy);
+        } else {
+            self.metrics.set_stream_counts(healthy, draining);
+        }
         self.metrics.set_stream_directions(fwd_healthy, rev_healthy);
         self.metrics.set_provisional_streams(provisional);
     }
@@ -2594,11 +2890,72 @@ pub async fn run_server_pool_with_config(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    run_server_pool_inner(stack, remote_addr, cfg, metrics, None, shutdown).await
+}
+
+/// Runs `wytunnel_server` symmetric FakeTCP pool as a coordinated mux-frame leg.
+pub async fn run_server_pool_coordinated(
+    stack: Stack,
+    remote_addr: SocketAddr,
+    cfg: ServerPoolConfig,
+    metrics: Arc<Metrics>,
+    bridge: PoolFrameBridge,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    run_server_pool_inner(stack, remote_addr, cfg, metrics, Some(bridge), shutdown).await
+}
+
+async fn run_server_pool_inner(
+    stack: Stack,
+    remote_addr: SocketAddr,
+    cfg: ServerPoolConfig,
+    metrics: Arc<Metrics>,
+    bridge: Option<PoolFrameBridge>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
     metrics.set_connect_mode(cfg.connect_mode);
     let (dialer, mut listener) = stack.split();
     let next_stream_id = Arc::new(AtomicU64::new(1));
-    let server_state = ServerPoolState::new(metrics, SERVER_LIMITS);
+    let (control, bridge_tx_rx, bridge_rx_tx) = match bridge {
+        Some(b) => (Some(b.control), Some(b.tx_rx), Some(b.rx_tx)),
+        None => (None, None, None),
+    };
+    let server_state = ServerPoolState::new(metrics, SERVER_LIMITS, control, bridge_rx_tx);
     let cfg = Arc::new(cfg);
+
+    // Coordinated TX loop: send coordinator mux frames over the active FakeTCP pool bucket.
+    if let Some(mut tx_rx) = bridge_tx_rx {
+        let ss = server_state.clone();
+        let sd = shutdown.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(HEADROOM + MUX_HEADER_LEN + MAX_PACKET_LEN);
+            loop {
+                let frame = tokio::select! {
+                    res = tx_rx.recv() => match res {
+                        Some(f) => f,
+                        None => return,
+                    },
+                    _ = sd.cancelled() => return,
+                };
+                if frame.len() < MUX_HEADER_LEN {
+                    continue;
+                }
+                let session_id = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]);
+                let Some(stream) = ss.pick_coordinated_stream(session_id) else {
+                    continue;
+                };
+                buf.clear();
+                buf.resize(HEADROOM, 0);
+                buf.extend_from_slice(&frame);
+                if fec::send_datagram(&stream.sock, stream.fec.as_deref(), &mut buf)
+                    .await
+                    .is_none()
+                {
+                    ss.remove_stream(&stream);
+                }
+            }
+        });
+    }
 
     let stream_idle_secs = match cfg.connect_mode {
         ConnectMode::Forward => cfg.keepalive.time.map_or(SERVER_MIN_STREAM_IDLE_SECS, |t| {
@@ -2666,6 +3023,29 @@ pub async fn run_server_pool_with_config(
             loop {
                 if shutdown.is_cancelled() {
                     return;
+                }
+                if let Some(ref ctrl) = ss.control
+                    && ctrl.is_paused()
+                {
+                    if !ctrl.take_canary() {
+                        tokio::select! {
+                            _ = ctrl.notified_wake() => {}
+                            _ = shutdown.cancelled() => return,
+                        }
+                        continue;
+                    }
+                    let _ = open_server_reverse_stream(
+                        &dialer,
+                        bridge_addr,
+                        remote_addr,
+                        &next_id,
+                        &ss,
+                        &cfg,
+                        stream_idle_secs,
+                        &shutdown,
+                    )
+                    .await;
+                    continue;
                 }
                 let (active_total, _fwd, _rev) = ss.active_bucket_counts(bridge_addr.ip());
                 if active_total < cfg.pool_size {
@@ -2758,6 +3138,9 @@ pub async fn run_server_pool_with_config(
                     _ = time::sleep(wait) => {}
                     _ = shutdown.cancelled() => return,
                 }
+                if ss.is_paused() {
+                    continue;
+                }
                 let (active_total, _, rev_count) = ss.active_bucket_counts(bridge_addr.ip());
                 if active_total < cfg.pool_size || rev_count == 0 {
                     continue;
@@ -2820,6 +3203,9 @@ pub async fn run_server_pool_with_config(
                 tokio::select! {
                     _ = time::sleep(probe_interval) => {}
                     _ = shutdown.cancelled() => return,
+                }
+                if ss.is_paused() {
+                    continue;
                 }
                 let (_, fwd_count, _) = ss.active_bucket_counts(bridge_addr.ip());
                 if fwd_count == 0 {
@@ -3267,6 +3653,11 @@ async fn handle_server_mux_frame(
         }
         FrameKind::Pong => {}
         FrameKind::Data => {
+            if let Some(ref bridge_tx) = server_state.bridge_rx_tx {
+                let _ = server_state.bind_stream(stream, None);
+                let _ = bridge_tx.try_send(frame.to_vec());
+                return;
+            }
             let Some(bucket) = server_state.bind_stream(stream, None) else {
                 return;
             };
@@ -3304,7 +3695,12 @@ async fn handle_server_mux_frame(
                 server_state.metrics.add_rx_packets(1);
             }
         }
-        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {}
+        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
+            if let Some(ref bridge_tx) = server_state.bridge_rx_tx {
+                let _ = server_state.bind_stream(stream, None);
+                let _ = bridge_tx.try_send(frame.to_vec());
+            }
+        }
     }
 }
 
@@ -3642,7 +4038,12 @@ mod tests {
                 .unwrap();
             peer.send(b"first").await.unwrap();
             Self {
-                state: ServerPoolState::new(Metrics::new("server", "pool", false, None, 0), limits),
+                state: ServerPoolState::new(
+                    Metrics::new("server", "pool", false, None, 0),
+                    limits,
+                    None,
+                    None,
+                ),
                 sock: Arc::new(within("accept", server.accept()).await),
                 awg: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
                 _client: client,

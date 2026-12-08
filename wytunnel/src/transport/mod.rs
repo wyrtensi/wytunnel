@@ -1,4 +1,5 @@
 pub mod codec;
+pub mod coordinator;
 pub mod crypto;
 pub mod raw;
 
@@ -63,6 +64,10 @@ impl CipherMode {
             Self::ChaCha20Poly1305 => "chacha20poly1305",
             Self::None => "none",
         }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
     }
 
     pub fn from_u8(v: u8) -> Self {
