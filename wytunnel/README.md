@@ -1,6 +1,6 @@
 # WyTunnel
 
-Client/Server crate — see the main [WyTunnel README.md](https://github.com/wyrtensi/wytunnel/blob/main/README.md) for architecture, multi-stream pooling, and CLI usage.
+Client/Server crate — see the main [WyTunnel README.md](https://github.com/wyrtensi/wytunnel/blob/main/README.md) for architecture, FakeTCP pooling, raw ESP/L2TPv3 transports, asymmetric TX/RX failover, and CLI usage.
 
 ## License
 

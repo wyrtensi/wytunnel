@@ -17,6 +17,12 @@
   - **Zero-Delay Failover & Seamless Scheduled Rotation:** if any stream drops or misses keepalives, affected clients immediately re-pin onto remaining healthy streams (`0 ms` pause) while a replacement reconnects asynchronously. `--pool-rotate-interval` (default `2700s`) proactively opens a fresh `(N+1)`th stream, migrates new traffic away, drains in-flight return packets for `--pool-rotate-drain` seconds, and closes the oldest stream cleanly so no single flow runs forever.
   - **Bidirectional Initiation & Self-Healing Auto Mode (`--connect-mode forward|reverse|auto`):** supports classic client-initiated (`forward`), server-initiated (`reverse`, for firewalled or egress-filtered clients), and bidirectional self-healing (`auto`) pools. In `auto` mode both endpoints run active and passive FakeTCP stacks simultaneously (`Stack::split()`), enforce an optional `--allow-peer <IP>` SYN allowlist, refill via the reserve direction after `--auto-failover-delay` seconds if the preferred direction fails, and probe recovery back to `--auto-preferred` via a two-phase 30-second canary failback with exponential anti-flapping backoff (`--auto-failback-probe`, opt-out via `--no-auto-failback`). DPI handshake mimicry automatically follows the TCP SYN initiator on each stream.
   - **Per-Stream FEC:** Reed-Solomon FEC operates cleanly per FakeTCP pool stream because sticky hashing keeps each client's packets ordered within one stream.
+- **Raw L3 Wire Transports (`esp`, `l2tpv3`), Independent TX/RX Selection & Optional Failover (`v0.4.0`):**
+  - **IPsec ESP (`IP proto 50`, RFC 4303/7634)** and **L2TPv3 over IP (`IP proto 115`, RFC 3931)** directly over Linux `AF_INET SOCK_RAW` with kernel classic-BPF receive filters (`recvmmsg` batching) and zero TUN overhead when running pure raw routes.
+  - **Independent TX/RX Transports (`--tx-transport`, `--rx-transport`):** freely mix `faketcp`, `esp`, and `l2tpv3` across opposite directions (for example `--tx-transport faketcp --rx-transport esp` uses stateless unidirectional FakeTCP over raw sockets so asymmetric links with one-way TCP blocks stay up without needing `SYN-ACK`).
+  - **Optional Per-Direction Fallback & Failback (`--fallback-transport`, `--fallback-tx`, `--fallback-rx`, `--fallback-delay`, `--fallback-probe-interval`, `--no-fallback-failback`):** automatically switches to healthy fallback transports during blackouts and probes higher-priority transports for recovery (pausing symmetric FakeTCP dialing during raw failover and running single canary probes on failback).
+  - **Unified Pre-Shared Key Protection (`--psk` / `--psk-file`, `--cipher chacha20poly1305|none`):** derives separate directional identifiers (`SPI`, `SessionID`/`Cookie`, `Tag`), per-boot session keys via 1-RTT challenge confirmation (restart-safe anti-replay without replay-reset spoofing), and supports both RFC 7634 ChaCha20-Poly1305 AEAD (default) and lightweight BLAKE2s-64 authentication (`--cipher none`).
+  - **Policy-Routing Isolation (`--bind-ip`, `--raw-fwmark`):** supports multi-IP hosts by binding raw TX sockets and applying a dedicated `SO_MARK` independently from inner UDP `--fwmark`.
 - **Lightweight Local JSON Status Endpoint (`--metrics-listen`):**
   - Zero-dependency HTTP JSON endpoint over a Unix domain socket (`/run/wytunnel/*.sock`) or loopback TCP (`127.0.0.1:<port>`).
 
@@ -79,7 +85,47 @@ wytunnel_client \
 
 For pure `reverse` mode, pass `--connect-mode reverse` on both sides; `--remote` may be omitted on `wytunnel_client` and `--local` may be omitted on `wytunnel_server`. Add `--no-auto-failback` to stay on the reserve direction until it fails rather than running periodic canary probes.
 
-### 3. Classic Direct Mode (Per-Client FakeTCP + eBPF `clsact` Offload)
+### 3. Raw ESP / L2TPv3, Asymmetric TX/RX, and Optional Failover (`v0.4.0`)
+
+Generate a 32-byte pre-shared key (`openssl rand -hex 32 > /etc/wytunnel/route.psk && chmod 600 /etc/wytunnel/route.psk`) and configure both peers with mirrored TX/RX directions:
+
+**Pure ESP (`IP proto 50`, no TUN device created):**
+```bash
+# Server
+wytunnel_server \
+  --remote 127.0.0.1:51820 --peer-ip <CLIENT_IP> \
+  --transport esp --cipher chacha20poly1305 --psk-file /etc/wytunnel/route.psk \
+  --metrics-listen /run/wytunnel/server-esp.sock
+
+# Client
+wytunnel_client \
+  --local 0.0.0.0:41004 --peer-ip <SERVER_IP> \
+  --transport esp --cipher chacha20poly1305 --psk-file /etc/wytunnel/route.psk \
+  --metrics-listen /run/wytunnel/client-esp.sock
+```
+
+**Asymmetric (`uni_faketcp` client->server, `esp` server->client) with L2TPv3 fallback:**
+```bash
+# Client
+wytunnel_client \
+  --local 0.0.0.0:41004 --peer-ip <SERVER_IP> --uni-tcp-port 14104 \
+  --tx-transport faketcp --rx-transport esp \
+  --fallback-tx esp,l2tpv3 --fallback-rx l2tpv3 \
+  --fallback-delay 10 --fallback-probe-interval 60 \
+  --psk-file /etc/wytunnel/route.psk
+
+# Server (mirrored TX/RX)
+wytunnel_server \
+  --remote 127.0.0.1:51820 --peer-ip <CLIENT_IP> --uni-tcp-port 14104 \
+  --tx-transport esp --rx-transport faketcp \
+  --fallback-tx l2tpv3 --fallback-rx esp,l2tpv3 \
+  --fallback-delay 10 --fallback-probe-interval 60 \
+  --psk-file /etc/wytunnel/route.psk
+```
+
+Pass `--cipher none` when inner traffic (e.g. WireGuard) is already encrypted and you want minimal CPU overhead while keeping BLAKE2s-64 packet authentication and 64-packet anti-replay protection. Use `--bind-ip <IPV4>` and `--raw-fwmark <MARK>` on multi-homed or policy-routed hosts.
+
+### 4. Classic Direct Mode (Per-Client FakeTCP + eBPF `clsact` Offload)
 
 Omit `--pool-size` (or pass `--pool-size 0`) on `wytunnel_client` and omit `--pool-mode` on `wytunnel_server` to run classic per-client FakeTCP connections with full in-kernel eBPF `clsact` NIC offload.
 
@@ -93,11 +139,20 @@ Pass `--no-nftables` if your host manages `ufw`, Docker, or custom `nftables`/`i
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "0.4.0",
   "role": "client",
   "mode": "pool",
   "connectMode": "auto",
   "activeDirection": "forward",
+  "txTransport": "faketcp",
+  "rxTransport": "faketcp",
+  "activeTxTransport": "faketcp",
+  "activeRxTransport": "faketcp",
+  "fallbackTxTransports": ["esp"],
+  "fallbackRxTransports": ["esp"],
+  "cipher": "chacha20poly1305",
+  "transportFailoversTotal": 0,
+  "transportFailbacksTotal": 0,
   "uptimeSec": 3600,
   "activeSessions": 12,
   "ebpfMode": "userspace_fallback",
@@ -163,7 +218,7 @@ Release tarballs (`wytunnel-linux-amd64-musl.tar.gz`, `wytunnel-linux-arm64-musl
    ```
 2. Cut and push a release tag:
    ```bash
-   ./scripts/release.sh v0.3.0 --push
+   ./scripts/release.sh v0.4.0 --push
    ```
 
 ## Credits & License
