@@ -256,6 +256,20 @@ connections, where the oldest one makes room for a new one.
 With FEC in direct mode, the eBPF ring buffer takes up to 32 MiB, but at most a sixth of the
 memory limit of the service (cgroup v2), such as 8 MiB with `MemoryMax=48M`.
 
+## Roadmap: Raw Transport Rotation & Multi-SA Pools
+
+Unlike FakeTCP (which uses TCP ports and stateful streams that benefit from a persistent multi-stream pool to avoid HoL blocking and per-flow throttling), raw `esp` (`IP proto 50`) and `l2tpv3` (`IP proto 115`) have no transport ports and no TCP HoL blocking. Instead, network state tables and DPI identify raw flows by their wire headers:
+
+- **ESP**: 32-bit `SPI` + 32-bit `Seq` (IPsec Child SA)
+- **L2TPv3**: 32-bit `Session ID` + 64-bit `Cookie`
+
+Planned extensions for raw modes:
+
+1. **Seamless Make-Before-Break SA Rotation (Rekeying):** periodically (e.g. every 30–45 minutes, mirroring IPsec IKEv2 Child SA rekeying) derive a fresh `SPI` or `(SessionID, Cookie)` + session key via the 1-RTT control channel, temporarily accept both old and new identifiers in the kernel BPF receive filter during a short drain window (e.g. 5 seconds), and retire the old identifier cleanly. This prevents per-SPI/per-SessionID byte or lifetime limits without dropping packets.
+2. **Optional Multi-SA Pool (`N` active SPIs / SessionIDs):** maintain `N` active raw identifiers simultaneously with deterministic sticky client hashing (same pattern as FakeTCP pooling) and expanded BPF filter matching for environments where shapers enforce per-SPI/per-SessionID bandwidth caps rather than per-IP-pair limits.
+
+*(Note: rotating wire identifiers keeps the outer IP pair and IP protocol number unchanged; changing the outer protocol profile over time uses transport switching between `esp`, `l2tpv3`, and `faketcp`, or rotating endpoints on multi-IP hosts.)*
+
 ## Building
 
 ```bash
