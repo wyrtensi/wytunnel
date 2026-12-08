@@ -22,6 +22,9 @@ pub enum FrameKind {
     Pong = 0x03,
     DrainNotice = 0x04,
     PoolHello = 0x05,
+    TransportPing = 0x06,
+    TransportPong = 0x07,
+    TransportConfirm = 0x08,
 }
 
 impl FrameKind {
@@ -32,9 +35,57 @@ impl FrameKind {
             0x03 => Some(Self::Pong),
             0x04 => Some(Self::DrainNotice),
             0x05 => Some(Self::PoolHello),
+            0x06 => Some(Self::TransportPing),
+            0x07 => Some(Self::TransportPong),
+            0x08 => Some(Self::TransportConfirm),
             _ => None,
         }
     }
+}
+
+/// Payload for `TransportPing`, `TransportPong`, and `TransportConfirm` control frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportControlPayload {
+    pub probe_id: u32,
+    pub tx_transport_id: u8,
+    pub rx_transport_id: u8,
+    pub boot_id: [u8; 8],
+    pub challenge: u64,
+    pub echoed_challenge: u64,
+    pub timestamp_us: u64,
+}
+
+pub const TRANSPORT_CONTROL_PAYLOAD_LEN: usize = 38;
+
+pub fn encode_transport_control(
+    headroom: usize,
+    kind: FrameKind,
+    p: &TransportControlPayload,
+) -> Vec<u8> {
+    let mut body = [0u8; TRANSPORT_CONTROL_PAYLOAD_LEN];
+    body[0..4].copy_from_slice(&p.probe_id.to_be_bytes());
+    body[4] = p.tx_transport_id;
+    body[5] = p.rx_transport_id;
+    body[6..14].copy_from_slice(&p.boot_id);
+    body[14..22].copy_from_slice(&p.challenge.to_be_bytes());
+    body[22..30].copy_from_slice(&p.echoed_challenge.to_be_bytes());
+    body[30..38].copy_from_slice(&p.timestamp_us.to_be_bytes());
+    encode_with_headroom(headroom, 0, kind, &body)
+}
+
+pub fn decode_transport_control(payload: &[u8]) -> Option<TransportControlPayload> {
+    if payload.len() < TRANSPORT_CONTROL_PAYLOAD_LEN {
+        return None;
+    }
+    Some(TransportControlPayload {
+        probe_id: u32::from_be_bytes(payload[0..4].try_into().ok()?),
+        tx_transport_id: payload[4],
+        rx_transport_id: payload[5],
+        boot_id: payload[6..14].try_into().ok()?,
+        challenge: u64::from_be_bytes(payload[14..22].try_into().ok()?),
+        echoed_challenge: u64::from_be_bytes(payload[22..30].try_into().ok()?),
+        timestamp_us: u64::from_be_bytes(payload[30..38].try_into().ok()?),
+    })
 }
 
 /// Decoded zero-copy view of a mux frame.
@@ -228,5 +279,30 @@ mod tests {
         let by_id = select_sticky_stream_by_id(42, &streams).unwrap();
         assert_eq!(select_sticky_stream_by_id(42, &streams), Some(by_id));
         assert_eq!(select_sticky_stream_by_id(42, &[]), None);
+    }
+
+    #[test]
+    fn roundtrip_transport_control_frames() {
+        let payload = TransportControlPayload {
+            probe_id: 0x1122_3344,
+            tx_transport_id: 1,
+            rx_transport_id: 2,
+            boot_id: [1, 2, 3, 4, 5, 6, 7, 8],
+            challenge: 0x0102_0304_0506_0708,
+            echoed_challenge: 0xa1a2_a3a4_a5a6_a7a8,
+            timestamp_us: 987_654_321,
+        };
+        for kind in [
+            FrameKind::TransportPing,
+            FrameKind::TransportPong,
+            FrameKind::TransportConfirm,
+        ] {
+            let buf = encode_transport_control(4, kind, &payload);
+            let frame = decode(&buf[4..]).expect("valid control frame");
+            assert_eq!(frame.session_id, 0);
+            assert_eq!(frame.kind, kind);
+            assert_eq!(decode_transport_control(frame.payload), Some(payload));
+        }
+        assert!(decode_transport_control(&[0u8; TRANSPORT_CONTROL_PAYLOAD_LEN - 1]).is_none());
     }
 }

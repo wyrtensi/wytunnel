@@ -1809,7 +1809,11 @@ async fn handle_client_mux_frame(
                 });
             }
         }
-        FrameKind::Ping | FrameKind::PoolHello => {}
+        FrameKind::Ping
+        | FrameKind::PoolHello
+        | FrameKind::TransportPing
+        | FrameKind::TransportPong
+        | FrameKind::TransportConfirm => {}
     }
 }
 
@@ -3300,6 +3304,7 @@ async fn handle_server_mux_frame(
                 server_state.metrics.add_rx_packets(1);
             }
         }
+        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {}
     }
 }
 

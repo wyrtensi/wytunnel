@@ -10,6 +10,7 @@ pub mod mux;
 pub mod offload;
 pub mod pool;
 pub mod session;
+pub mod transport;
 pub mod udp;
 pub mod utils;
 
