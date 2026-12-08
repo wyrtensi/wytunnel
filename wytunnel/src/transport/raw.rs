@@ -469,7 +469,9 @@ impl RawRxSocket {
                 let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
                 for ((slot, iov), msg) in self
                     .bufs
-                    .chunks_exact_mut(RX_SLOT_LEN)
+                    .as_chunks_mut::<RX_SLOT_LEN>()
+                    .0
+                    .iter_mut()
                     .zip(iov.iter_mut())
                     .zip(msgs.iter_mut())
                 {
