@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod crypto;
+pub mod raw;
 
 /// Wire transport protocol identifier.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
