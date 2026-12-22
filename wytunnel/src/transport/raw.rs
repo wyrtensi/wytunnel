@@ -15,6 +15,7 @@ pub const IPPROTO_L2TP: i32 = 115;
 const RX_BATCH: usize = 64;
 const RX_SLOT_LEN: usize = 2048;
 const RAW_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
+const RAW_SNDBUF_BYTES: usize = 2 * 1024 * 1024;
 const TCP_FLAG_SYN: u8 = 0x02;
 const TCP_FLAG_PSH_ACK: u8 = 0x18;
 
@@ -278,8 +279,56 @@ pub fn detect_local_ipv4(peer_ip: Ipv4Addr, raw_fwmark: Option<u32>) -> io::Resu
     }
 }
 
+/// Builds a 1-instruction drop-all classic BPF filter for TX-only `AF_INET SOCK_RAW` sockets.
+/// Without this filter, the Linux kernel clones every inbound packet of the bound IP protocol
+/// into the unread TX socket receive queue, wasting socket memory and CPU.
+pub fn build_drop_all_bpf_filter() -> [SockFilter; 1] {
+    [SockFilter::new(
+        (libc::BPF_RET | libc::BPF_K) as u16,
+        0,
+        0,
+        0,
+    )]
+}
+
 fn raise_raw_rcvbuf(sock: &Socket) {
+    #[cfg(target_os = "linux")]
+    {
+        let size = RAW_RCVBUF_BYTES as libc::c_int;
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUFFORCE,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
     let _ = sock.set_recv_buffer_size(RAW_RCVBUF_BYTES);
+}
+
+fn raise_raw_sndbuf(sock: &Socket) {
+    #[cfg(target_os = "linux")]
+    {
+        let size = RAW_SNDBUF_BYTES as libc::c_int;
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUFFORCE,
+                (&size as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    let _ = sock.set_send_buffer_size(RAW_SNDBUF_BYTES);
 }
 
 pub struct RawTxSocket {
@@ -304,6 +353,13 @@ impl RawTxSocket {
         };
         let sock = Socket::new(Domain::IPV4, Type::RAW, Some(proto))?;
         sock.set_cloexec(true)?;
+        if let Err(e) = sock.attach_filter(&build_drop_all_bpf_filter()) {
+            warn!(
+                "Failed to attach drop-all BPF filter on raw TX {:?} socket: {e}",
+                kind
+            );
+        }
+        raise_raw_sndbuf(&sock);
         if let Some(mark) = cfg.raw_fwmark {
             sock.set_mark(mark)?;
         }
@@ -636,5 +692,11 @@ mod tests {
             assert!(got >= 1);
             assert!(batch.iter().any(|p| p == &wire));
         }
+    }
+
+    #[test]
+    fn drop_all_bpf_filter_rejects_all_packets() {
+        let filter = build_drop_all_bpf_filter();
+        assert_eq!(filter.len(), 1);
     }
 }

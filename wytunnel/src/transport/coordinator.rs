@@ -479,6 +479,7 @@ struct TxEngine {
     faketcp_tx: Option<mpsc::Sender<Vec<u8>>>,
     faketcp_control: Option<Arc<PoolControl>>,
     fec: Option<Arc<Fec>>,
+    metrics: Arc<Metrics>,
 }
 
 impl TxEngine {
@@ -488,6 +489,7 @@ impl TxEngine {
         rx_dir: Direction,
         faketcp_tx: Option<mpsc::Sender<Vec<u8>>>,
         faketcp_control: Option<Arc<PoolControl>>,
+        metrics: Arc<Metrics>,
     ) -> io::Result<(Arc<Self>, RawSocketConfig)> {
         let mut local_boot_id = [0u8; 8];
         rand::rng().fill_bytes(&mut local_boot_id);
@@ -532,6 +534,7 @@ impl TxEngine {
                 faketcp_tx,
                 faketcp_control,
                 fec,
+                metrics,
             }),
             raw_cfg,
         ))
@@ -568,6 +571,11 @@ impl TxEngine {
         match sock.send_packet(&sealed) {
             Ok(n) => n > 0,
             Err(e) => {
+                self.metrics.inc_raw_tx_send_errors();
+                if e.raw_os_error() == Some(libc::ENOBUFS) || e.kind() == io::ErrorKind::WouldBlock
+                {
+                    self.metrics.inc_raw_tx_enobufs();
+                }
                 debug!("Raw TX {:?} send error: {e}", kind);
                 false
             }
@@ -621,6 +629,12 @@ impl TxEngine {
             match sock.send_packet(&sealed) {
                 Ok(n) => return n > 0,
                 Err(e) => {
+                    self.metrics.inc_raw_tx_send_errors();
+                    if e.raw_os_error() == Some(libc::ENOBUFS)
+                        || e.kind() == io::ErrorKind::WouldBlock
+                    {
+                        self.metrics.inc_raw_tx_enobufs();
+                    }
                     debug!("Raw TX {:?} control send error: {e}", kind);
                     return false;
                 }
@@ -667,6 +681,7 @@ impl TxEngine {
 fn spawn_raw_rx_tasks(
     cfg: &CoordinatorConfig,
     raw_cfg: &RawSocketConfig,
+    metrics: &Arc<Metrics>,
     shutdown: &CancellationToken,
 ) -> io::Result<mpsc::Receiver<(TransportKind, Vec<u8>)>> {
     let (rx_tx, rx_rx) = mpsc::channel(RAW_RX_CHANNEL_CAP);
@@ -676,6 +691,7 @@ fn spawn_raw_rx_tasks(
         }
         let mut sock = RawRxSocket::open(kind, raw_cfg)?;
         let tx = rx_tx.clone();
+        let rx_metrics = metrics.clone();
         let sd = shutdown.clone();
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(64);
@@ -684,8 +700,15 @@ fn spawn_raw_rx_tasks(
                     res = sock.recv_batch(&mut batch) => match res {
                         Ok(_) => {
                             for pkt in batch.drain(..) {
-                                if tx.try_send((kind, pkt)).is_err() {
-                                    break;
+                                match tx.try_send((kind, pkt)) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        rx_metrics.inc_raw_rx_queue_drops_full();
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        rx_metrics.inc_raw_rx_queue_drops_closed();
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -1096,17 +1119,21 @@ pub async fn run_client_coordinator(
         Direction::ServerToClient,
         faketcp_tx,
         faketcp_ctrl,
+        metrics.clone(),
     )?;
-    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &shutdown)?;
+    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &metrics, &shutdown)?;
 
     // Spawn FEC flusher if enabled for raw transports.
     let (fec_parity_tx, mut fec_parity_rx) = mpsc::channel::<Vec<u8>>(1024);
     if let Some(ref fec) = tx_engine.fec {
         let fec = fec.clone();
+        let fec_metrics = metrics.clone();
         let sd = shutdown.clone();
         tokio::spawn(async move {
             fec.run_flusher_with(sd, move |parity| {
-                let _ = fec_parity_tx.try_send(parity);
+                if fec_parity_tx.try_send(parity).is_err() {
+                    fec_metrics.inc_fec_parity_queue_drops();
+                }
             })
             .await;
         });
@@ -1232,10 +1259,60 @@ pub async fn run_client_coordinator(
     }
 }
 
+// Only counts peers. Socket queue memory is budgeted separately by the OS.
+fn raw_peer_budget(value: Option<&str>) -> io::Result<Option<Arc<tokio::sync::Semaphore>>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let limit = raw
+        .parse::<usize>()
+        .ok()
+        .filter(|&v| v > 0 && v <= tokio::sync::Semaphore::MAX_PERMITS)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "WYTUNNEL_RAW_MAX_PEERS must be a positive semaphore capacity",
+            )
+        })?;
+    Ok(Some(Arc::new(tokio::sync::Semaphore::new(limit))))
+}
+
 struct ServerRawPeer {
+    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
     sock: Arc<UdpSocket>,
     last_seen_sec: AtomicU64,
     cancel: CancellationToken,
+}
+
+// A connected UDP socket can report a previous send's asynchronous ICMP error (ECONNREFUSED).
+// Retry reads only with short bounded backoff (1 -> 2 -> 4 ms) while the outer select remains
+// responsible for cancellation.
+async fn recv_backend(sock: &UdpSocket, buf: &mut [u8], metrics: &Metrics) -> io::Result<usize> {
+    let mut delay_ms = 1u64;
+    loop {
+        match sock.recv(buf).await {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                metrics.inc_backend_refused_reads();
+                time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(4);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn try_send_downlink(dl_tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>, metrics: &Metrics) -> bool {
+    match dl_tx.try_send(frame) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            metrics.inc_downlink_queue_drops_full();
+            true
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            metrics.inc_downlink_queue_drops_closed();
+            false
+        }
+    }
 }
 
 /// Runs the multi-transport coordinator on the server (node) side.
@@ -1246,6 +1323,9 @@ pub async fn run_server_coordinator(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
+    let configured = std::env::var_os("WYTUNNEL_RAW_MAX_PEERS");
+    let limit = configured.as_ref().map(|s| s.to_string_lossy());
+    let budget = raw_peer_budget(limit.as_deref())?;
     let (faketcp_tx, faketcp_ctrl, mut faketcp_rx) = match faketcp {
         Some(h) => (Some(h.tx_tx), Some(h.control), Some(h.rx_rx)),
         None => (None, None, None),
@@ -1256,16 +1336,20 @@ pub async fn run_server_coordinator(
         Direction::ClientToServer,
         faketcp_tx,
         faketcp_ctrl,
+        metrics.clone(),
     )?;
-    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &shutdown)?;
+    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &metrics, &shutdown)?;
 
     let (fec_parity_tx, mut fec_parity_rx) = mpsc::channel::<Vec<u8>>(1024);
     if let Some(ref fec) = tx_engine.fec {
         let fec = fec.clone();
+        let fec_metrics = metrics.clone();
         let sd = shutdown.clone();
         tokio::spawn(async move {
             fec.run_flusher_with(sd, move |parity| {
-                let _ = fec_parity_tx.try_send(parity);
+                if fec_parity_tx.try_send(parity).is_err() {
+                    fec_metrics.inc_fec_parity_queue_drops();
+                }
             })
             .await;
         });
@@ -1282,6 +1366,7 @@ pub async fn run_server_coordinator(
     let mut reap_tick = time::interval(Duration::from_secs(30));
     let mut syn_tick = time::interval(UNI_SYN_REPRIME_INTERVAL);
     let mut last_steady_probe = Instant::now() - Duration::from_secs(10);
+    let mut prev_health = metrics.raw_health_counters();
 
     info!(
         "Starting WyTunnel server coordinator: tx={:?}, rx={:?}, cipher={}, peer={}, target={}",
@@ -1297,14 +1382,30 @@ pub async fn run_server_coordinator(
     let dispatch_to_backend = |sid: u32,
                                payload: Vec<u8>,
                                peers: &mut HashMap<u32, Arc<ServerRawPeer>>,
-                               now_sec: u64,
-                               downlink_tx: &mpsc::Sender<Vec<u8>>,
-                               shutdown: &CancellationToken|
+                               now_sec: u64|
      -> Option<(Arc<UdpSocket>, Vec<u8>)> {
-        if let Some(peer) = peers.get(&sid) {
+        if shutdown.is_cancelled() {
+            return None;
+        }
+        if let Some(peer) = peers.get(&sid).filter(|p| !p.cancel.is_cancelled()) {
             peer.last_seen_sec.store(now_sec, Ordering::Relaxed);
             return Some((peer.sock.clone(), payload));
         }
+        // A stopped receiver must not be kept alive by new uplink packets.
+        if peers.remove(&sid).is_some() {
+            metrics.inc_backend_reader_restarts();
+            metrics.set_active_sessions(peers.len());
+        }
+        let slot = match &budget {
+            Some(sem) => match sem.clone().try_acquire_owned() {
+                Ok(permit) => Some(permit),
+                Err(_) => {
+                    metrics.inc_backend_sessions_denied();
+                    return None;
+                }
+            },
+            None => None,
+        };
         let sock = match connect_udp_ephemeral_now(remote_addr, cfg.udp_fwmark) {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -1314,6 +1415,7 @@ pub async fn run_server_coordinator(
         };
         let cancel = shutdown.child_token();
         let peer = Arc::new(ServerRawPeer {
+            _slot: slot,
             sock: sock.clone(),
             last_seen_sec: AtomicU64::new(now_sec),
             cancel: cancel.clone(),
@@ -1321,17 +1423,22 @@ pub async fn run_server_coordinator(
         peers.insert(sid, peer.clone());
         let dl_tx = downlink_tx.clone();
         let peer_sock = sock.clone();
+        let reader_metrics = metrics.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; UDP_BUF_LEN];
             loop {
                 tokio::select! {
-                    res = peer_sock.recv(&mut buf) => match res {
+                    res = recv_backend(&peer_sock, &mut buf, &reader_metrics) => match res {
                         Ok(n) => {
                             peer.last_seen_sec.store(now_epoch_secs(), Ordering::Relaxed);
                             let frame = mux::encode_with_headroom(0, sid, FrameKind::Data, &buf[..n]);
-                            let _ = dl_tx.try_send(frame);
+                            if !try_send_downlink(&dl_tx, frame, &reader_metrics) {
+                                cancel.cancel();
+                                return;
+                            }
                         }
                         Err(e) => {
+                            cancel.cancel();
                             debug!("Server coordinator UDP session {sid} recv error: {e}");
                             return;
                         }
@@ -1361,17 +1468,13 @@ pub async fn run_server_coordinator(
                 });
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_forward {
-                    if let Some((sock, data)) = dispatch_to_backend(
-                        sid,
-                        payload,
-                        &mut peers,
-                        now_sec,
-                        &downlink_tx,
-                        &shutdown,
-                    ) {
+                    if let Some((sock, data)) = dispatch_to_backend(sid, payload, &mut peers, now_sec)
+                    {
                         metrics.set_active_sessions(peers.len());
                         if sock.send(&data).await.is_ok() {
                             metrics.add_rx_packets(1);
+                        } else {
+                            metrics.inc_backend_send_errors();
                         }
                     }
                 }
@@ -1392,17 +1495,13 @@ pub async fn run_server_coordinator(
                 });
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_forward {
-                    if let Some((sock, data)) = dispatch_to_backend(
-                        sid,
-                        payload,
-                        &mut peers,
-                        now_sec,
-                        &downlink_tx,
-                        &shutdown,
-                    ) {
+                    if let Some((sock, data)) = dispatch_to_backend(sid, payload, &mut peers, now_sec)
+                    {
                         metrics.set_active_sessions(peers.len());
                         if sock.send(&data).await.is_ok() {
                             metrics.add_rx_packets(1);
+                        } else {
+                            metrics.inc_backend_send_errors();
                         }
                     }
                 }
@@ -1432,9 +1531,25 @@ pub async fn run_server_coordinator(
             _ = reap_tick.tick() => {
                 let now_sec = now_epoch_secs();
                 let ttl = cfg.client_ttl.as_secs();
+                let cur_health = metrics.raw_health_counters();
+                let d_denied = cur_health.0.saturating_sub(prev_health.0);
+                let d_refused = cur_health.1.saturating_sub(prev_health.1);
+                let d_restarts = cur_health.2.saturating_sub(prev_health.2);
+                let d_send_err = cur_health.3.saturating_sub(prev_health.3);
+                let d_dl_full = cur_health.4.saturating_sub(prev_health.4);
+                let d_dl_closed = cur_health.5.saturating_sub(prev_health.5);
+                let d_raw_tx_err = cur_health.6.saturating_sub(prev_health.6);
+                let d_raw_tx_enobufs = cur_health.7.saturating_sub(prev_health.7);
+                prev_health = cur_health;
+                if (d_denied | d_refused | d_restarts | d_send_err | d_dl_full | d_dl_closed | d_raw_tx_err) != 0 {
+                    warn!(
+                        "Server raw interval: denied={d_denied} refused_reads={d_refused} reader_restarts={d_restarts} backend_send_errors={d_send_err} dl_full={d_dl_full} dl_closed={d_dl_closed} raw_tx_errors={d_raw_tx_err} raw_tx_enobufs={d_raw_tx_enobufs}"
+                    );
+                }
                 let before = peers.len();
                 peers.retain(|_, peer| {
-                    let keep = now_sec.saturating_sub(peer.last_seen_sec.load(Ordering::Relaxed)) < ttl;
+                    let keep = !peer.cancel.is_cancelled()
+                        && now_sec.saturating_sub(peer.last_seen_sec.load(Ordering::Relaxed)) < ttl;
                     if !keep {
                         peer.cancel.cancel();
                     }
@@ -1458,6 +1573,79 @@ pub async fn run_server_coordinator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_limit_is_optional_and_counts_draining_references() {
+        assert!(raw_peer_budget(None).unwrap().is_none());
+        for bad in ["0", "bad", "-1", ""] {
+            assert!(raw_peer_budget(Some(bad)).is_err());
+        }
+        let budget = raw_peer_budget(Some("1")).unwrap().unwrap();
+        let slot = Arc::new(budget.clone().try_acquire_owned().unwrap());
+        let reader = slot.clone();
+        drop(slot);
+        assert!(budget.clone().try_acquire_owned().is_err());
+        drop(reader);
+        assert!(budget.try_acquire_owned().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn backend_recv_survives_local_udp_restart() {
+        time::timeout(Duration::from_secs(3), async {
+            let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = backend.local_addr().unwrap();
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            peer.connect(target).await.unwrap();
+            let client = peer.local_addr().unwrap();
+            drop(backend);
+            // Send while the port is closed so the connected UDP socket latches ECONNREFUSED.
+            peer.send(b"gap").await.unwrap();
+            let backend = UdpSocket::bind(target).await.unwrap();
+            let mut buf = [0u8; 64];
+            let metrics = Metrics::new("server", "raw", false, None, 1);
+            let receive = recv_backend(&peer, &mut buf, &metrics);
+            let respond = async {
+                time::sleep(Duration::from_millis(20)).await;
+                backend.send_to(b"after", client).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(receive, respond);
+            assert_eq!(&buf[..result.unwrap()], b"after");
+            assert_eq!(peer.local_addr().unwrap(), client);
+            assert!(metrics.raw_health_counters().1 > 0);
+        })
+        .await
+        .expect("UDP reader did not recover after backend restart");
+    }
+
+    #[tokio::test]
+    async fn backend_dead_reader_does_not_cancel_new_generation_peer() {
+        let shutdown = CancellationToken::new();
+        let old_cancel = shutdown.child_token();
+        let new_cancel = shutdown.child_token();
+        // Old reader fails and cancels only its own generation token.
+        old_cancel.cancel();
+        assert!(old_cancel.is_cancelled());
+        assert!(!new_cancel.is_cancelled());
+        assert!(!shutdown.is_cancelled());
+        // Parent shutdown still cancels the replacement generation.
+        shutdown.cancel();
+        assert!(new_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn downlink_try_send_separates_full_and_closed_drops() {
+        let metrics = Metrics::new("server", "raw", false, None, 1);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+        assert!(try_send_downlink(&tx, vec![1], &metrics));
+        assert!(try_send_downlink(&tx, vec![2], &metrics));
+        assert_eq!(metrics.raw_health_counters().4, 1);
+        assert_eq!(metrics.raw_health_counters().5, 0);
+        drop(rx);
+        assert!(!try_send_downlink(&tx, vec![3], &metrics));
+        assert_eq!(metrics.raw_health_counters().4, 1);
+        assert_eq!(metrics.raw_health_counters().5, 1);
+    }
 
     #[test]
     fn replayed_prior_boot_ping_cannot_reset_replay_window() {

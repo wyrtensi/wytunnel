@@ -46,3 +46,5 @@ jobs:
             sudo modprobe -a cls_bpf act_csum sch_ingress sch_netem
           fi
           sudo tests/ebpf.sh target/debug
+      - name: End-to-end Linux netns (ESP + L2TPv3 + Asymmetric + Fallback)
+        run: sudo BIN_DIR=target/debug tests/raw_transports.sh
