@@ -359,12 +359,12 @@ impl FailoverController {
                     .last_raw_failback_probe
                     .is_none_or(|t| now.saturating_duration_since(t) >= self.probe_interval);
                 if due {
-                    self.failback_hits.clear();
                     let mut added_any = false;
                     for &k in &self.tx_candidates[..active_idx] {
                         if k == TransportKind::Faketcp && self.symmetric_faketcp {
                             continue;
                         }
+                        self.failback_hits.remove(&k);
                         out.push(k);
                         added_any = true;
                     }
@@ -1631,6 +1631,37 @@ mod tests {
         // Parent shutdown still cancels the replacement generation.
         shutdown.cancel();
         assert!(new_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn symmetric_faketcp_failback_hits_not_cleared_by_raw_probe_timer() {
+        let t0 = Instant::now();
+        let mut fc = FailoverController::new(
+            vec![TransportKind::Faketcp, TransportKind::Esp],
+            true,
+            Duration::from_secs(4),
+            true,
+            Duration::from_secs(6),
+        );
+        fc.note_tx_confirmed(TransportKind::Faketcp, t0);
+        // Fail over to Esp after fallback_delay.
+        let t_fo = t0 + Duration::from_secs(5);
+        let (sw, is_fo, _) = fc.note_tx_confirmed_event(TransportKind::Esp, t_fo);
+        assert_eq!(sw, Some(TransportKind::Esp));
+        assert!(is_fo);
+        // Advance past probe_interval while Esp remains healthy so raw failback timer becomes `due`.
+        let t_fb1 = t_fo + Duration::from_secs(7);
+        fc.note_tx_confirmed(TransportKind::Esp, t_fb1);
+        let _ = fc.tick(t_fb1);
+        let (sw1, _, fb1) = fc.note_tx_confirmed_event(TransportKind::Faketcp, t_fb1);
+        assert!(sw1.is_none() && !fb1);
+        // Subsequent tick must NOT wipe FakeTCP's failback hit count.
+        let t_fb2 = t_fb1 + Duration::from_millis(250);
+        fc.note_tx_confirmed(TransportKind::Esp, t_fb2);
+        let _ = fc.tick(t_fb2);
+        let (sw2, _, fb2) = fc.note_tx_confirmed_event(TransportKind::Faketcp, t_fb2);
+        assert_eq!(sw2, Some(TransportKind::Faketcp));
+        assert!(fb2);
     }
 
     #[test]
