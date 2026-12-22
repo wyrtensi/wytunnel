@@ -1,0 +1,311 @@
+//! Dedicated Linux L3 TUN adapter implementing [`PacketIo`].
+//!
+//! Intentionally separate from `wytunnel_faketcp::tun::Tun` so L3 pilot traffic never shares
+//! or conflates interface state with FakeTCP's synthetic TCP TUN device.
+
+use crate::l3::validate::{Ipv4Cidr, L3DropReason, validate_ipv4_packet};
+use crate::metrics::Metrics;
+use crate::transport::packet_io::{OutboundPacket, PacketIo};
+use crate::utils::assign_address;
+use log::{debug, info, warn};
+use std::ffi::CString;
+use std::fs::OpenOptions;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+use tokio::io::unix::AsyncFd;
+
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const IFF_TUN: libc::c_short = 0x0001;
+const IFF_NO_PI: libc::c_short = 0x1000;
+const L3_TUN_BUF_LEN: usize = 2048;
+
+#[repr(C)]
+struct IfreqFlags {
+    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_flags: libc::c_short,
+    _pad: [u8; 22],
+}
+
+#[repr(C)]
+struct IfreqMtu {
+    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_mtu: libc::c_int,
+    _pad: [u8; 20],
+}
+
+/// Role of the L3 endpoint (controls which IP field is checked against `allow_cidrs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L3Role {
+    /// Bridge / client side: outbound packets must match `allow_cidrs` on `src`,
+    /// inbound return packets must match `allow_cidrs` on `dst`.
+    Client,
+    /// Exit / server side: inbound packets must match `allow_cidrs` on `src`,
+    /// outbound return packets must match `allow_cidrs` on `dst`.
+    Server,
+}
+
+fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, String)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open("/dev/net/tun")?;
+    let fd: OwnedFd = file.into();
+
+    let mut ifr = IfreqFlags {
+        ifr_name: [0; libc::IFNAMSIZ],
+        ifr_flags: IFF_TUN | IFF_NO_PI,
+        _pad: [0; 22],
+    };
+    let name_bytes = requested_name.as_bytes();
+    if name_bytes.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("L3 TUN name '{requested_name}' exceeds IFNAMSIZ"),
+        ));
+    }
+    for (dst, &src) in ifr.ifr_name.iter_mut().zip(name_bytes.iter()) {
+        *dst = src as libc::c_char;
+    }
+
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut ifr) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let actual_name = {
+        let bytes: Vec<u8> = ifr
+            .ifr_name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    configure_tun_mtu_and_up(&actual_name, mtu)?;
+    Ok((fd, actual_name))
+}
+
+fn configure_tun_mtu_and_up(ifname: &str, mtu: usize) -> io::Result<()> {
+    let ctrl_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if ctrl_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let c_name = CString::new(ifname)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN interface name"))?;
+    let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
+    for (dst, &src) in name_buf.iter_mut().zip(c_name.as_bytes().iter()) {
+        *dst = src as libc::c_char;
+    }
+
+    let mut ifr_mtu = IfreqMtu {
+        ifr_name: name_buf,
+        ifr_mtu: mtu as libc::c_int,
+        _pad: [0; 20],
+    };
+    let rc_mtu = unsafe { libc::ioctl(ctrl_fd, libc::SIOCSIFMTU as _, &mut ifr_mtu) };
+    if rc_mtu < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(ctrl_fd) };
+        return Err(err);
+    }
+
+    let mut ifr_flags = IfreqFlags {
+        ifr_name: name_buf,
+        ifr_flags: 0,
+        _pad: [0; 22],
+    };
+    let rc_get = unsafe { libc::ioctl(ctrl_fd, libc::SIOCGIFFLAGS as _, &mut ifr_flags) };
+    if rc_get < 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(ctrl_fd) };
+        return Err(err);
+    }
+    ifr_flags.ifr_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+    let rc_set = unsafe { libc::ioctl(ctrl_fd, libc::SIOCSIFFLAGS as _, &mut ifr_flags) };
+    let err = if rc_set < 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe { libc::close(ctrl_fd) };
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Dedicated L3 TUN [`PacketIo`] adapter.
+pub struct L3TunIo {
+    name: String,
+    inner: AsyncFd<OwnedFd>,
+    role: L3Role,
+    mtu: usize,
+    allow_cidrs: Vec<Ipv4Cidr>,
+    buf: [u8; L3_TUN_BUF_LEN],
+    metrics: Arc<Metrics>,
+    prev_drops: (u64, u64, u64, u64),
+}
+
+impl L3TunIo {
+    pub fn open(
+        tun_name: &str,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        mtu: usize,
+        role: L3Role,
+        allow_cidrs: Vec<Ipv4Cidr>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
+        let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
+        assign_address(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip));
+        // SAFETY: `fd` is an exclusively owned `/dev/net/tun` file descriptor.
+        let inner = unsafe { AsyncFd::register(fd) }?;
+        info!(
+            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, allow_cidrs={:?})",
+            actual_name, local_ip, peer_ip, mtu, role, allow_cidrs
+        );
+        let prev_drops = metrics.l3_drop_counters();
+        Ok(Self {
+            name: actual_name,
+            inner,
+            role,
+            mtu,
+            allow_cidrs,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics,
+            prev_drops,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn record_drop(&self, reason: L3DropReason) {
+        match reason {
+            L3DropReason::InvalidHeader | L3DropReason::NonIpv4 => {
+                self.metrics.inc_l3_invalid_drops()
+            }
+            L3DropReason::Fragment => self.metrics.inc_l3_fragment_drops(),
+            L3DropReason::Oversized => self.metrics.inc_l3_oversized_drops(),
+            L3DropReason::PolicyDenied => self.metrics.inc_l3_policy_drops(),
+        }
+    }
+
+    async fn read_raw_packet(&mut self) -> io::Result<usize> {
+        loop {
+            let mut guard = self.inner.readable().await?;
+            let fd = self.inner.as_raw_fd();
+            match guard.try_io(|_| {
+                let n = unsafe {
+                    libc::read(
+                        fd,
+                        self.buf.as_mut_ptr().cast(),
+                        self.buf.len() as libc::size_t,
+                    )
+                };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(res) => return res,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    async fn write_raw_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.inner.writable().await?;
+            let fd = self.inner.as_raw_fd();
+            match guard.try_io(|_| {
+                let n = unsafe { libc::write(fd, pkt.as_ptr().cast(), pkt.len() as libc::size_t) };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(res) => return res,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+}
+
+impl PacketIo for L3TunIo {
+    async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
+        let check_src = matches!(self.role, L3Role::Client);
+        loop {
+            let n = self.read_raw_packet().await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.allow_cidrs, check_src) {
+                Ok(info) => {
+                    return Ok(Some(OutboundPacket {
+                        session_id: info.session_id,
+                        payload: self.buf[..info.total_len].to_vec(),
+                    }));
+                }
+                Err(reason) => {
+                    self.record_drop(reason);
+                    debug!(
+                        "L3 TUN '{}' dropped outbound packet ({n}B): {:?}",
+                        self.name, reason
+                    );
+                }
+            }
+        }
+    }
+
+    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
+        let check_src = matches!(self.role, L3Role::Server);
+        let info = match validate_ipv4_packet(&payload, self.mtu, &self.allow_cidrs, check_src) {
+            Ok(i) => i,
+            Err(reason) => {
+                self.record_drop(reason);
+                debug!(
+                    "L3 TUN '{}' dropped inbound packet ({}B): {:?}",
+                    self.name,
+                    payload.len(),
+                    reason
+                );
+                return false;
+            }
+        };
+        match self.write_raw_packet(&payload[..info.total_len]).await {
+            Ok(written) => written == info.total_len,
+            Err(e) => {
+                debug!("L3 TUN '{}' write error: {e}", self.name);
+                false
+            }
+        }
+    }
+
+    fn on_reap_tick(&mut self, _now_sec: u64) {
+        let cur = self.metrics.l3_drop_counters();
+        let d_inv = cur.0.saturating_sub(self.prev_drops.0);
+        let d_frag = cur.1.saturating_sub(self.prev_drops.1);
+        let d_over = cur.2.saturating_sub(self.prev_drops.2);
+        let d_pol = cur.3.saturating_sub(self.prev_drops.3);
+        self.prev_drops = cur;
+        if (d_inv | d_frag | d_over | d_pol) != 0 {
+            warn!(
+                "L3 TUN '{}' interval drops: invalid={d_inv} fragments={d_frag} oversized={d_over} policy={d_pol}",
+                self.name
+            );
+        }
+    }
+
+    fn shutdown(&mut self) {
+        info!("Closing dedicated L3 TUN '{}'", self.name);
+    }
+}

@@ -142,6 +142,10 @@ pub struct Metrics {
     backend_refused_reads: AtomicU64,
     backend_reader_restarts: AtomicU64,
     backend_sessions_denied: AtomicU64,
+    l3_invalid_drops: AtomicU64,
+    l3_fragment_drops: AtomicU64,
+    l3_oversized_drops: AtomicU64,
+    l3_policy_drops: AtomicU64,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -204,6 +208,10 @@ impl Metrics {
             backend_refused_reads: AtomicU64::new(0),
             backend_reader_restarts: AtomicU64::new(0),
             backend_sessions_denied: AtomicU64::new(0),
+            l3_invalid_drops: AtomicU64::new(0),
+            l3_fragment_drops: AtomicU64::new(0),
+            l3_oversized_drops: AtomicU64::new(0),
+            l3_policy_drops: AtomicU64::new(0),
             stack: OnceLock::new(),
         })
     }
@@ -414,6 +422,31 @@ impl Metrics {
         self.backend_sessions_denied.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_l3_invalid_drops(&self) {
+        self.l3_invalid_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_l3_fragment_drops(&self) {
+        self.l3_fragment_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_l3_oversized_drops(&self) {
+        self.l3_oversized_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_l3_policy_drops(&self) {
+        self.l3_policy_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn l3_drop_counters(&self) -> (u64, u64, u64, u64) {
+        (
+            self.l3_invalid_drops.load(Ordering::Relaxed),
+            self.l3_fragment_drops.load(Ordering::Relaxed),
+            self.l3_oversized_drops.load(Ordering::Relaxed),
+            self.l3_policy_drops.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn raw_health_counters(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
         (
             self.backend_sessions_denied.load(Ordering::Relaxed),
@@ -546,6 +579,10 @@ impl Metrics {
         let backend_refused_reads = self.backend_refused_reads.load(Ordering::Relaxed);
         let backend_reader_restarts = self.backend_reader_restarts.load(Ordering::Relaxed);
         let backend_sessions_denied = self.backend_sessions_denied.load(Ordering::Relaxed);
+        let l3_invalid_drops = self.l3_invalid_drops.load(Ordering::Relaxed);
+        let l3_fragment_drops = self.l3_fragment_drops.load(Ordering::Relaxed);
+        let l3_oversized_drops = self.l3_oversized_drops.load(Ordering::Relaxed);
+        let l3_policy_drops = self.l3_policy_drops.load(Ordering::Relaxed);
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -591,7 +628,11 @@ impl Metrics {
                 "\"backendSendErrors\":{backend_send_errors},",
                 "\"backendRefusedReads\":{backend_refused_reads},",
                 "\"backendReaderRestarts\":{backend_reader_restarts},",
-                "\"backendSessionsDenied\":{backend_sessions_denied}}}"
+                "\"backendSessionsDenied\":{backend_sessions_denied},",
+                "\"l3InvalidDrops\":{l3_invalid_drops},",
+                "\"l3FragmentDrops\":{l3_fragment_drops},",
+                "\"l3OversizedDrops\":{l3_oversized_drops},",
+                "\"l3PolicyDrops\":{l3_policy_drops}}}"
             ),
             version = version,
             role = self.role,
@@ -648,6 +689,10 @@ impl Metrics {
             backend_refused_reads = backend_refused_reads,
             backend_reader_restarts = backend_reader_restarts,
             backend_sessions_denied = backend_sessions_denied,
+            l3_invalid_drops = l3_invalid_drops,
+            l3_fragment_drops = l3_fragment_drops,
+            l3_oversized_drops = l3_oversized_drops,
+            l3_policy_drops = l3_policy_drops,
         )
     }
 }
