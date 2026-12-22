@@ -135,6 +135,9 @@ pub struct Metrics {
     fec_parity_queue_drops: AtomicU64,
     raw_tx_send_errors: AtomicU64,
     raw_tx_enobufs: AtomicU64,
+    raw_tx_would_block: AtomicU64,
+    raw_tx_oversized_drops: AtomicU64,
+    raw_tx_send_max_us: AtomicU64,
     backend_send_errors: AtomicU64,
     backend_refused_reads: AtomicU64,
     backend_reader_restarts: AtomicU64,
@@ -194,6 +197,9 @@ impl Metrics {
             fec_parity_queue_drops: AtomicU64::new(0),
             raw_tx_send_errors: AtomicU64::new(0),
             raw_tx_enobufs: AtomicU64::new(0),
+            raw_tx_would_block: AtomicU64::new(0),
+            raw_tx_oversized_drops: AtomicU64::new(0),
+            raw_tx_send_max_us: AtomicU64::new(0),
             backend_send_errors: AtomicU64::new(0),
             backend_refused_reads: AtomicU64::new(0),
             backend_reader_restarts: AtomicU64::new(0),
@@ -380,6 +386,18 @@ impl Metrics {
         self.raw_tx_enobufs.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_raw_tx_would_block(&self) {
+        self.raw_tx_would_block.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_tx_oversized_drops(&self) {
+        self.raw_tx_oversized_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_raw_tx_send_us(&self, us: u64) {
+        self.raw_tx_send_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
     pub fn inc_backend_send_errors(&self) {
         self.backend_send_errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -396,7 +414,7 @@ impl Metrics {
         self.backend_sessions_denied.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn raw_health_counters(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64) {
+    pub fn raw_health_counters(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
         (
             self.backend_sessions_denied.load(Ordering::Relaxed),
             self.backend_refused_reads.load(Ordering::Relaxed),
@@ -406,6 +424,8 @@ impl Metrics {
             self.downlink_queue_drops_closed.load(Ordering::Relaxed),
             self.raw_tx_send_errors.load(Ordering::Relaxed),
             self.raw_tx_enobufs.load(Ordering::Relaxed),
+            self.raw_tx_would_block.load(Ordering::Relaxed),
+            self.raw_tx_oversized_drops.load(Ordering::Relaxed),
         )
     }
 
@@ -519,6 +539,9 @@ impl Metrics {
         let fec_parity_queue_drops = self.fec_parity_queue_drops.load(Ordering::Relaxed);
         let raw_tx_send_errors = self.raw_tx_send_errors.load(Ordering::Relaxed);
         let raw_tx_enobufs = self.raw_tx_enobufs.load(Ordering::Relaxed);
+        let raw_tx_would_block = self.raw_tx_would_block.load(Ordering::Relaxed);
+        let raw_tx_oversized_drops = self.raw_tx_oversized_drops.load(Ordering::Relaxed);
+        let raw_tx_send_max_us = self.raw_tx_send_max_us.load(Ordering::Relaxed);
         let backend_send_errors = self.backend_send_errors.load(Ordering::Relaxed);
         let backend_refused_reads = self.backend_refused_reads.load(Ordering::Relaxed);
         let backend_reader_restarts = self.backend_reader_restarts.load(Ordering::Relaxed);
@@ -562,6 +585,9 @@ impl Metrics {
                 "\"fecParityQueueDrops\":{fec_parity_queue_drops},",
                 "\"rawTxSendErrors\":{raw_tx_send_errors},",
                 "\"rawTxEnobufs\":{raw_tx_enobufs},",
+                "\"rawTxWouldBlock\":{raw_tx_would_block},",
+                "\"rawTxOversizedDrops\":{raw_tx_oversized_drops},",
+                "\"rawTxSendMaxUs\":{raw_tx_send_max_us},",
                 "\"backendSendErrors\":{backend_send_errors},",
                 "\"backendRefusedReads\":{backend_refused_reads},",
                 "\"backendReaderRestarts\":{backend_reader_restarts},",
@@ -615,6 +641,9 @@ impl Metrics {
             fec_parity_queue_drops = fec_parity_queue_drops,
             raw_tx_send_errors = raw_tx_send_errors,
             raw_tx_enobufs = raw_tx_enobufs,
+            raw_tx_would_block = raw_tx_would_block,
+            raw_tx_oversized_drops = raw_tx_oversized_drops,
+            raw_tx_send_max_us = raw_tx_send_max_us,
             backend_send_errors = backend_send_errors,
             backend_refused_reads = backend_refused_reads,
             backend_reader_restarts = backend_reader_restarts,
@@ -908,6 +937,10 @@ mod tests {
         m.inc_fec_parity_queue_drops();
         m.inc_raw_tx_send_errors();
         m.inc_raw_tx_enobufs();
+        m.inc_raw_tx_would_block();
+        m.inc_raw_tx_oversized_drops();
+        m.record_raw_tx_send_us(123);
+        m.record_raw_tx_send_us(45);
         m.inc_backend_send_errors();
         m.inc_backend_refused_reads();
         m.inc_backend_reader_restarts();
@@ -921,6 +954,9 @@ mod tests {
         assert!(json.contains("\"fecParityQueueDrops\":1"));
         assert!(json.contains("\"rawTxSendErrors\":1"));
         assert!(json.contains("\"rawTxEnobufs\":1"));
+        assert!(json.contains("\"rawTxWouldBlock\":1"));
+        assert!(json.contains("\"rawTxOversizedDrops\":1"));
+        assert!(json.contains("\"rawTxSendMaxUs\":123"));
         assert!(json.contains("\"backendSendErrors\":1"));
         assert!(json.contains("\"backendRefusedReads\":1"));
         assert!(json.contains("\"backendReaderRestarts\":1"));

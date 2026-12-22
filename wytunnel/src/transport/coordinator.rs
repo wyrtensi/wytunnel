@@ -566,15 +566,25 @@ impl TxEngine {
             seq,
             payload,
         ) else {
+            self.metrics.inc_raw_tx_oversized_drops();
             return false;
         };
-        match sock.send_packet(&sealed) {
-            Ok(n) => n > 0,
+        let t0 = Instant::now();
+        let res = sock.send_packet(&sealed);
+        self.metrics
+            .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
+        match res {
+            Ok(n) if n > 0 => true,
+            Ok(_) => {
+                self.metrics.inc_raw_tx_oversized_drops();
+                false
+            }
             Err(e) => {
                 self.metrics.inc_raw_tx_send_errors();
-                if e.raw_os_error() == Some(libc::ENOBUFS) || e.kind() == io::ErrorKind::WouldBlock
-                {
+                if e.raw_os_error() == Some(libc::ENOBUFS) {
                     self.metrics.inc_raw_tx_enobufs();
+                } else if e.kind() == io::ErrorKind::WouldBlock {
+                    self.metrics.inc_raw_tx_would_block();
                 }
                 debug!("Raw TX {:?} send error: {e}", kind);
                 false
@@ -626,14 +636,22 @@ impl TxEngine {
         };
         if let Some(sealed) = seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
         {
-            match sock.send_packet(&sealed) {
-                Ok(n) => return n > 0,
+            let t0 = Instant::now();
+            let res = sock.send_packet(&sealed);
+            self.metrics
+                .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
+            match res {
+                Ok(n) if n > 0 => return true,
+                Ok(_) => {
+                    self.metrics.inc_raw_tx_oversized_drops();
+                    return false;
+                }
                 Err(e) => {
                     self.metrics.inc_raw_tx_send_errors();
-                    if e.raw_os_error() == Some(libc::ENOBUFS)
-                        || e.kind() == io::ErrorKind::WouldBlock
-                    {
+                    if e.raw_os_error() == Some(libc::ENOBUFS) {
                         self.metrics.inc_raw_tx_enobufs();
+                    } else if e.kind() == io::ErrorKind::WouldBlock {
+                        self.metrics.inc_raw_tx_would_block();
                     }
                     debug!("Raw TX {:?} control send error: {e}", kind);
                     return false;
@@ -1540,10 +1558,21 @@ pub async fn run_server_coordinator(
                 let d_dl_closed = cur_health.5.saturating_sub(prev_health.5);
                 let d_raw_tx_err = cur_health.6.saturating_sub(prev_health.6);
                 let d_raw_tx_enobufs = cur_health.7.saturating_sub(prev_health.7);
+                let d_raw_tx_would_block = cur_health.8.saturating_sub(prev_health.8);
+                let d_raw_tx_oversized = cur_health.9.saturating_sub(prev_health.9);
                 prev_health = cur_health;
-                if (d_denied | d_refused | d_restarts | d_send_err | d_dl_full | d_dl_closed | d_raw_tx_err) != 0 {
+                if (d_denied
+                    | d_refused
+                    | d_restarts
+                    | d_send_err
+                    | d_dl_full
+                    | d_dl_closed
+                    | d_raw_tx_err
+                    | d_raw_tx_oversized)
+                    != 0
+                {
                     warn!(
-                        "Server raw interval: denied={d_denied} refused_reads={d_refused} reader_restarts={d_restarts} backend_send_errors={d_send_err} dl_full={d_dl_full} dl_closed={d_dl_closed} raw_tx_errors={d_raw_tx_err} raw_tx_enobufs={d_raw_tx_enobufs}"
+                        "Server raw interval: denied={d_denied} refused_reads={d_refused} reader_restarts={d_restarts} backend_send_errors={d_send_err} dl_full={d_dl_full} dl_closed={d_dl_closed} raw_tx_errors={d_raw_tx_err} raw_tx_enobufs={d_raw_tx_enobufs} raw_tx_would_block={d_raw_tx_would_block} raw_tx_oversized={d_raw_tx_oversized}"
                     );
                 }
                 let before = peers.len();

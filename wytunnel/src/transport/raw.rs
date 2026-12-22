@@ -691,6 +691,23 @@ mod tests {
                 .expect("recv ok");
             assert!(got >= 1);
             assert!(batch.iter().any(|p| p == &wire));
+
+            // Verify the drop-all BPF filter on `tx` prevented the kernel from queueing
+            // the loopback packet into `tx`'s unread receive buffer.
+            let mut tx_probe_buf = [0u8; 64];
+            let tx_rx = unsafe {
+                libc::recv(
+                    tx.sock.as_raw_fd(),
+                    tx_probe_buf.as_mut_ptr().cast(),
+                    tx_probe_buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            assert_eq!(
+                tx_rx, -1,
+                "TX-only {kind:?} socket unexpectedly received inbound packet"
+            );
+            assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
         }
     }
 
@@ -698,5 +715,15 @@ mod tests {
     fn drop_all_bpf_filter_rejects_all_packets() {
         let filter = build_drop_all_bpf_filter();
         assert_eq!(filter.len(), 1);
+        assert_eq!(
+            std::mem::size_of::<SockFilter>(),
+            std::mem::size_of::<libc::sock_filter>()
+        );
+        // SAFETY: `socket2::SockFilter` is a `#[repr(transparent)]` wrapper around `libc::sock_filter`.
+        let raw: libc::sock_filter = unsafe { std::mem::transmute_copy(&filter[0]) };
+        assert_eq!(raw.code, (libc::BPF_RET | libc::BPF_K) as u16);
+        assert_eq!(raw.jt, 0);
+        assert_eq!(raw.jf, 0);
+        assert_eq!(raw.k, 0);
     }
 }
