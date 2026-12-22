@@ -124,15 +124,46 @@ pub fn derive_flow_session_id(
     if hash == 0 { 1 } else { hash }
 }
 
+/// Explicit 3-state CIDR policy for L3 packet filtering (fail-closed by default).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum L3CidrPolicy {
+    /// Policy is missing, empty, or failed to load: deny all traffic (DROP).
+    DenyAll,
+    /// Explicitly allow all otherwise-valid IPv4 packets (must be opted into explicitly).
+    AllowAll,
+    /// Allow only packets matching at least one CIDR in the non-empty list.
+    AllowList(Vec<Ipv4Cidr>),
+}
+
+impl L3CidrPolicy {
+    /// Converts a list of CIDRs into a fail-closed policy (`empty -> DenyAll`).
+    pub fn from_allow_list(cidrs: Vec<Ipv4Cidr>) -> Self {
+        if cidrs.is_empty() {
+            Self::DenyAll
+        } else {
+            Self::AllowList(cidrs)
+        }
+    }
+
+    pub fn is_allowed(&self, ip: Ipv4Addr) -> bool {
+        match self {
+            Self::DenyAll => false,
+            Self::AllowAll => true,
+            Self::AllowList(cidrs) => !cidrs.is_empty() && cidrs.iter().any(|c| c.contains(ip)),
+        }
+    }
+}
+
 /// Validates a raw IP packet for the L3 pilot:
 /// - IPv4 only (`version == 4`), valid `ihl` and `total_len <= max_mtu`.
 /// - Drops all IPv4 fragments (`MF` bit or non-zero fragment offset).
-/// - When `allow_cidrs` is non-empty, requires `src` (if `check_src`) or `dst` (if `!check_src`)
-///   to match at least one allowed CIDR.
+/// - Enforces explicit 3-state [`L3CidrPolicy`] on `src` (if `check_src`) or `dst` (if `!check_src`):
+///   `DenyAll` (missing/empty policy) drops everything, `AllowList` requires a CIDR match,
+///   and `AllowAll` permits all valid IPv4 addresses.
 pub fn validate_ipv4_packet(
     pkt: &[u8],
     max_mtu: usize,
-    allow_cidrs: &[Ipv4Cidr],
+    policy: &L3CidrPolicy,
     check_src: bool,
 ) -> Result<L3PacketInfo, L3DropReason> {
     if pkt.len() < 20 {
@@ -164,11 +195,9 @@ pub fn validate_ipv4_packet(
     if src.is_unspecified() || dst.is_unspecified() {
         return Err(L3DropReason::PolicyDenied);
     }
-    if !allow_cidrs.is_empty() {
-        let checked = if check_src { src } else { dst };
-        if !allow_cidrs.iter().any(|c| c.contains(checked)) {
-            return Err(L3DropReason::PolicyDenied);
-        }
+    let checked = if check_src { src } else { dst };
+    if !policy.is_allowed(checked) {
+        return Err(L3DropReason::PolicyDenied);
     }
     let (sport, dport) = if matches!(proto, 6 | 17) && total_len >= ihl + 4 {
         (
@@ -216,7 +245,7 @@ mod tests {
 
     #[test]
     fn accepts_valid_ipv4_and_enforces_mtu_and_fragments() {
-        let allowed = vec![Ipv4Cidr::parse("10.240.0.0/24").unwrap()];
+        let allowed = L3CidrPolicy::AllowList(vec![Ipv4Cidr::parse("10.240.0.0/24").unwrap()]);
         let ok_pkt = make_ipv4_udp(
             Ipv4Addr::new(10, 240, 0, 2),
             Ipv4Addr::new(192, 0, 2, 11),
@@ -268,8 +297,8 @@ mod tests {
     }
 
     #[test]
-    fn enforces_cidr_allowlist_for_src_and_dst() {
-        let allowed = vec![Ipv4Cidr::parse("10.240.0.0/24").unwrap()];
+    fn enforces_three_state_cidr_policy_fail_closed() {
+        let allowed = L3CidrPolicy::AllowList(vec![Ipv4Cidr::parse("10.240.0.0/24").unwrap()]);
         let pkt = make_ipv4_udp(
             Ipv4Addr::new(10, 241, 0, 2),
             Ipv4Addr::new(10, 240, 0, 2),
@@ -277,13 +306,26 @@ mod tests {
             51001,
             16,
         );
-        // Src check rejects 10.241.0.2
+        // AllowList: src check rejects 10.241.0.2, dst check accepts 10.240.0.2.
         assert_eq!(
             validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &allowed, true),
             Err(L3DropReason::PolicyDenied)
         );
-        // Dst check accepts 10.240.0.2
         assert!(validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &allowed, false).is_ok());
+
+        // DenyAll (missing/unloaded policy) and empty AllowList MUST fail closed.
+        assert_eq!(
+            validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &L3CidrPolicy::DenyAll, true),
+            Err(L3DropReason::PolicyDenied)
+        );
+        assert_eq!(
+            validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &L3CidrPolicy::AllowList(vec![]), false),
+            Err(L3DropReason::PolicyDenied)
+        );
+        assert_eq!(L3CidrPolicy::from_allow_list(vec![]), L3CidrPolicy::DenyAll);
+
+        // Explicit AllowAll permits any valid non-unspecified IPv4 address.
+        assert!(validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &L3CidrPolicy::AllowAll, true).is_ok());
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! Intentionally separate from `wytunnel_faketcp::tun::Tun` so L3 pilot traffic never shares
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
-use crate::l3::validate::{Ipv4Cidr, L3DropReason, validate_ipv4_packet};
+use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
-use crate::utils::assign_address;
+use crate::utils::assign_address_checked;
 use log::{debug, info, warn};
 use std::ffi::CString;
 use std::fs::OpenOptions;
@@ -142,10 +142,10 @@ pub struct L3TunIo {
     inner: AsyncFd<OwnedFd>,
     role: L3Role,
     mtu: usize,
-    allow_cidrs: Vec<Ipv4Cidr>,
+    cidr_policy: L3CidrPolicy,
     buf: [u8; L3_TUN_BUF_LEN],
     metrics: Arc<Metrics>,
-    prev_drops: (u64, u64, u64, u64),
+    prev_drops: (u64, u64, u64, u64, u64),
 }
 
 impl L3TunIo {
@@ -155,16 +155,16 @@ impl L3TunIo {
         peer_ip: Ipv4Addr,
         mtu: usize,
         role: L3Role,
-        allow_cidrs: Vec<Ipv4Cidr>,
+        cidr_policy: L3CidrPolicy,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
         let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
-        assign_address(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip));
+        assign_address_checked(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip))?;
         // SAFETY: `fd` is an exclusively owned `/dev/net/tun` file descriptor.
         let inner = unsafe { AsyncFd::register(fd) }?;
         info!(
-            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, allow_cidrs={:?})",
-            actual_name, local_ip, peer_ip, mtu, role, allow_cidrs
+            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?})",
+            actual_name, local_ip, peer_ip, mtu, role, cidr_policy
         );
         let prev_drops = metrics.l3_drop_counters();
         Ok(Self {
@@ -172,7 +172,7 @@ impl L3TunIo {
             inner,
             role,
             mtu,
-            allow_cidrs,
+            cidr_policy,
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics,
             prev_drops,
@@ -218,22 +218,19 @@ impl L3TunIo {
         }
     }
 
-    async fn write_raw_packet(&self, pkt: &[u8]) -> io::Result<usize> {
-        loop {
-            let mut guard = self.inner.writable().await?;
-            let fd = self.inner.as_raw_fd();
-            match guard.try_io(|_| {
-                let n = unsafe { libc::write(fd, pkt.as_ptr().cast(), pkt.len() as libc::size_t) };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(res) => return res,
-                Err(_would_block) => continue,
-            }
-        }
+    /// Performs a single non-blocking write to a file descriptor so inbound L3 delivery
+    /// never stalls the shared coordinator event loop when the local TUN queue is congested.
+    fn try_write_raw_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+        try_write_nonblocking_fd(self.inner.as_raw_fd(), pkt)
+    }
+}
+
+fn try_write_nonblocking_fd(fd: libc::c_int, pkt: &[u8]) -> io::Result<usize> {
+    let n = unsafe { libc::write(fd, pkt.as_ptr().cast(), pkt.len() as libc::size_t) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
     }
 }
 
@@ -245,7 +242,7 @@ impl PacketIo for L3TunIo {
             if n == 0 {
                 return Ok(None);
             }
-            match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.allow_cidrs, check_src) {
+            match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.cidr_policy, check_src) {
                 Ok(info) => {
                     return Ok(Some(OutboundPacket {
                         session_id: info.session_id,
@@ -265,7 +262,7 @@ impl PacketIo for L3TunIo {
 
     async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
         let check_src = matches!(self.role, L3Role::Server);
-        let info = match validate_ipv4_packet(&payload, self.mtu, &self.allow_cidrs, check_src) {
+        let info = match validate_ipv4_packet(&payload, self.mtu, &self.cidr_policy, check_src) {
             Ok(i) => i,
             Err(reason) => {
                 self.record_drop(reason);
@@ -278,10 +275,15 @@ impl PacketIo for L3TunIo {
                 return false;
             }
         };
-        match self.write_raw_packet(&payload[..info.total_len]).await {
-            Ok(written) => written == info.total_len,
+        match self.try_write_raw_packet(&payload[..info.total_len]) {
+            Ok(written) if written == info.total_len => true,
+            Ok(_) => {
+                self.metrics.inc_l3_tun_write_drops();
+                false
+            }
             Err(e) => {
-                debug!("L3 TUN '{}' write error: {e}", self.name);
+                self.metrics.inc_l3_tun_write_drops();
+                debug!("L3 TUN '{}' non-blocking write dropped packet: {e}", self.name);
                 false
             }
         }
@@ -293,10 +295,11 @@ impl PacketIo for L3TunIo {
         let d_frag = cur.1.saturating_sub(self.prev_drops.1);
         let d_over = cur.2.saturating_sub(self.prev_drops.2);
         let d_pol = cur.3.saturating_sub(self.prev_drops.3);
+        let d_wr = cur.4.saturating_sub(self.prev_drops.4);
         self.prev_drops = cur;
-        if (d_inv | d_frag | d_over | d_pol) != 0 {
+        if (d_inv | d_frag | d_over | d_pol | d_wr) != 0 {
             warn!(
-                "L3 TUN '{}' interval drops: invalid={d_inv} fragments={d_frag} oversized={d_over} policy={d_pol}",
+                "L3 TUN '{}' interval drops: invalid={d_inv} fragments={d_frag} oversized={d_over} policy={d_pol} tun_write={d_wr}",
                 self.name
             );
         }
@@ -304,5 +307,43 @@ impl PacketIo for L3TunIo {
 
     fn shutdown(&mut self) {
         info!("Closing dedicated L3 TUN '{}'", self.name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn nonblocking_write_returns_wouldblock_instead_of_stalling_when_full() {
+        let mut fds = [-1 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", io::Error::last_os_error());
+        let (rfd, wfd) = (fds[0], fds[1]);
+        let chunk = [0x42u8; 4096];
+        let mut saw_would_block = false;
+        let t0 = Instant::now();
+        for _ in 0..256 {
+            match try_write_nonblocking_fd(wfd, &chunk) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    saw_would_block = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected pipe write error: {e}"),
+            }
+        }
+        let elapsed = t0.elapsed();
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
+        assert!(saw_would_block, "expected WouldBlock once pipe buffer filled");
+        assert!(
+            elapsed.as_millis() < 100,
+            "non-blocking write stalled for {:?}",
+            elapsed
+        );
     }
 }

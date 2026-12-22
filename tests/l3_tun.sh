@@ -146,4 +146,47 @@ assert d["l3PolicyDrops"] >= 1, f"expected l3PolicyDrops>=1, got {d}"
 print("  PASS: disallowed src blocked (l3PolicyDrops=%d)" % d["l3PolicyDrops"])
 ' "${cli_status}"
 
-echo "ALL 4 L3 TUN NETNS SCENARIOS PASSED"
+echo "=== [5/5] Fail-closed when no --l3-allow-cidr and no --l3-allow-all ==="
+# Stop previous client/server before starting fail-closed pair
+for pid in "${PIDS[@]:-}"; do
+  kill "${pid}" 2>/dev/null || true
+  wait "${pid}" 2>/dev/null || true
+done
+PIDS=()
+sleep 0.2
+
+ip netns exec "${NS_SRV}" "${SERVER_BIN}" \
+  --l3-tun wl3s2 --l3-local 10.240.1.2 --l3-peer 10.240.1.1 --l3-mtu 1280 \
+  --l3-allow-all \
+  --peer-ip 10.99.0.2 --transport esp --cipher chacha20poly1305 --psk-file "${PSK_FILE}" \
+  --metrics-listen "${TMP_DIR}/srv2.sock" >/dev/null 2>&1 &
+PIDS+=("$!")
+
+# Client intentionally started WITHOUT --l3-allow-cidr and WITHOUT --l3-allow-all -> DenyAll
+ip netns exec "${NS_CLI}" "${CLIENT_BIN}" \
+  --l3-tun wl3c2 --l3-local 10.240.1.1 --l3-peer 10.240.1.2 --l3-mtu 1280 \
+  --peer-ip 10.99.1.2 --transport esp --cipher chacha20poly1305 --psk-file "${PSK_FILE}" \
+  --metrics-listen "${TMP_DIR}/cli2.sock" >/dev/null 2>&1 &
+PIDS+=("$!")
+
+for _ in $(seq 1 40); do
+  if body="$(ip netns exec "${NS_CLI}" curl -fsS --unix-socket "${TMP_DIR}/cli2.sock" http://localhost/status 2>/dev/null)"; then
+    if python3 -c "import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d['mode']=='l3' and d['healthyStreams']==1 else 1)" "$body"; then
+      break
+    fi
+  fi
+  sleep 0.25
+done
+
+if ip netns exec "${NS_CLI}" ping -c 2 -i 0.1 -W 1 10.240.1.2 >/dev/null 2>&1; then
+  echo "FAIL: L3 tunnel without CIDR policy allowed traffic instead of failing closed" >&2; exit 1
+fi
+cli2_status="$(ip netns exec "${NS_CLI}" curl -fsS --unix-socket "${TMP_DIR}/cli2.sock" http://localhost/status)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["l3PolicyDrops"] >= 1, f"expected fail-closed l3PolicyDrops>=1, got {d}"
+print("  PASS: missing CIDR policy failed closed (l3PolicyDrops=%d)" % d["l3PolicyDrops"])
+' "${cli2_status}"
+
+echo "ALL 5 L3 TUN NETNS SCENARIOS PASSED"

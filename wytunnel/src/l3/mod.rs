@@ -8,9 +8,10 @@
 pub mod tun;
 pub mod validate;
 
-use crate::l3::validate::{DEFAULT_L3_MTU, Ipv4Cidr, MAX_L3_MTU, MIN_L3_MTU};
+use crate::l3::validate::{DEFAULT_L3_MTU, Ipv4Cidr, L3CidrPolicy, MAX_L3_MTU, MIN_L3_MTU};
 use crate::transport::{CipherMode, TransportConfig, TransportKind};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
+use log::warn;
 use std::io;
 use std::net::Ipv4Addr;
 
@@ -21,11 +22,11 @@ pub struct L3Config {
     pub local_ip: Ipv4Addr,
     pub peer_ip: Ipv4Addr,
     pub mtu: usize,
-    pub allow_cidrs: Vec<Ipv4Cidr>,
+    pub cidr_policy: L3CidrPolicy,
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 5] {
+pub fn args() -> [Arg; 6] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -55,6 +56,11 @@ pub fn args() -> [Arg; 5] {
             .action(ArgAction::Append)
             .value_name("CIDR")
             .help("Restrict L3 tunnel traffic to allowed IPv4 CIDR(s) (repeatable; e.g. 10.240.0.0/24)"),
+        Arg::new("l3_allow_all")
+            .long("l3-allow-all")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Explicitly allow all valid IPv4 packets on the L3 TUN (without --l3-allow-cidr or --l3-allow-all, L3 fails closed and drops all traffic)"),
     ]
 }
 
@@ -119,6 +125,7 @@ impl L3Config {
             ));
         }
 
+        let allow_all = matches.get_flag("l3_allow_all");
         let mut allow_cidrs = Vec::new();
         if let Some(vals) = matches.get_many::<String>("l3_allow_cidr") {
             for raw in vals {
@@ -127,13 +134,30 @@ impl L3Config {
                 }
             }
         }
+        if allow_all && !allow_cidrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--l3-allow-all cannot be combined with --l3-allow-cidr",
+            ));
+        }
+        let cidr_policy = if allow_all {
+            L3CidrPolicy::AllowAll
+        } else if !allow_cidrs.is_empty() {
+            L3CidrPolicy::AllowList(allow_cidrs)
+        } else {
+            warn!(
+                "L3 TUN '{}' started with no --l3-allow-cidr and no --l3-allow-all; failing closed (DenyAll)",
+                tun_name
+            );
+            L3CidrPolicy::DenyAll
+        };
 
         Ok(Some(Self {
             tun_name: tun_name.clone(),
             local_ip,
             peer_ip,
             mtu,
-            allow_cidrs,
+            cidr_policy,
         }))
     }
 }
@@ -226,5 +250,85 @@ mod tests {
         let mut faketcp = valid_esp_cfg();
         faketcp.tx_primary = TransportKind::Faketcp;
         assert!(validate_l3_transport_guards(&faketcp, false).is_err());
+    }
+
+    #[test]
+    fn cli_cidr_policy_parses_three_states_and_rejects_ambiguous() {
+        let make_cmd = || clap::Command::new("test").args(args());
+        let esp = valid_esp_cfg();
+
+        // Missing policy -> DenyAll (fail-closed)
+        let m_none = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+            ])
+            .unwrap();
+        let cfg_none = L3Config::from_matches(&m_none, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg_none.cidr_policy, L3CidrPolicy::DenyAll);
+
+        // Explicit --l3-allow-all -> AllowAll
+        let m_all = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+            ])
+            .unwrap();
+        let cfg_all = L3Config::from_matches(&m_all, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg_all.cidr_policy, L3CidrPolicy::AllowAll);
+
+        // Explicit --l3-allow-cidr -> AllowList
+        let m_list = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-cidr",
+                "10.240.0.0/24",
+            ])
+            .unwrap();
+        let cfg_list = L3Config::from_matches(&m_list, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cfg_list.cidr_policy,
+            L3CidrPolicy::AllowList(vec![Ipv4Cidr::parse("10.240.0.0/24").unwrap()])
+        );
+
+        // Ambiguous (--l3-allow-all + --l3-allow-cidr) -> rejected
+        let m_both = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-allow-cidr",
+                "10.240.0.0/24",
+            ])
+            .unwrap();
+        assert!(L3Config::from_matches(&m_both, &esp, false).is_err());
     }
 }

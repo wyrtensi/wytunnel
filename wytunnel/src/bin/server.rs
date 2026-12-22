@@ -285,7 +285,7 @@ async fn main() -> io::Result<()> {
             l3_cfg.peer_ip,
             l3_cfg.mtu,
             L3Role::Server,
-            l3_cfg.allow_cidrs,
+            l3_cfg.cidr_policy,
             metrics.clone(),
         )?;
         let coord_cfg = CoordinatorConfig {

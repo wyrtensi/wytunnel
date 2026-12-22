@@ -408,40 +408,107 @@ fn dst_addr_from_cmsgs(cmsgs: CmsgIterator) -> Option<IpAddr> {
     None
 }
 
-/// Assigns point-to-point addresses `local` and `peer` to TUN interface `device_name`.
-pub fn assign_address(device_name: &str, local: IpAddr, peer: IpAddr) {
-    let index = nix::net::if_::if_nametoindex(device_name).unwrap();
-    let (family, prefix_len, local, peer) = match (local, peer) {
-        (IpAddr::V4(local), IpAddr::V4(peer)) => (
-            RtAddrFamily::Inet,
-            32,
-            local.octets().to_vec(),
-            peer.octets().to_vec(),
-        ),
-        (IpAddr::V6(local), IpAddr::V6(peer)) => (
-            RtAddrFamily::Inet6,
-            128,
-            local.octets().to_vec(),
-            peer.octets().to_vec(),
-        ),
-        _ => panic!("{local} and {peer} are of different families"),
+/// Verifies via `SIOCGIFADDR` and `SIOCGIFDSTADDR` that IPv4 point-to-point addresses
+/// `expected_local` and `expected_peer` are actually present on `device_name`.
+pub fn verify_ipv4_ptp_address(
+    device_name: &str,
+    expected_local: Ipv4Addr,
+    expected_peer: Ipv4Addr,
+) -> io::Result<()> {
+    #[repr(C)]
+    struct IfreqSockaddr {
+        ifr_name: [u8; libc::IFNAMSIZ],
+        ifr_addr: libc::sockaddr_in,
+    }
+
+    let name_bytes = device_name.as_bytes();
+    if name_bytes.is_empty() || name_bytes.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid interface name '{device_name}'"),
+        ));
+    }
+
+    let ctrl_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if ctrl_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let query_ip = |req_code: libc::Ioctl| -> io::Result<Ipv4Addr> {
+        let mut ifr: IfreqSockaddr = unsafe { std::mem::zeroed() };
+        ifr.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
+        let rc = unsafe { libc::ioctl(ctrl_fd, req_code, &mut ifr) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Ipv4Addr::from(ifr.ifr_addr.sin_addr.s_addr.to_ne_bytes()))
     };
 
-    let rtnl = NlSocketHandle::connect(NlFamily::Route, None, Groups::empty()).unwrap();
+    let local_res = query_ip(libc::SIOCGIFADDR);
+    let peer_res = query_ip(libc::SIOCGIFDSTADDR);
+    unsafe { libc::close(ctrl_fd) };
+
+    let actual_local = local_res?;
+    if actual_local != expected_local {
+        return Err(io::Error::other(format!(
+            "interface '{device_name}' local IPv4 mismatch: expected {expected_local}, got {actual_local}"
+        )));
+    }
+    let actual_peer = peer_res?;
+    if actual_peer != expected_peer {
+        return Err(io::Error::other(format!(
+            "interface '{device_name}' peer IPv4 mismatch: expected {expected_peer}, got {actual_peer}"
+        )));
+    }
+    Ok(())
+}
+
+/// Assigns point-to-point addresses `local` and `peer` to TUN interface `device_name`,
+/// verifies the kernel Netlink ACK, and confirms the assigned IPv4 state on the interface.
+pub fn assign_address_checked(device_name: &str, local: IpAddr, peer: IpAddr) -> io::Result<()> {
+    let index = nix::net::if_::if_nametoindex(device_name).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("if_nametoindex('{device_name}') failed: {e}"),
+        )
+    })?;
+    let (family, prefix_len, local_bytes, peer_bytes) = match (local, peer) {
+        (IpAddr::V4(l), IpAddr::V4(p)) => (
+            RtAddrFamily::Inet,
+            32,
+            l.octets().to_vec(),
+            p.octets().to_vec(),
+        ),
+        (IpAddr::V6(l), IpAddr::V6(p)) => (
+            RtAddrFamily::Inet6,
+            128,
+            l.octets().to_vec(),
+            p.octets().to_vec(),
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{local} and {peer} are of different address families"),
+            ));
+        }
+    };
+
+    let rtnl = NlSocketHandle::connect(NlFamily::Route, None, Groups::empty())
+        .map_err(|e| io::Error::other(format!("netlink connect failed: {e}")))?;
     let mut rtattrs = RtBuffer::new();
     rtattrs.push(
         RtattrBuilder::default()
             .rta_type(Ifa::Local)
-            .rta_payload(local)
+            .rta_payload(local_bytes)
             .build()
-            .unwrap(),
+            .map_err(|e| io::Error::other(format!("rtattr Local build failed: {e}")))?,
     );
     rtattrs.push(
         RtattrBuilder::default()
             .rta_type(Ifa::Address)
-            .rta_payload(peer)
+            .rta_payload(peer_bytes)
             .build()
-            .unwrap(),
+            .map_err(|e| io::Error::other(format!("rtattr Address build failed: {e}")))?,
     );
 
     let ifaddrmsg = IfaddrmsgBuilder::default()
@@ -452,14 +519,65 @@ pub fn assign_address(device_name: &str, local: IpAddr, peer: IpAddr) {
         .ifa_index(index)
         .rtattrs(rtattrs)
         .build()
-        .unwrap();
+        .map_err(|e| io::Error::other(format!("ifaddrmsg build failed: {e}")))?;
     let nl_header = NlmsghdrBuilder::default()
         .nl_type(Rtm::Newaddr)
-        .nl_flags(NlmF::REQUEST)
+        .nl_flags(NlmF::REQUEST | NlmF::ACK)
         .nl_payload(NlPayload::Payload(ifaddrmsg))
         .build()
-        .unwrap();
-    rtnl.send(&nl_header).unwrap();
+        .map_err(|e| io::Error::other(format!("nlmsghdr build failed: {e}")))?;
+    rtnl.send(&nl_header)
+        .map_err(|e| io::Error::other(format!("netlink RTM_NEWADDR send failed: {e}")))?;
+
+    // Read kernel NLMSG_ERROR ACK (16B nlmsghdr + 4B signed errno).
+    let tv = libc::timeval {
+        tv_sec: 2,
+        tv_usec: 0,
+    };
+    unsafe {
+        libc::setsockopt(
+            rtnl.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    let mut ack_buf = [0u8; 256];
+    let n = unsafe {
+        libc::recv(
+            rtnl.as_raw_fd(),
+            ack_buf.as_mut_ptr().cast(),
+            ack_buf.len(),
+            0,
+        )
+    };
+    if n < 20 {
+        return Err(io::Error::other(format!(
+            "incomplete netlink ACK for RTM_NEWADDR on '{device_name}' (read {n} bytes, err={})",
+            io::Error::last_os_error()
+        )));
+    }
+    let nlmsg_type = u16::from_ne_bytes([ack_buf[4], ack_buf[5]]);
+    let nl_errno = i32::from_ne_bytes([ack_buf[16], ack_buf[17], ack_buf[18], ack_buf[19]]);
+    if nlmsg_type != libc::NLMSG_ERROR as u16 {
+        return Err(io::Error::other(format!(
+            "unexpected netlink response type {nlmsg_type} for RTM_NEWADDR on '{device_name}'"
+        )));
+    }
+    if nl_errno != 0 && nl_errno != -libc::EEXIST {
+        return Err(io::Error::from_raw_os_error(-nl_errno));
+    }
+
+    if let (IpAddr::V4(l4), IpAddr::V4(p4)) = (local, peer) {
+        verify_ipv4_ptp_address(device_name, l4, p4)?;
+    }
+    Ok(())
+}
+
+/// Assigns point-to-point addresses `local` and `peer` to TUN interface `device_name`.
+pub fn assign_address(device_name: &str, local: IpAddr, peer: IpAddr) {
+    assign_address_checked(device_name, local, peer).unwrap();
 }
 
 const fn max_usize(a: usize, b: usize) -> usize {
