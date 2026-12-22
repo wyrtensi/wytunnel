@@ -50,3 +50,5 @@ jobs:
         run: sudo BIN_DIR=target/debug bash tests/raw_transports.sh
       - name: End-to-end Linux netns (Dedicated L3 TUN pilot)
         run: sudo BIN_DIR=target/debug bash tests/l3_tun.sh
+      - name: End-to-end Linux netns (Personal L3 routing policies, exit IP, DNS, IPv6)
+        run: sudo BIN_DIR=target/debug bash tests/l3_personal_routing.sh

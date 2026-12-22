@@ -5,6 +5,7 @@
 //! - FEC and fallback transports must be disabled until every path is independently verified.
 //! - FakeTCP is disallowed in L3 pilot mode so L3 never shares the FakeTCP TUN interface.
 
+pub mod policy;
 pub mod tun;
 pub mod validate;
 

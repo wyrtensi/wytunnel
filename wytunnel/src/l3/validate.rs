@@ -63,6 +63,14 @@ impl Ipv4Cidr {
     pub const fn contains(self, ip: Ipv4Addr) -> bool {
         (u32::from_be_bytes(ip.octets()) & self.mask) == self.network
     }
+
+    pub const fn prefix_len(self) -> u8 {
+        self.prefix_len
+    }
+
+    pub const fn network_addr(self) -> Ipv4Addr {
+        Ipv4Addr::from_bits(self.network)
+    }
 }
 
 impl fmt::Display for Ipv4Cidr {
