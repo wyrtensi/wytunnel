@@ -283,7 +283,10 @@ impl PacketIo for L3TunIo {
             }
             Err(e) => {
                 self.metrics.inc_l3_tun_write_drops();
-                debug!("L3 TUN '{}' non-blocking write dropped packet: {e}", self.name);
+                debug!(
+                    "L3 TUN '{}' non-blocking write dropped packet: {e}",
+                    self.name
+                );
                 false
             }
         }
@@ -339,7 +342,10 @@ mod tests {
             libc::close(rfd);
             libc::close(wfd);
         }
-        assert!(saw_would_block, "expected WouldBlock once pipe buffer filled");
+        assert!(
+            saw_would_block,
+            "expected WouldBlock once pipe buffer filled"
+        );
         assert!(
             elapsed.as_millis() < 100,
             "non-blocking write stalled for {:?}",

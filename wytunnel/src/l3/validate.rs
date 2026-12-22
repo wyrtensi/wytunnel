@@ -319,7 +319,12 @@ mod tests {
             Err(L3DropReason::PolicyDenied)
         );
         assert_eq!(
-            validate_ipv4_packet(&pkt, DEFAULT_L3_MTU, &L3CidrPolicy::AllowList(vec![]), false),
+            validate_ipv4_packet(
+                &pkt,
+                DEFAULT_L3_MTU,
+                &L3CidrPolicy::AllowList(vec![]),
+                false
+            ),
             Err(L3DropReason::PolicyDenied)
         );
         assert_eq!(L3CidrPolicy::from_allow_list(vec![]), L3CidrPolicy::DenyAll);

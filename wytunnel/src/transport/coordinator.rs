@@ -1734,10 +1734,17 @@ mod tests {
         }
 
         impl PacketIo for BlockingDeliverIo {
-            async fn recv_outbound(&mut self) -> io::Result<Option<crate::transport::packet_io::OutboundPacket>> {
+            async fn recv_outbound(
+                &mut self,
+            ) -> io::Result<Option<crate::transport::packet_io::OutboundPacket>> {
                 std::future::pending().await
             }
-            async fn deliver_inbound(&mut self, _session_id: u32, _payload: Vec<u8>, _now_sec: u64) -> bool {
+            async fn deliver_inbound(
+                &mut self,
+                _session_id: u32,
+                _payload: Vec<u8>,
+                _now_sec: u64,
+            ) -> bool {
                 self.deliver_entered.notify_one();
                 std::future::pending::<bool>().await
             }
