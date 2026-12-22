@@ -5,16 +5,28 @@
 //! - FEC and fallback transports must be disabled until every path is independently verified.
 //! - FakeTCP is disallowed in L3 pilot mode so L3 never shares the FakeTCP TUN interface.
 
+pub mod budget;
 pub mod policy;
+pub mod policy_gate;
 pub mod tun;
 pub mod validate;
 
+use crate::l3::policy_gate::{LivePolicyConfig, PolicyQueueLimits, validate_policy_path};
 use crate::l3::validate::{DEFAULT_L3_MTU, Ipv4Cidr, L3CidrPolicy, MAX_L3_MTU, MIN_L3_MTU};
 use crate::transport::{CipherMode, TransportConfig, TransportKind};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
 use log::warn;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
+
+/// Observation-mode configuration for the Lab 36/37 bridge budget observer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetObserveConfig {
+    pub dir_count: u8,
+    pub budget_pps: u64,
+    pub budget_bps: u64,
+}
 
 /// Validated L3 pilot configuration.
 #[derive(Clone, Debug)]
@@ -24,10 +36,12 @@ pub struct L3Config {
     pub peer_ip: Ipv4Addr,
     pub mtu: usize,
     pub cidr_policy: L3CidrPolicy,
+    pub live_policy: Option<LivePolicyConfig>,
+    pub budget_observe: Option<BudgetObserveConfig>,
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 6] {
+pub fn args() -> [Arg; 15] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -62,6 +76,61 @@ pub fn args() -> [Arg; 6] {
             .required(false)
             .action(ArgAction::SetTrue)
             .help("Explicitly allow all valid IPv4 packets on the L3 TUN (without --l3-allow-cidr or --l3-allow-all, L3 fails closed and drops all traffic)"),
+        Arg::new("l3_policy_file")
+            .long("l3-policy-file")
+            .required(false)
+            .value_name("PATH")
+            .help("Enable live dataplane personal policy enforcement (GrantQueueGate / verify_egress_release) from JSON snapshot"),
+        Arg::new("l3_policy_exit")
+            .long("l3-policy-exit")
+            .required(false)
+            .value_name("EXIT_ID")
+            .help("Exit ID handled by this L3 tunnel when --l3-policy-file is set"),
+        Arg::new("l3_policy_public_ip")
+            .long("l3-policy-public-ip")
+            .required(false)
+            .value_name("IPV4")
+            .help("Expected factual exit public IPv4 checked by verify_egress_release on the exit node"),
+        Arg::new("l3_queue_max_pkts")
+            .long("l3-queue-max-pkts")
+            .required(false)
+            .value_name("N")
+            .default_value("256")
+            .value_parser(value_parser!(usize))
+            .help("Bounded policy TX queue packet limit"),
+        Arg::new("l3_queue_max_bytes")
+            .long("l3-queue-max-bytes")
+            .required(false)
+            .value_name("BYTES")
+            .default_value("524288")
+            .value_parser(value_parser!(usize))
+            .help("Bounded policy TX queue byte limit"),
+        Arg::new("l3_queue_max_wait_ms")
+            .long("l3-queue-max-wait-ms")
+            .required(false)
+            .value_name("MS")
+            .default_value("250")
+            .value_parser(value_parser!(u64))
+            .help("Bounded policy TX queue max packet wait time in milliseconds"),
+        Arg::new("budget_observe")
+            .long("budget-observe")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Enable zero-delay Lab 36/37 budget observation telemetry on /status"),
+        Arg::new("budget_observe_dirs")
+            .long("budget-observe-dirs")
+            .required(false)
+            .value_name("N")
+            .default_value("8")
+            .value_parser(value_parser!(u8).range(1..=64))
+            .help("Number of directions modeled by the budget observer (default 8)"),
+        Arg::new("budget_observe_pps")
+            .long("budget-observe-pps")
+            .required(false)
+            .value_name("PPS")
+            .default_value("4942")
+            .value_parser(value_parser!(u64))
+            .help("Reference aggregate data budget in pps for observation-mode shadow metrics"),
     ]
 }
 
@@ -153,12 +222,70 @@ impl L3Config {
             L3CidrPolicy::DenyAll
         };
 
+        let live_policy = if let Some(raw_path) = matches.get_one::<String>("l3_policy_file") {
+            let path = PathBuf::from(raw_path);
+            validate_policy_path(&path)?;
+            let exit_id = matches
+                .get_one::<String>("l3_policy_exit")
+                .cloned()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--l3-policy-file requires --l3-policy-exit <EXIT_ID>",
+                    )
+                })?;
+            let expected_public_ip = match matches.get_one::<String>("l3_policy_public_ip") {
+                Some(raw) => Some(raw.parse::<Ipv4Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid --l3-policy-public-ip IPv4 address",
+                    )
+                })?),
+                None => None,
+            };
+            let limits = PolicyQueueLimits {
+                max_packets: *matches
+                    .get_one::<usize>("l3_queue_max_pkts")
+                    .unwrap_or(&256),
+                max_bytes: *matches
+                    .get_one::<usize>("l3_queue_max_bytes")
+                    .unwrap_or(&(512 * 1024)),
+                max_wait_ms: *matches
+                    .get_one::<u64>("l3_queue_max_wait_ms")
+                    .unwrap_or(&250),
+            };
+            Some(LivePolicyConfig {
+                policy_path: path,
+                exit_id,
+                expected_public_ip,
+                queue_limits: limits,
+            })
+        } else {
+            None
+        };
+
+        let budget_observe = if matches.get_flag("budget_observe") {
+            let dir_count = *matches.get_one::<u8>("budget_observe_dirs").unwrap_or(&8);
+            let budget_pps = *matches
+                .get_one::<u64>("budget_observe_pps")
+                .unwrap_or(&4942);
+            Some(BudgetObserveConfig {
+                dir_count,
+                budget_pps,
+                budget_bps: budget_pps.saturating_mul(mtu as u64),
+            })
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             tun_name: tun_name.clone(),
             local_ip,
             peer_ip,
             mtu,
             cidr_policy,
+            live_policy,
+            budget_observe,
         }))
     }
 }

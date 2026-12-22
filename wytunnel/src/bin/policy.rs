@@ -502,7 +502,7 @@ fn render_bridge_script(
             let eff_gen = snap.effective_grant_generation(key, ep);
             let mark = full_flow_mark(key, eff_gen, tid);
             grant_elems.push(format!(
-                "{} . 0x{mark:08x} timeout {remaining_ttl}s",
+                "{} . 0x{mark:08x} timeout __WT_REM_TTL__s",
                 key.client_ip
             ));
         }
@@ -752,11 +752,30 @@ fn render_bridge_script(
     nft.push("}".to_string());
 
     println!("# Stage 2: validate complete nftables transaction before touching kernel");
+    println!("# Stage 2: recompute remaining TTL against absolute expires_at at apply time");
+    println!("EXPIRES_AT={}", snap.expires_at);
+    println!("NOW_APPLY=\"${{WT_POLICY_APPLY_NOW:-$(date +%s)}}\"");
+    println!("REM_TTL=$(( EXPIRES_AT - NOW_APPLY ))");
+    println!("if (( REM_TTL <= 0 )); then");
+    println!("  cat > \"${{NFT_TMP}}\" <<'NFT_EXPIRED_EOF'");
+    println!("add table inet wt_policy");
+    println!("delete table inet wt_policy");
+    println!("table inet wt_policy {{");
+    println!(
+        "    chain forward {{ type filter hook forward priority 0; policy drop; iifname \"{awg_if}\" drop; }}"
+    );
+    println!("}}");
+    println!("NFT_EXPIRED_EOF");
+    println!("  nft -c -f \"${{NFT_TMP}}\"");
+    println!("  nft -f \"${{NFT_TMP}}\"");
+    println!("  exit 0");
+    println!("fi");
     println!("cat > \"${{NFT_TMP}}\" <<'NFT_EOF'");
     for line in &nft {
         println!("{line}");
     }
     println!("NFT_EOF");
+    println!("sed -i \"s/__WT_REM_TTL__/${{REM_TTL}}/g\" \"${{NFT_TMP}}\"");
     println!("nft -c -f \"${{NFT_TMP}}\"");
     println!("if [[ \"${{WT_POLICY_STOP_AFTER:-}}\" == \"validate\" ]]; then exit 0; fi");
 
@@ -923,13 +942,29 @@ fn render_node_script(
             let perms = snap.effective_permissions(key);
             if perms.permits_exit(ep) {
                 grant_elems.push(format!(
-                    "\"{}\" . {} timeout {remaining_ttl}s",
+                    "\"{}\" . {} timeout __WT_REM_TTL__s",
                     ep.tunnel_if, key.client_ip
                 ));
             }
         }
     }
 
+    println!("# Recompute remaining TTL against absolute expires_at at apply time");
+    println!("EXPIRES_AT={}", snap.expires_at);
+    println!("NOW_APPLY=\"${{WT_POLICY_APPLY_NOW:-$(date +%s)}}\"");
+    println!("REM_TTL=$(( EXPIRES_AT - NOW_APPLY ))");
+    println!("if (( REM_TTL <= 0 )); then");
+    println!("  cat > \"${{NFT_TMP}}\" <<'NFT_EXPIRED_EOF'");
+    println!("add table ip wt_node");
+    println!("delete table ip wt_node");
+    println!("table ip wt_node {{");
+    println!("    chain forward {{ type filter hook forward priority 0; policy drop; }}");
+    println!("}}");
+    println!("NFT_EXPIRED_EOF");
+    println!("  nft -c -f \"${{NFT_TMP}}\"");
+    println!("  nft -f \"${{NFT_TMP}}\"");
+    println!("  exit 0");
+    println!("fi");
     println!("cat > \"${{NFT_TMP}}\" <<'NFT_EOF'");
     println!("add table ip wt_node");
     println!("delete table ip wt_node");
@@ -970,6 +1005,7 @@ fn render_node_script(
     println!("    }}");
     println!("}}");
     println!("NFT_EOF");
+    println!("sed -i \"s/__WT_REM_TTL__/${{REM_TTL}}/g\" \"${{NFT_TMP}}\"");
     println!("nft -c -f \"${{NFT_TMP}}\"");
     println!("nft -f \"${{NFT_TMP}}\"");
 

@@ -572,7 +572,10 @@ impl TxEngine {
         self.metrics
             .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
         match res {
-            Ok(n) if n > 0 => true,
+            Ok(n) if n > 0 => {
+                self.metrics.record_wire_data_tx(n);
+                true
+            }
             Ok(_) => {
                 self.metrics.inc_raw_tx_oversized_drops();
                 false
@@ -603,7 +606,9 @@ impl TxEngine {
             let parity = fec.encode_datagram(&mut buf);
             let ok = self.send_raw_payload(active_tx, &buf);
             for p in parity {
-                let _ = self.send_raw_payload(active_tx, &p);
+                if self.send_raw_payload(active_tx, &p) {
+                    self.metrics.record_wire_fec_tx(p.len());
+                }
             }
             ok
         } else {
@@ -639,7 +644,10 @@ impl TxEngine {
             self.metrics
                 .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
             match res {
-                Ok(n) if n > 0 => return true,
+                Ok(n) if n > 0 => {
+                    self.metrics.record_wire_control_tx(n);
+                    return true;
+                }
                 Ok(_) => {
                     self.metrics.inc_raw_tx_oversized_drops();
                     return false;
@@ -964,6 +972,7 @@ impl CoordRuntime {
             if let Some(pt) =
                 open_control_packet(rx_kind, self.tx.cfg.cipher, &self.rx_dir_keys, pkt)
             {
+                self.metrics.record_wire_control_rx(pkt.len());
                 self.handle_control_frame(rx_kind, &pt);
             }
             return;
@@ -984,6 +993,7 @@ impl CoordRuntime {
         if !self.rx_handshake.check_data_seq(seq) {
             return;
         }
+        self.metrics.record_wire_data_rx(pkt.len());
         let now = Instant::now();
         self.active_rx = Some(rx_kind);
         self.last_rx_at = Some(now);
@@ -1118,9 +1128,11 @@ pub async fn run_coordinator<P: PacketIo>(
         tokio::select! {
             res = local_io.recv_outbound() => match res {
                 Ok(Some(pkt)) => {
+                    metrics.observe_budget_outbound(pkt.payload.len());
                     let frame = mux::encode_with_headroom(0, pkt.session_id, FrameKind::Data, &pkt.payload);
                     if rt.tx.send_data_mux_frame(rt.fc.active_tx, &frame) {
                         metrics.add_tx_packets(1);
+                        metrics.inc_dp_queue_dispatched();
                     }
                 }
                 Ok(None) => {
@@ -1190,8 +1202,10 @@ pub async fn run_coordinator<P: PacketIo>(
                 }
             },
             Some(parity) = fec_parity_rx.recv() => {
-                if !(rt.fc.active_tx == TransportKind::Faketcp && rt.tx.cfg.symmetric_faketcp) {
-                    let _ = rt.tx.send_raw_payload(rt.fc.active_tx, &parity);
+                if !(rt.fc.active_tx == TransportKind::Faketcp && rt.tx.cfg.symmetric_faketcp)
+                    && rt.tx.send_raw_payload(rt.fc.active_tx, &parity)
+                {
+                    metrics.record_wire_fec_tx(parity.len());
                 }
             },
             _ = probe_tick.tick() => {

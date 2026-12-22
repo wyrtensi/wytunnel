@@ -4,6 +4,7 @@
 //! memory footprint (< 200 KiB RSS, zero external HTTP crate dependencies).
 
 use crate::fec::FecConfig;
+use crate::l3::budget::BudgetObserver;
 use crate::transport::{CipherMode, TransportKind};
 use log::{debug, info, warn};
 use std::fs;
@@ -147,6 +148,27 @@ pub struct Metrics {
     l3_oversized_drops: AtomicU64,
     l3_policy_drops: AtomicU64,
     l3_tun_write_drops: AtomicU64,
+    wire_data_tx_packets: AtomicU64,
+    wire_data_tx_bytes: AtomicU64,
+    wire_data_rx_packets: AtomicU64,
+    wire_data_rx_bytes: AtomicU64,
+    wire_control_tx_packets: AtomicU64,
+    wire_control_tx_bytes: AtomicU64,
+    wire_control_rx_packets: AtomicU64,
+    wire_control_rx_bytes: AtomicU64,
+    wire_fec_tx_packets: AtomicU64,
+    wire_fec_tx_bytes: AtomicU64,
+    dp_queue_enqueued: AtomicU64,
+    dp_queue_dequeued: AtomicU64,
+    dp_queue_policy_rechecked: AtomicU64,
+    dp_queue_cancelled: AtomicU64,
+    dp_queue_dispatched: AtomicU64,
+    dp_queue_drop_capacity: AtomicU64,
+    dp_queue_drop_age: AtomicU64,
+    dp_queue_drop_policy: AtomicU64,
+    egress_verified_packets: AtomicU64,
+    egress_rejected_packets: AtomicU64,
+    budget_observer: OnceLock<Arc<BudgetObserver>>,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -214,6 +236,27 @@ impl Metrics {
             l3_oversized_drops: AtomicU64::new(0),
             l3_policy_drops: AtomicU64::new(0),
             l3_tun_write_drops: AtomicU64::new(0),
+            wire_data_tx_packets: AtomicU64::new(0),
+            wire_data_tx_bytes: AtomicU64::new(0),
+            wire_data_rx_packets: AtomicU64::new(0),
+            wire_data_rx_bytes: AtomicU64::new(0),
+            wire_control_tx_packets: AtomicU64::new(0),
+            wire_control_tx_bytes: AtomicU64::new(0),
+            wire_control_rx_packets: AtomicU64::new(0),
+            wire_control_rx_bytes: AtomicU64::new(0),
+            wire_fec_tx_packets: AtomicU64::new(0),
+            wire_fec_tx_bytes: AtomicU64::new(0),
+            dp_queue_enqueued: AtomicU64::new(0),
+            dp_queue_dequeued: AtomicU64::new(0),
+            dp_queue_policy_rechecked: AtomicU64::new(0),
+            dp_queue_cancelled: AtomicU64::new(0),
+            dp_queue_dispatched: AtomicU64::new(0),
+            dp_queue_drop_capacity: AtomicU64::new(0),
+            dp_queue_drop_age: AtomicU64::new(0),
+            dp_queue_drop_policy: AtomicU64::new(0),
+            egress_verified_packets: AtomicU64::new(0),
+            egress_rejected_packets: AtomicU64::new(0),
+            budget_observer: OnceLock::new(),
             stack: OnceLock::new(),
         })
     }
@@ -444,6 +487,87 @@ impl Metrics {
         self.l3_tun_write_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_wire_data_tx(&self, bytes: usize) {
+        self.wire_data_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_data_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_data_rx(&self, bytes: usize) {
+        self.wire_data_rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_data_rx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_control_tx(&self, bytes: usize) {
+        self.wire_control_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_control_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_control_rx(&self, bytes: usize) {
+        self.wire_control_rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_control_rx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_fec_tx(&self, bytes: usize) {
+        self.wire_fec_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_fec_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_enqueued(&self) {
+        self.dp_queue_enqueued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_dequeued(&self) {
+        self.dp_queue_dequeued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_policy_rechecked(&self) {
+        self.dp_queue_policy_rechecked
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_cancelled(&self) {
+        self.dp_queue_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_dispatched(&self) {
+        self.dp_queue_dispatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_capacity(&self) {
+        self.dp_queue_drop_capacity.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_age(&self) {
+        self.dp_queue_drop_age.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_policy(&self) {
+        self.dp_queue_drop_policy.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_egress_verified(&self) {
+        self.egress_verified_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_egress_rejected(&self) {
+        self.egress_rejected_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_budget_observer(&self, observer: Arc<BudgetObserver>) {
+        let _ = self.budget_observer.set(observer);
+    }
+
+    pub fn observe_budget_outbound(&self, payload_bytes: usize) {
+        if let Some(obs) = self.budget_observer.get() {
+            obs.observe_outbound(payload_bytes);
+        }
+    }
+
     pub fn l3_drop_counters(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.l3_invalid_drops.load(Ordering::Relaxed),
@@ -591,6 +715,30 @@ impl Metrics {
         let l3_oversized_drops = self.l3_oversized_drops.load(Ordering::Relaxed);
         let l3_policy_drops = self.l3_policy_drops.load(Ordering::Relaxed);
         let l3_tun_write_drops = self.l3_tun_write_drops.load(Ordering::Relaxed);
+        let wire_data_tx_packets = self.wire_data_tx_packets.load(Ordering::Relaxed);
+        let wire_data_tx_bytes = self.wire_data_tx_bytes.load(Ordering::Relaxed);
+        let wire_data_rx_packets = self.wire_data_rx_packets.load(Ordering::Relaxed);
+        let wire_data_rx_bytes = self.wire_data_rx_bytes.load(Ordering::Relaxed);
+        let wire_control_tx_packets = self.wire_control_tx_packets.load(Ordering::Relaxed);
+        let wire_control_tx_bytes = self.wire_control_tx_bytes.load(Ordering::Relaxed);
+        let wire_control_rx_packets = self.wire_control_rx_packets.load(Ordering::Relaxed);
+        let wire_control_rx_bytes = self.wire_control_rx_bytes.load(Ordering::Relaxed);
+        let wire_fec_tx_packets = self.wire_fec_tx_packets.load(Ordering::Relaxed);
+        let wire_fec_tx_bytes = self.wire_fec_tx_bytes.load(Ordering::Relaxed);
+        let dp_queue_enqueued = self.dp_queue_enqueued.load(Ordering::Relaxed);
+        let dp_queue_dequeued = self.dp_queue_dequeued.load(Ordering::Relaxed);
+        let dp_queue_policy_rechecked = self.dp_queue_policy_rechecked.load(Ordering::Relaxed);
+        let dp_queue_cancelled = self.dp_queue_cancelled.load(Ordering::Relaxed);
+        let dp_queue_dispatched = self.dp_queue_dispatched.load(Ordering::Relaxed);
+        let dp_queue_drop_capacity = self.dp_queue_drop_capacity.load(Ordering::Relaxed);
+        let dp_queue_drop_age = self.dp_queue_drop_age.load(Ordering::Relaxed);
+        let dp_queue_drop_policy = self.dp_queue_drop_policy.load(Ordering::Relaxed);
+        let egress_verified_packets = self.egress_verified_packets.load(Ordering::Relaxed);
+        let egress_rejected_packets = self.egress_rejected_packets.load(Ordering::Relaxed);
+        let budget_observer_json = self
+            .budget_observer
+            .get()
+            .map_or_else(|| "null".to_string(), |obs| obs.to_json());
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -641,7 +789,18 @@ impl Metrics {
                 "\"l3FragmentDrops\":{l3_fragment_drops},",
                 "\"l3OversizedDrops\":{l3_oversized_drops},",
                 "\"l3PolicyDrops\":{l3_policy_drops},",
-                "\"l3TunWriteDrops\":{l3_tun_write_drops}}}"
+                "\"l3TunWriteDrops\":{l3_tun_write_drops},",
+                "\"wireDataTxPackets\":{wire_data_tx_packets},\"wireDataTxBytes\":{wire_data_tx_bytes},",
+                "\"wireDataRxPackets\":{wire_data_rx_packets},\"wireDataRxBytes\":{wire_data_rx_bytes},",
+                "\"wireControlTxPackets\":{wire_control_tx_packets},\"wireControlTxBytes\":{wire_control_tx_bytes},",
+                "\"wireControlRxPackets\":{wire_control_rx_packets},\"wireControlRxBytes\":{wire_control_rx_bytes},",
+                "\"wireFecTxPackets\":{wire_fec_tx_packets},\"wireFecTxBytes\":{wire_fec_tx_bytes},",
+                "\"dpQueueEnqueued\":{dp_queue_enqueued},\"dpQueueDequeued\":{dp_queue_dequeued},",
+                "\"dpQueuePolicyRechecked\":{dp_queue_policy_rechecked},\"dpQueueCancelled\":{dp_queue_cancelled},",
+                "\"dpQueueDispatched\":{dp_queue_dispatched},\"dpQueueDropCapacity\":{dp_queue_drop_capacity},",
+                "\"dpQueueDropAge\":{dp_queue_drop_age},\"dpQueueDropPolicy\":{dp_queue_drop_policy},",
+                "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
+                "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
             role = self.role,
@@ -703,6 +862,27 @@ impl Metrics {
             l3_oversized_drops = l3_oversized_drops,
             l3_policy_drops = l3_policy_drops,
             l3_tun_write_drops = l3_tun_write_drops,
+            wire_data_tx_packets = wire_data_tx_packets,
+            wire_data_tx_bytes = wire_data_tx_bytes,
+            wire_data_rx_packets = wire_data_rx_packets,
+            wire_data_rx_bytes = wire_data_rx_bytes,
+            wire_control_tx_packets = wire_control_tx_packets,
+            wire_control_tx_bytes = wire_control_tx_bytes,
+            wire_control_rx_packets = wire_control_rx_packets,
+            wire_control_rx_bytes = wire_control_rx_bytes,
+            wire_fec_tx_packets = wire_fec_tx_packets,
+            wire_fec_tx_bytes = wire_fec_tx_bytes,
+            dp_queue_enqueued = dp_queue_enqueued,
+            dp_queue_dequeued = dp_queue_dequeued,
+            dp_queue_policy_rechecked = dp_queue_policy_rechecked,
+            dp_queue_cancelled = dp_queue_cancelled,
+            dp_queue_dispatched = dp_queue_dispatched,
+            dp_queue_drop_capacity = dp_queue_drop_capacity,
+            dp_queue_drop_age = dp_queue_drop_age,
+            dp_queue_drop_policy = dp_queue_drop_policy,
+            egress_verified_packets = egress_verified_packets,
+            egress_rejected_packets = egress_rejected_packets,
+            budget_observer_json = budget_observer_json,
         )
     }
 }

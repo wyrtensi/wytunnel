@@ -275,17 +275,26 @@ async fn main() -> io::Result<()> {
                 )
             })?;
         let metrics = Metrics::new("server", "l3", false, None, 1);
+        if let Some(obs_cfg) = l3_cfg.budget_observe {
+            metrics.set_budget_observer(Arc::new(wytunnel::l3::budget::BudgetObserver::new(
+                obs_cfg.dir_count,
+                obs_cfg.budget_pps,
+                obs_cfg.budget_bps,
+                l3_cfg.live_policy.is_some(),
+            )));
+        }
         let _metrics_guard = match matches.get_one::<String>("metrics_listen") {
             Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
             None => None,
         };
-        let l3_io = L3TunIo::open(
+        let l3_io = L3TunIo::open_with_policy(
             &l3_cfg.tun_name,
             l3_cfg.local_ip,
             l3_cfg.peer_ip,
             l3_cfg.mtu,
             L3Role::Server,
             l3_cfg.cidr_policy,
+            l3_cfg.live_policy.as_ref(),
             metrics.clone(),
         )?;
         let coord_cfg = CoordinatorConfig {

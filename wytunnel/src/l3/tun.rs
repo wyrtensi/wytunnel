@@ -3,6 +3,9 @@
 //! Intentionally separate from `wytunnel_faketcp::tun::Tun` so L3 pilot traffic never shares
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
+use crate::l3::policy_gate::{
+    LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, now_epoch_sec,
+};
 use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
@@ -15,6 +18,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::unix::AsyncFd;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
@@ -146,6 +150,8 @@ pub struct L3TunIo {
     buf: [u8; L3_TUN_BUF_LEN],
     metrics: Arc<Metrics>,
     prev_drops: (u64, u64, u64, u64, u64),
+    tx_gate: Option<LivePolicyTxGate<OutboundPacket>>,
+    egress_verifier: Option<LiveEgressVerifier>,
 }
 
 impl L3TunIo {
@@ -158,13 +164,51 @@ impl L3TunIo {
         cidr_policy: L3CidrPolicy,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
+        Self::open_with_policy(
+            tun_name,
+            local_ip,
+            peer_ip,
+            mtu,
+            role,
+            cidr_policy,
+            None,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_policy(
+        tun_name: &str,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        mtu: usize,
+        role: L3Role,
+        cidr_policy: L3CidrPolicy,
+        live_policy: Option<&LivePolicyConfig>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
         let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
         assign_address_checked(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip))?;
         // SAFETY: `fd` is an exclusively owned `/dev/net/tun` file descriptor.
         let inner = unsafe { AsyncFd::register(fd) }?;
+        let (tx_gate, egress_verifier) = match (role, live_policy) {
+            (L3Role::Client, Some(cfg)) => {
+                (Some(LivePolicyTxGate::open(cfg, metrics.clone())?), None)
+            }
+            (L3Role::Server, Some(cfg)) => {
+                (None, Some(LiveEgressVerifier::open(cfg, metrics.clone())?))
+            }
+            _ => (None, None),
+        };
         info!(
-            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?})",
-            actual_name, local_ip, peer_ip, mtu, role, cidr_policy
+            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?}, live_policy={})",
+            actual_name,
+            local_ip,
+            peer_ip,
+            mtu,
+            role,
+            cidr_policy,
+            live_policy.is_some()
         );
         let prev_drops = metrics.l3_drop_counters();
         Ok(Self {
@@ -176,6 +220,8 @@ impl L3TunIo {
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics,
             prev_drops,
+            tx_gate,
+            egress_verifier,
         })
     }
 
@@ -238,16 +284,34 @@ impl PacketIo for L3TunIo {
     async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
+            if let Some(ref mut gate) = self.tx_gate
+                && let Some(pkt) = gate.dequeue_next(now_epoch_sec(), Instant::now())
+            {
+                return Ok(Some(pkt));
+            }
             let n = self.read_raw_packet().await?;
             if n == 0 {
                 return Ok(None);
             }
             match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.cidr_policy, check_src) {
                 Ok(info) => {
-                    return Ok(Some(OutboundPacket {
+                    let pkt = OutboundPacket {
                         session_id: info.session_id,
                         payload: self.buf[..info.total_len].to_vec(),
-                    }));
+                    };
+                    if let Some(ref mut gate) = self.tx_gate {
+                        let now_sec = now_epoch_sec();
+                        let now_inst = Instant::now();
+                        if !gate.enqueue(info.src, info.total_len, pkt, now_sec, now_inst) {
+                            self.metrics.inc_l3_policy_drops();
+                            continue;
+                        }
+                        if let Some(ready) = gate.dequeue_next(now_sec, now_inst) {
+                            return Ok(Some(ready));
+                        }
+                        continue;
+                    }
+                    return Ok(Some(pkt));
                 }
                 Err(reason) => {
                     self.record_drop(reason);
@@ -260,7 +324,7 @@ impl PacketIo for L3TunIo {
         }
     }
 
-    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
+    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, now_sec: u64) -> bool {
         let check_src = matches!(self.role, L3Role::Server);
         let info = match validate_ipv4_packet(&payload, self.mtu, &self.cidr_policy, check_src) {
             Ok(i) => i,
@@ -275,6 +339,12 @@ impl PacketIo for L3TunIo {
                 return false;
             }
         };
+        if let Some(ref mut verifier) = self.egress_verifier
+            && !verifier.verify_inbound_release(info.src, now_sec)
+        {
+            self.metrics.inc_l3_policy_drops();
+            return false;
+        }
         match self.try_write_raw_packet(&payload[..info.total_len]) {
             Ok(written) if written == info.total_len => true,
             Ok(_) => {
@@ -292,7 +362,10 @@ impl PacketIo for L3TunIo {
         }
     }
 
-    fn on_reap_tick(&mut self, _now_sec: u64) {
+    fn on_reap_tick(&mut self, now_sec: u64) {
+        if let Some(ref mut gate) = self.tx_gate {
+            let _ = gate.refresh_and_purge(now_sec, Instant::now());
+        }
         let cur = self.metrics.l3_drop_counters();
         let d_inv = cur.0.saturating_sub(self.prev_drops.0);
         let d_frag = cur.1.saturating_sub(self.prev_drops.1);
