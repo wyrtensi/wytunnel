@@ -24,14 +24,14 @@ const L3_TUN_BUF_LEN: usize = 2048;
 
 #[repr(C)]
 struct IfreqFlags {
-    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_name: [u8; libc::IFNAMSIZ],
     ifr_flags: libc::c_short,
     _pad: [u8; 22],
 }
 
 #[repr(C)]
 struct IfreqMtu {
-    ifr_name: [libc::c_char; libc::IFNAMSIZ],
+    ifr_name: [u8; libc::IFNAMSIZ],
     ifr_mtu: libc::c_int,
     _pad: [u8; 20],
 }
@@ -67,9 +67,7 @@ fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, Stri
             format!("L3 TUN name '{requested_name}' exceeds IFNAMSIZ"),
         ));
     }
-    for (dst, &src) in ifr.ifr_name.iter_mut().zip(name_bytes.iter()) {
-        *dst = src as libc::c_char;
-    }
+    ifr.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
 
     let rc = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &mut ifr) };
     if rc < 0 {
@@ -77,13 +75,12 @@ fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, Stri
     }
 
     let actual_name = {
-        let bytes: Vec<u8> = ifr
+        let end = ifr
             .ifr_name
             .iter()
-            .take_while(|&&c| c != 0)
-            .map(|&c| c as u8)
-            .collect();
-        String::from_utf8_lossy(&bytes).into_owned()
+            .position(|&c| c == 0)
+            .unwrap_or(ifr.ifr_name.len());
+        String::from_utf8_lossy(&ifr.ifr_name[..end]).into_owned()
     };
 
     configure_tun_mtu_and_up(&actual_name, mtu)?;
@@ -97,10 +94,10 @@ fn configure_tun_mtu_and_up(ifname: &str, mtu: usize) -> io::Result<()> {
     }
     let c_name = CString::new(ifname)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN interface name"))?;
-    let mut name_buf = [0 as libc::c_char; libc::IFNAMSIZ];
-    for (dst, &src) in name_buf.iter_mut().zip(c_name.as_bytes().iter()) {
-        *dst = src as libc::c_char;
-    }
+    let mut name_buf = [0u8; libc::IFNAMSIZ];
+    let c_bytes = c_name.as_bytes();
+    let copy_len = c_bytes.len().min(libc::IFNAMSIZ - 1);
+    name_buf[..copy_len].copy_from_slice(&c_bytes[..copy_len]);
 
     let mut ifr_mtu = IfreqMtu {
         ifr_name: name_buf,
