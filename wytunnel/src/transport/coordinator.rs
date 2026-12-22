@@ -1143,8 +1143,18 @@ pub async fn run_coordinator<P: PacketIo>(
                 });
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_deliver {
-                    if local_io.deliver_inbound(sid, payload, now_sec).await {
-                        metrics.add_rx_packets(1);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {
+                            info!("Shutting down {role_label} coordinator during raw inbound delivery");
+                            local_io.shutdown();
+                            return Ok(());
+                        }
+                        delivered = local_io.deliver_inbound(sid, payload, now_sec) => {
+                            if delivered {
+                                metrics.add_rx_packets(1);
+                            }
+                        }
                     }
                 }
             },
@@ -1164,8 +1174,18 @@ pub async fn run_coordinator<P: PacketIo>(
                 });
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_deliver {
-                    if local_io.deliver_inbound(sid, payload, now_sec).await {
-                        metrics.add_rx_packets(1);
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => {
+                            info!("Shutting down {role_label} coordinator during FakeTCP inbound delivery");
+                            local_io.shutdown();
+                            return Ok(());
+                        }
+                        delivered = local_io.deliver_inbound(sid, payload, now_sec) => {
+                            if delivered {
+                                metrics.add_rx_packets(1);
+                            }
+                        }
                     }
                 }
             },
@@ -1701,5 +1721,102 @@ mod tests {
         fc.note_tx_confirmed(TransportKind::Esp, t_round2 + Duration::from_millis(300));
         assert_eq!(fc.active_tx, TransportKind::Esp);
         assert_eq!(fc.failbacks_total, 1);
+    }
+
+    #[tokio::test]
+    async fn coordinator_cancels_pending_deliver_inbound_on_shutdown() {
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Notify;
+
+        struct BlockingDeliverIo {
+            deliver_entered: Arc<Notify>,
+            shutdown_called: Arc<AtomicBool>,
+        }
+
+        impl PacketIo for BlockingDeliverIo {
+            async fn recv_outbound(
+                &mut self,
+            ) -> io::Result<Option<crate::transport::packet_io::OutboundPacket>> {
+                std::future::pending().await
+            }
+            async fn deliver_inbound(
+                &mut self,
+                _session_id: u32,
+                _payload: Vec<u8>,
+                _now_sec: u64,
+            ) -> bool {
+                self.deliver_entered.notify_one();
+                std::future::pending::<bool>().await
+            }
+            fn on_reap_tick(&mut self, _now_sec: u64) {}
+            fn shutdown(&mut self) {
+                self.shutdown_called.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (ft_tx, _ft_tx_rx) = mpsc::channel(8);
+        let (ft_rx_tx, ft_rx) = mpsc::channel(8);
+        let ft_ctrl = crate::pool::PoolControl::new(false);
+        let faketcp = SymmetricFaketcpHandle {
+            tx_tx: ft_tx,
+            rx_rx: ft_rx,
+            control: ft_ctrl,
+        };
+        let cfg = CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Faketcp],
+            rx_candidates: vec![TransportKind::Faketcp],
+            symmetric_faketcp: true,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: PskMaterial::from_bytes([0x11; 32]),
+            peer_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: None,
+            raw_fwmark: None,
+            udp_fwmark: None,
+            uni_tcp_dst_port: 443,
+            uni_tcp_listen_port: 443,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+        };
+        let deliver_entered = Arc::new(Notify::new());
+        let shutdown_called = Arc::new(AtomicBool::new(false));
+        let local_io = BlockingDeliverIo {
+            deliver_entered: deliver_entered.clone(),
+            shutdown_called: shutdown_called.clone(),
+        };
+        let metrics = Metrics::new("test", "l3", false, None, 1);
+        let shutdown = CancellationToken::new();
+        let sd_clone = shutdown.clone();
+        let handle = tokio::spawn(async move {
+            run_coordinator(
+                "test",
+                local_io,
+                Direction::ClientToServer,
+                Direction::ServerToClient,
+                cfg,
+                Some(faketcp),
+                metrics,
+                sd_clone,
+            )
+            .await
+        });
+
+        // Push a valid mux Data frame to force the coordinator into deliver_inbound().await
+        let frame = mux::encode_with_headroom(0, 42, FrameKind::Data, b"hello");
+        ft_rx_tx.send(frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), deliver_entered.notified())
+            .await
+            .expect("coordinator did not reach deliver_inbound");
+
+        // Cancelling shutdown must abort pending deliver_inbound and invoke local_io.shutdown()
+        shutdown.cancel();
+        let res = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("coordinator stalled on shutdown during deliver_inbound")
+            .expect("coordinator task panicked");
+        assert!(res.is_ok());
+        assert!(shutdown_called.load(Ordering::SeqCst));
     }
 }

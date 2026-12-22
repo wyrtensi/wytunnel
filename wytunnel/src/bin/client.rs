@@ -11,11 +11,15 @@ use wytunnel::fec::{self, FecConfig};
 use wytunnel::forward;
 use wytunnel::handshake::{self, HandshakeConfig};
 use wytunnel::keepalive::KeepaliveConfig;
+use wytunnel::l3::{
+    self, L3Config,
+    tun::{L3Role, L3TunIo},
+};
 use wytunnel::metrics::{self, ConnectMode, Metrics};
 use wytunnel::offload;
 use wytunnel::pool::{self, ClientPoolConfig};
 use wytunnel::transport::coordinator::{self, CoordinatorConfig, make_symmetric_faketcp_bridge};
-use wytunnel::transport::{self, TransportConfig, TransportKind};
+use wytunnel::transport::{self, Direction, TransportConfig, TransportKind};
 use wytunnel::utils::{assign_address, new_udp_listener, raise_fd_limit, shutdown_signal};
 use wytunnel_faketcp::tun::Tun;
 use wytunnel_faketcp::{Merge, Stack};
@@ -32,7 +36,7 @@ async fn main() -> io::Result<()> {
             Arg::new("local")
                 .short('l')
                 .long("local")
-                .required(true)
+                .required_unless_present("l3_tun")
                 .value_name("IP:PORT")
                 .help("IP and port where WyTunnel Client listens for incoming UDP datagrams"),
         )
@@ -139,13 +143,12 @@ async fn main() -> io::Result<()> {
         .args(ClientPoolConfig::args())
         .args(transport::args())
         .arg(transport::uni_tcp_port_arg())
+        .args(l3::args())
         .get_matches();
 
-    let local_addr: SocketAddr = matches
+    let local_addr: Option<SocketAddr> = matches
         .get_one::<String>("local")
-        .unwrap()
-        .parse()
-        .expect("bad local address");
+        .map(|s| s.parse().expect("bad local address"));
 
     let ipv4_only = matches.get_flag("ipv4_only");
     let connect_mode = matches
@@ -238,9 +241,81 @@ async fn main() -> io::Result<()> {
     if let Some(c) = fec_config {
         info!("FEC enabled: {c}");
     }
+    let l3_cfg = L3Config::from_matches(&matches, &transport_cfg, fec_config.is_some())?;
     let keepalive = KeepaliveConfig::from_matches(&matches);
     let num_cpus = num_cpus::get();
     info!("{} cores available", num_cpus);
+
+    // Dedicated L3 IP-packet TUN mode (PR 3 pilot: authenticated raw transport only, no FakeTCP TUN).
+    if let Some(l3_cfg) = l3_cfg {
+        let peer_ip = transport_cfg
+            .peer_ip
+            .or_else(|| match remote_addr {
+                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "L3 mode requires --peer-ip <IPV4>",
+                )
+            })?;
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let _metrics_guard = match matches.get_one::<String>("metrics_listen") {
+            Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
+            None => None,
+        };
+        let l3_io = L3TunIo::open(
+            &l3_cfg.tun_name,
+            l3_cfg.local_ip,
+            l3_cfg.peer_ip,
+            l3_cfg.mtu,
+            L3Role::Client,
+            l3_cfg.cidr_policy,
+            metrics.clone(),
+        )?;
+        let coord_cfg = CoordinatorConfig {
+            tx_candidates: transport_cfg.tx_candidates(),
+            rx_candidates: transport_cfg.rx_candidates(),
+            symmetric_faketcp: false,
+            cipher: transport_cfg.cipher,
+            psk: transport_cfg.psk.clone().expect("validated PSK"),
+            peer_ip,
+            bind_ip: transport_cfg.bind_ip,
+            raw_fwmark: transport_cfg.raw_fwmark,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            fallback_delay: transport_cfg.fallback_delay,
+            fallback_failback: false,
+            fallback_probe_interval: transport_cfg.fallback_probe_interval,
+            fec: None,
+            client_ttl: Duration::from_secs(300),
+            udp_fwmark: None,
+        };
+        let shutdown = CancellationToken::new();
+        let coord_shutdown = shutdown.clone();
+        let mut coord_task = tokio::spawn(coordinator::run_coordinator(
+            "client-l3",
+            l3_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            coord_cfg,
+            None,
+            metrics,
+            coord_shutdown,
+        ));
+        return tokio::select! {
+            res = &mut coord_task => res.unwrap(),
+            _ = shutdown_signal() => {
+                info!("Exiting");
+                shutdown.cancel();
+                let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                Ok(())
+            }
+        };
+    }
+
+    let local_addr = local_addr.expect("--local is required outside --l3-tun mode");
 
     // Pure raw or asymmetric transport path: skip TUN creation and eBPF offload completely.
     if !transport_cfg.needs_tun() {
