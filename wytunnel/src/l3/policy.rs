@@ -1,23 +1,33 @@
-//! Personal L3 routing policy engine, country-grouped exit inventory, and offline policy cache.
+//! Personal L3 routing policy engine, country-grouped exit inventory, grant-generation lifecycle,
+//! and anti-rollback offline policy cache.
 //!
-//! Enforces strict PR 4 routing invariants:
+//! Enforces strict PR 4 / PR 4.1 routing invariants:
 //! - Hierarchical permissions (`global` -> `group` -> `user` -> `key`): effective allow set is the
 //!   intersection of all applicable allow lists minus the union of all deny rules.
 //! - Deny ALWAYS overrides allow, regardless of hierarchy level.
-//! - Missing policy, empty intersection, expired TTL, unknown/conflicting/expired geo, or revoked
-//!   key all fail closed to `RouteDecision::Drop`.
-//! - Pinned exits (`FullPath`, `ExitIp`, `Node`, `Country`, `CountryList`, `LocalBridge`) NEVER
-//!   silently switch to another IP, country, or local bridge WAN on outage; they fail closed to
-//!   `Drop(PinnedExitUnavailable)`.
-//! - IPv6 is blocked (`Drop(Ipv6Blocked)`) unless explicitly enabled and not denied.
-//! - DNS (port 53) follows explicit DNS rules and cannot silently leak to the bridge WAN.
+//! - Hard scope constraints (`ScopePolicy`) are strictly separated from overridable routing
+//!   preferences (`PersonalRule`). Conflicting non-Drop rules at equal specificity fail closed
+//!   deterministically (`AmbiguousRuleConflict`), never depending on insertion order.
+//! - Missing policy, empty intersection, expired TTL, unknown/conflicting/expired geo, unsupported
+//!   country matcher, or revoked key all fail closed to `RouteDecision::Drop`.
+//! - Separation of `policy_version` (config/preference updates affecting new flows) and
+//!   `grant_generation` (permission revocations invalidating existing flows and queued packets).
+//! - Factual flow bindings store `(key_id, user_id, client_ip, bridge_id, node_id, exit_id,
+//!   tunnel_if, public_ip, country, grant_generation, expires_at)`: if an exit's public IP changes
+//!   in inventory under the same `exit_id`, active flows NEVER silently switch IP; they terminate
+//!   with `ExitBindingChanged`.
+//! - Two independent enforcement checks: pre-dequeue check before leaving the last managed queue
+//!   (`verify_queued_grant` / `GrantQueueGate`) and pre-egress verification on the exit node
+//!   (`verify_egress_release`).
+//! - Anti-rollback offline cache rejects stale delayed snapshots from a returning control plane;
+//!   rollbacks must be published under a strictly newer `version`.
 
 use crate::l3::validate::Ipv4Cidr;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Operational health of an exit endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +60,8 @@ pub struct ExitEndpoint {
     pub geo_status: GeoStatus,
     pub status: ExitStatus,
     pub is_local_bridge: bool,
+    /// Monotonically increasing permission generation for this exit binding (default 1).
+    pub grant_generation: u64,
 }
 
 impl ExitEndpoint {
@@ -71,7 +83,7 @@ pub enum PolicyScopeLevel {
     Key,
 }
 
-/// Allow/deny constraints attached to a scope (`global`, `group`, `user`, or `key`).
+/// Hard allow/deny constraints attached to a scope (`global`, `group`, `user`, or `key`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScopePolicy {
     pub allow_countries: Option<BTreeSet<String>>,
@@ -88,7 +100,7 @@ pub struct ScopePolicy {
     pub deny_country_failover: bool,
 }
 
-/// Effective computed permission set after intersecting all applicable allow lists
+/// Effective computed hard permission set after intersecting all applicable allow lists
 /// and subtracting all deny rules (deny always wins).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectivePermissions {
@@ -164,7 +176,6 @@ impl EffectivePermissions {
             }
         }
 
-        // Subtract denies from allow sets so empty intersections become immediately visible.
         if let Some(ref mut ac) = allow_countries {
             ac.retain(|c| !deny_countries.contains(c));
         }
@@ -183,9 +194,7 @@ impl EffectivePermissions {
             allow_exits,
             deny_exits,
             local_bridge_allowed: !local_deny && local_allow.unwrap_or(true),
-            // IPv6 is fail-closed by default in the IPv4 pilot.
             ipv6_allowed: !ipv6_deny && ipv6_allow.unwrap_or(false),
-            // Automatic cross-country failover is OFF by default.
             country_failover_allowed: !failover_deny && failover_allow.unwrap_or(false),
         }
     }
@@ -227,6 +236,9 @@ pub struct ClientKey {
     pub groups: Vec<String>,
     pub client_ip: Ipv4Addr,
     pub revoked: bool,
+    /// Monotonically increasing permission generation for this key (default 1).
+    /// Bumping `grant_generation` revokes all existing flows and queued packets from prior generations.
+    pub grant_generation: u64,
 }
 
 /// Destination matcher for a personal routing rule.
@@ -236,9 +248,9 @@ pub enum DestMatcher {
     Dns(Option<Ipv4Cidr>),
     /// IPv4 CIDR prefix (longest-prefix match wins).
     Cidr(Ipv4Cidr),
-    /// Destination country ISO alpha-2 code (matched via supplied geo metadata).
+    /// Destination country ISO alpha-2 code (matched via supplied geo metadata or `geo_cidrs`).
     DestCountry(String),
-    /// Destination whose geo country is `UNKNOWN`.
+    /// Destination whose geo country is `UNKNOWN` (not present in any known `geo_cidrs` prefix).
     UnknownGeo,
     /// Catch-all default rule for the key/user.
     Default,
@@ -270,7 +282,7 @@ pub enum RouteAction {
     PinLocalBridge { exit_id: String },
 }
 
-/// A personal routing rule scoped to either a specific key or a user.
+/// A personal routing preference/rule scoped to a specific key, a user, or global default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersonalRule {
     pub key_id: Option<String>,
@@ -282,10 +294,15 @@ pub struct PersonalRule {
 /// Complete versioned routing policy snapshot published by the control plane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutingPolicySnapshot {
+    /// Settings/preference version. Changing route preferences increments `version` only.
     pub version: u64,
+    /// Global minimum accepted grant generation (default 1). Bumping invalidates all older grants.
+    pub min_grant_generation: u64,
     pub issued_at: u64,
     pub expires_at: u64,
     pub exits: BTreeMap<String, ExitEndpoint>,
+    /// Destination-country CIDR prefixes (strictly separate from exit IP countries).
+    pub geo_cidrs: BTreeMap<String, Vec<Ipv4Cidr>>,
     pub global_scope: ScopePolicy,
     pub group_scopes: BTreeMap<String, ScopePolicy>,
     pub user_scopes: BTreeMap<String, ScopePolicy>,
@@ -294,11 +311,14 @@ pub struct RoutingPolicySnapshot {
     pub rules: Vec<PersonalRule>,
 }
 
-/// Structured drop reason when no permitted route exists.
+/// Structured drop reason when no permitted route exists or a grant is invalidated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyDropReason {
     PolicyExpired,
     PolicyUnavailable,
+    PolicyCorrupt,
+    PolicyRollbackRejected,
+    PolicyCacheWriteFailed,
     UnknownOrRevokedKey,
     Ipv6Blocked,
     ExplicitDeny,
@@ -307,6 +327,9 @@ pub enum PolicyDropReason {
     PinnedExitUnavailable,
     InvalidExitGeo,
     FlowRevoked,
+    ExitBindingChanged,
+    UnsupportedRule,
+    AmbiguousRuleConflict,
 }
 
 impl PolicyDropReason {
@@ -314,6 +337,9 @@ impl PolicyDropReason {
         match self {
             Self::PolicyExpired => "policy_expired",
             Self::PolicyUnavailable => "policy_unavailable",
+            Self::PolicyCorrupt => "policy_corrupt",
+            Self::PolicyRollbackRejected => "policy_rollback_rejected",
+            Self::PolicyCacheWriteFailed => "policy_cache_write_failed",
             Self::UnknownOrRevokedKey => "unknown_or_revoked_key",
             Self::Ipv6Blocked => "ipv6_blocked",
             Self::ExplicitDeny => "explicit_deny",
@@ -322,6 +348,9 @@ impl PolicyDropReason {
             Self::PinnedExitUnavailable => "pinned_exit_unavailable",
             Self::InvalidExitGeo => "invalid_exit_geo",
             Self::FlowRevoked => "flow_revoked",
+            Self::ExitBindingChanged => "exit_binding_changed",
+            Self::UnsupportedRule => "unsupported_rule",
+            Self::AmbiguousRuleConflict => "ambiguous_rule_conflict",
         }
     }
 }
@@ -337,6 +366,7 @@ pub enum RouteDecision {
         public_ip: Ipv4Addr,
         country: String,
         policy_version: u64,
+        grant_generation: u64,
     },
     LocalBridge {
         exit_id: String,
@@ -345,6 +375,7 @@ pub enum RouteDecision {
         public_ip: Ipv4Addr,
         country: String,
         policy_version: u64,
+        grant_generation: u64,
     },
     Drop {
         reason: PolicyDropReason,
@@ -374,73 +405,263 @@ pub struct RouteQuery<'a> {
     pub now_epoch_sec: u64,
 }
 
-/// Stateful flow binding table ensuring active flows never silently switch exit IP,
-/// while revoked keys or newly forbidden exits terminate existing flows immediately.
+/// Factual active flow binding pinning device/key, internal IP, full path, public exit IP,
+/// permission generation, and expiration time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowBinding {
+    pub key_id: String,
+    pub user_id: String,
+    pub client_ip: Ipv4Addr,
+    pub flow: FlowKey,
+    pub bridge_id: String,
+    pub node_id: String,
+    pub exit_id: String,
+    pub tunnel_if: String,
+    pub public_ip: Ipv4Addr,
+    pub country: String,
+    pub policy_version: u64,
+    pub grant_generation: u64,
+    pub expires_at: u64,
+}
+
+/// Authorization token attached to a packet waiting inside a managed TX scheduler queue
+/// or verified on the exit node before releasing traffic to the external network.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPacketGrant {
+    pub key_id: String,
+    pub user_id: String,
+    pub client_ip: Ipv4Addr,
+    pub bridge_id: String,
+    pub node_id: String,
+    pub exit_id: String,
+    pub tunnel_if: String,
+    pub public_ip: Ipv4Addr,
+    pub country: String,
+    pub grant_generation: u64,
+    pub expires_at: u64,
+}
+
+impl From<&FlowBinding> for QueuedPacketGrant {
+    fn from(b: &FlowBinding) -> Self {
+        Self {
+            key_id: b.key_id.clone(),
+            user_id: b.user_id.clone(),
+            client_ip: b.client_ip,
+            bridge_id: b.bridge_id.clone(),
+            node_id: b.node_id.clone(),
+            exit_id: b.exit_id.clone(),
+            tunnel_if: b.tunnel_if.clone(),
+            public_ip: b.public_ip,
+            country: b.country.clone(),
+            grant_generation: b.grant_generation,
+            expires_at: b.expires_at,
+        }
+    }
+}
+
+/// Managed scheduler queue that re-verifies every queued packet's grant right before dequeue,
+/// dropping revoked, expired, or IP-drifted packets without affecting other valid users.
+#[derive(Debug)]
+pub struct GrantQueueGate<T> {
+    queue: VecDeque<(QueuedPacketGrant, T)>,
+    dropped_on_dequeue: u64,
+}
+
+impl<T> Default for GrantQueueGate<T> {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            dropped_on_dequeue: 0,
+        }
+    }
+}
+
+impl<T> GrantQueueGate<T> {
+    pub fn enqueue(&mut self, grant: QueuedPacketGrant, item: T) {
+        self.queue.push_back((grant, item));
+    }
+
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    pub fn dropped_on_dequeue(&self) -> u64 {
+        self.dropped_on_dequeue
+    }
+
+    /// Dequeues the next packet whose grant is STILL valid under `snapshot` at `now_epoch_sec`.
+    /// Any revoked, expired, or IP-changed entries ahead of it are dropped immediately.
+    pub fn dequeue_valid(
+        &mut self,
+        snapshot: &RoutingPolicySnapshot,
+        now_epoch_sec: u64,
+    ) -> Option<(QueuedPacketGrant, T)> {
+        while let Some((grant, item)) = self.queue.pop_front() {
+            if snapshot.verify_queued_grant(&grant, now_epoch_sec).is_ok() {
+                return Some((grant, item));
+            }
+            self.dropped_on_dequeue += 1;
+        }
+        None
+    }
+
+    /// Actively purges all currently queued packets whose grants are no longer valid.
+    pub fn purge_invalid(&mut self, snapshot: &RoutingPolicySnapshot, now_epoch_sec: u64) -> usize {
+        let before = self.queue.len();
+        self.queue
+            .retain(|(grant, _)| snapshot.verify_queued_grant(grant, now_epoch_sec).is_ok());
+        let removed = before - self.queue.len();
+        self.dropped_on_dequeue += removed as u64;
+        removed
+    }
+}
+
+/// Stateful flow binding table ensuring active flows preserve their factual exit IP across
+/// preference updates (`policy_version` bump), while revocations (`grant_generation` bump),
+/// inventory IP changes (`ExitBindingChanged`), internal IP owner changes, explicit denies,
+/// or TTL expiration terminate existing flows immediately.
 #[derive(Default, Debug)]
 pub struct FlowBindingTable {
-    bindings: HashMap<FlowKey, (String, u64)>, // flow -> (exit_id, policy_version)
+    bindings: HashMap<FlowKey, FlowBinding>,
 }
 
 impl FlowBindingTable {
+    pub fn get(&self, flow: &FlowKey) -> Option<&FlowBinding> {
+        self.bindings.get(flow)
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.bindings.len()
+    }
+
     pub fn resolve_sticky(
         &mut self,
         snapshot: &RoutingPolicySnapshot,
         flow: FlowKey,
         query: &RouteQuery<'_>,
     ) -> RouteDecision {
-        if let Some((pinned_exit_id, _ver)) = self.bindings.get(&flow).cloned() {
-            // Re-validate active flow against current snapshot: key must remain active,
-            // policy must not be expired, and the previously bound exit must still be permitted
-            // and healthy. If revoked or denied -> terminate immediately.
-            if query.now_epoch_sec > snapshot.expires_at {
+        if let Some(binding) = self.bindings.get(&flow).cloned() {
+            let grant = QueuedPacketGrant::from(&binding);
+            if let Err(reason) = snapshot.verify_queued_grant(&grant, query.now_epoch_sec) {
                 self.bindings.remove(&flow);
                 return RouteDecision::Drop {
-                    reason: PolicyDropReason::PolicyExpired,
+                    reason,
                     policy_version: snapshot.version,
                 };
             }
-            let Some(key) = snapshot.keys.get(query.key_id) else {
-                self.bindings.remove(&flow);
-                return RouteDecision::Drop {
-                    reason: PolicyDropReason::UnknownOrRevokedKey,
-                    policy_version: snapshot.version,
-                };
-            };
-            if key.revoked {
+            if query.key_id != binding.key_id {
                 self.bindings.remove(&flow);
                 return RouteDecision::Drop {
                     reason: PolicyDropReason::FlowRevoked,
                     policy_version: snapshot.version,
                 };
             }
-            let perms = snapshot.effective_permissions(key);
-            if let Some(ep) = snapshot.exits.get(&pinned_exit_id)
-                && ep.is_eligible_for_strict_routing()
-                && perms.permits_exit(ep)
-            {
-                return endpoint_to_decision(ep, snapshot.version);
+            if query.is_ipv6 {
+                let perms = snapshot.effective_permissions(&snapshot.keys[&binding.key_id]);
+                if !perms.ipv6_allowed {
+                    self.bindings.remove(&flow);
+                    return RouteDecision::Drop {
+                        reason: PolicyDropReason::Ipv6Blocked,
+                        policy_version: snapshot.version,
+                    };
+                }
             }
-            self.bindings.remove(&flow);
-            return RouteDecision::Drop {
-                reason: PolicyDropReason::FlowRevoked,
-                policy_version: snapshot.version,
-            };
+            // An explicit destination-level DROP rule terminates existing flows immediately.
+            if snapshot.matches_explicit_drop(query) {
+                self.bindings.remove(&flow);
+                return RouteDecision::Drop {
+                    reason: PolicyDropReason::ExplicitDeny,
+                    policy_version: snapshot.version,
+                };
+            }
+
+            let ep = &snapshot.exits[&binding.exit_id];
+            // Refresh expiration from the newly validated snapshot while keeping original
+            // factual exit binding and grant generation intact.
+            if let Some(slot) = self.bindings.get_mut(&flow) {
+                slot.policy_version = snapshot.version;
+                slot.expires_at = snapshot.expires_at;
+            }
+            return endpoint_to_decision(ep, snapshot.version, binding.grant_generation);
         }
 
         let decision = snapshot.resolve(query);
-        match &decision {
-            RouteDecision::ForwardL3 { exit_id, .. }
-            | RouteDecision::LocalBridge { exit_id, .. } => {
-                self.bindings
-                    .insert(flow, (exit_id.clone(), snapshot.version));
+        if let Some(key) = snapshot.keys.get(query.key_id) {
+            match &decision {
+                RouteDecision::ForwardL3 {
+                    exit_id,
+                    node_id,
+                    bridge_id,
+                    tunnel_if,
+                    public_ip,
+                    country,
+                    policy_version,
+                    grant_generation,
+                } => {
+                    self.bindings.insert(
+                        flow,
+                        FlowBinding {
+                            key_id: key.key_id.clone(),
+                            user_id: key.user_id.clone(),
+                            client_ip: key.client_ip,
+                            flow,
+                            bridge_id: bridge_id.clone(),
+                            node_id: node_id.clone(),
+                            exit_id: exit_id.clone(),
+                            tunnel_if: tunnel_if.clone(),
+                            public_ip: *public_ip,
+                            country: country.clone(),
+                            policy_version: *policy_version,
+                            grant_generation: *grant_generation,
+                            expires_at: snapshot.expires_at,
+                        },
+                    );
+                }
+                RouteDecision::LocalBridge {
+                    exit_id,
+                    bridge_id,
+                    tunnel_if,
+                    public_ip,
+                    country,
+                    policy_version,
+                    grant_generation,
+                } => {
+                    let node_id = snapshot
+                        .exits
+                        .get(exit_id)
+                        .map(|e| e.node_id.clone())
+                        .unwrap_or_else(|| bridge_id.clone());
+                    self.bindings.insert(
+                        flow,
+                        FlowBinding {
+                            key_id: key.key_id.clone(),
+                            user_id: key.user_id.clone(),
+                            client_ip: key.client_ip,
+                            flow,
+                            bridge_id: bridge_id.clone(),
+                            node_id,
+                            exit_id: exit_id.clone(),
+                            tunnel_if: tunnel_if.clone(),
+                            public_ip: *public_ip,
+                            country: country.clone(),
+                            policy_version: *policy_version,
+                            grant_generation: *grant_generation,
+                            expires_at: snapshot.expires_at,
+                        },
+                    );
+                }
+                RouteDecision::Drop { .. } => {}
             }
-            RouteDecision::Drop { .. } => {}
         }
         decision
     }
 }
 
-fn endpoint_to_decision(ep: &ExitEndpoint, version: u64) -> RouteDecision {
+fn endpoint_to_decision(ep: &ExitEndpoint, version: u64, grant_generation: u64) -> RouteDecision {
     if ep.is_local_bridge {
         RouteDecision::LocalBridge {
             exit_id: ep.exit_id.clone(),
@@ -449,6 +670,7 @@ fn endpoint_to_decision(ep: &ExitEndpoint, version: u64) -> RouteDecision {
             public_ip: ep.public_ip,
             country: ep.country.clone(),
             policy_version: version,
+            grant_generation,
         }
     } else {
         RouteDecision::ForwardL3 {
@@ -459,11 +681,174 @@ fn endpoint_to_decision(ep: &ExitEndpoint, version: u64) -> RouteDecision {
             public_ip: ep.public_ip,
             country: ep.country.clone(),
             policy_version: version,
+            grant_generation,
         }
     }
 }
 
 impl RoutingPolicySnapshot {
+    /// Computes the effective grant generation for a `(key, exit)` pair.
+    pub fn effective_grant_generation(&self, key: &ClientKey, ep: &ExitEndpoint) -> u64 {
+        self.min_grant_generation
+            .max(key.grant_generation)
+            .max(ep.grant_generation)
+    }
+
+    /// Resolves destination country from explicit query metadata or loaded `geo_cidrs`
+    /// (longest-prefix match across all destination-country CIDR prefixes).
+    pub fn resolve_dst_country<'a>(&'a self, query: &'a RouteQuery<'a>) -> Option<&'a str> {
+        if let Some(cc) = query.dst_country {
+            return Some(cc);
+        }
+        let ip = query.dst_ip?;
+        let mut best: Option<(u8, &'a str)> = None;
+        for (cc, cidrs) in &self.geo_cidrs {
+            for c in cidrs {
+                if c.contains(ip) && best.is_none_or(|(best_len, _)| c.prefix_len() > best_len) {
+                    best = Some((c.prefix_len(), cc.as_str()));
+                }
+            }
+        }
+        best.map(|(_, cc)| cc)
+    }
+
+    /// Validates a snapshot before publishing or applying to kernel routing/nftables.
+    /// Rejects unsupported destination-country rules, duplicate active internal client IPs,
+    /// invalid TTL windows, and ambiguous equal-specificity non-Drop conflicts.
+    pub fn validate_for_publish(&self) -> Result<(), (PolicyDropReason, String)> {
+        if self.expires_at < self.issued_at {
+            return Err((
+                PolicyDropReason::PolicyCorrupt,
+                format!(
+                    "expires_at ({}) < issued_at ({})",
+                    self.expires_at, self.issued_at
+                ),
+            ));
+        }
+
+        // Enforce unique client_ip ownership across active keys.
+        let mut ip_owners: HashMap<Ipv4Addr, &str> = HashMap::new();
+        for key in self.keys.values() {
+            if key.revoked {
+                continue;
+            }
+            if let Some(prev) = ip_owners.insert(key.client_ip, key.key_id.as_str()) {
+                return Err((
+                    PolicyDropReason::PolicyCorrupt,
+                    format!(
+                        "duplicate active client_ip {} owned by '{}' and '{}'",
+                        key.client_ip, prev, key.key_id
+                    ),
+                ));
+            }
+        }
+
+        // Every DestCountry(cc) rule MUST have destination-country CIDR prefixes loaded in geo_cidrs.
+        for rule in &self.rules {
+            if let DestMatcher::DestCountry(ref cc) = rule.matcher
+                && self.geo_cidrs.get(cc).is_none_or(|v| v.is_empty())
+            {
+                return Err((
+                    PolicyDropReason::UnsupportedRule,
+                    format!(
+                        "destination country rule 'country:{cc}' has no geo_cidr prefixes in snapshot"
+                    ),
+                ));
+            }
+        }
+
+        // Detect ambiguous conflicting non-Drop rules with identical scope and matcher.
+        for (idx, a) in self.rules.iter().enumerate() {
+            if matches!(a.action, RouteAction::Drop) {
+                continue;
+            }
+            for b in &self.rules[idx + 1..] {
+                if matches!(b.action, RouteAction::Drop) {
+                    continue;
+                }
+                if a.key_id == b.key_id
+                    && a.user_id == b.user_id
+                    && a.matcher == b.matcher
+                    && a.action != b.action
+                {
+                    return Err((
+                        PolicyDropReason::AmbiguousRuleConflict,
+                        format!(
+                            "conflicting non-Drop rules at equal specificity for matcher {:?}: {:?} vs {:?}",
+                            a.matcher, a.action, b.action
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Independent Check #1 (before dequeueing from the last managed queue):
+    /// Verifies that a queued packet's grant has not expired, its key/owner/generation have not
+    /// been revoked or reassigned, and its factual exit IP/path have not drifted in inventory.
+    pub fn verify_queued_grant(
+        &self,
+        grant: &QueuedPacketGrant,
+        now_epoch_sec: u64,
+    ) -> Result<(), PolicyDropReason> {
+        if now_epoch_sec > grant.expires_at || now_epoch_sec > self.expires_at {
+            return Err(PolicyDropReason::PolicyExpired);
+        }
+        if self.min_grant_generation > grant.grant_generation {
+            return Err(PolicyDropReason::FlowRevoked);
+        }
+        let Some(key) = self.keys.get(&grant.key_id) else {
+            return Err(PolicyDropReason::UnknownOrRevokedKey);
+        };
+        if key.revoked
+            || key.user_id != grant.user_id
+            || key.client_ip != grant.client_ip
+            || key.grant_generation > grant.grant_generation
+        {
+            return Err(PolicyDropReason::FlowRevoked);
+        }
+        let Some(ep) = self.exits.get(&grant.exit_id) else {
+            return Err(PolicyDropReason::PinnedExitUnavailable);
+        };
+        if ep.public_ip != grant.public_ip
+            || ep.node_id != grant.node_id
+            || ep.bridge_id != grant.bridge_id
+            || ep.country != grant.country
+            || ep.tunnel_if != grant.tunnel_if
+        {
+            return Err(PolicyDropReason::ExitBindingChanged);
+        }
+        if ep.grant_generation > grant.grant_generation {
+            return Err(PolicyDropReason::FlowRevoked);
+        }
+        if !ep.is_eligible_for_strict_routing() {
+            return Err(PolicyDropReason::PinnedExitUnavailable);
+        }
+        let perms = self.effective_permissions(key);
+        if !perms.permits_exit(ep) {
+            return Err(PolicyDropReason::FlowRevoked);
+        }
+        Ok(())
+    }
+
+    /// Independent Check #2 (on exit node right before releasing packet to external network):
+    /// Verifies the queued grant AND asserts that the node's actual SNAT/egress IP matches
+    /// the pinned `grant.public_ip` exactly.
+    pub fn verify_egress_release(
+        &self,
+        grant: &QueuedPacketGrant,
+        actual_egress_ip: Ipv4Addr,
+        now_epoch_sec: u64,
+    ) -> Result<(), PolicyDropReason> {
+        self.verify_queued_grant(grant, now_epoch_sec)?;
+        if actual_egress_ip != grant.public_ip {
+            return Err(PolicyDropReason::ExitBindingChanged);
+        }
+        Ok(())
+    }
+
     /// Groups all exits in the inventory as `country -> node_id -> Vec<&ExitEndpoint>`.
     pub fn grouped_by_country(&self) -> BTreeMap<String, BTreeMap<String, Vec<&ExitEndpoint>>> {
         let mut grouped: BTreeMap<String, BTreeMap<String, Vec<&ExitEndpoint>>> = BTreeMap::new();
@@ -478,7 +863,7 @@ impl RoutingPolicySnapshot {
         grouped
     }
 
-    /// Computes effective permissions for `key` by intersecting global, group, user, and key
+    /// Computes effective hard permissions for `key` by intersecting global, group, user, and key
     /// allow lists and subtracting all deny rules.
     pub fn effective_permissions(&self, key: &ClientKey) -> EffectivePermissions {
         let mut scopes: Vec<&ScopePolicy> = vec![&self.global_scope];
@@ -496,33 +881,13 @@ impl RoutingPolicySnapshot {
         EffectivePermissions::compute(scopes)
     }
 
-    /// Evaluates the personal route for `query`. Fail-closed on every error/missing/outage case.
-    pub fn resolve(&self, query: &RouteQuery<'_>) -> RouteDecision {
-        let drop_with = |reason: PolicyDropReason| RouteDecision::Drop {
-            reason,
-            policy_version: self.version,
-        };
-
-        if query.now_epoch_sec > self.expires_at {
-            return drop_with(PolicyDropReason::PolicyExpired);
-        }
-        let Some(key) = self.keys.get(query.key_id) else {
-            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
-        };
-        if key.revoked {
-            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
-        }
-
-        let perms = self.effective_permissions(key);
-        if query.is_ipv6 && !perms.ipv6_allowed {
-            return drop_with(PolicyDropReason::Ipv6Blocked);
-        }
-
+    fn collect_matching_rules<'a>(
+        &'a self,
+        key: &ClientKey,
+        query: &'a RouteQuery<'a>,
+    ) -> Vec<((u16, u8, u8), &'a PersonalRule)> {
         let is_dns = query.dport == 53 && matches!(query.proto, 6 | 17);
-
-        // Collect all rules matching this key/user and destination.
-        // Priority rank: (matcher_specificity, is_key_level, is_deny)
-        // Within equal matcher specificity, explicit Drop ALWAYS beats any allow/pin rule.
+        let eff_dst_country = self.resolve_dst_country(query);
         let mut matched: Vec<((u16, u8, u8), &PersonalRule)> = Vec::new();
         for rule in &self.rules {
             let scope_pri = match (&rule.key_id, &rule.user_id) {
@@ -550,11 +915,11 @@ impl RoutingPolicySnapshot {
                     Some(ip) if c.contains(ip) => Some(300 + u16::from(c.prefix_len())),
                     _ => None,
                 },
-                DestMatcher::DestCountry(cc) => match query.dst_country {
+                DestMatcher::DestCountry(cc) => match eff_dst_country {
                     Some(qcc) if qcc.eq_ignore_ascii_case(cc) => Some(200),
                     _ => None,
                 },
-                DestMatcher::UnknownGeo => match query.dst_country {
+                DestMatcher::UnknownGeo => match eff_dst_country {
                     None => Some(150),
                     Some(c) if c.eq_ignore_ascii_case("UNKNOWN") => Some(150),
                     _ => None,
@@ -564,19 +929,55 @@ impl RoutingPolicySnapshot {
 
             if let Some(s) = spec {
                 let is_deny = u8::from(matches!(rule.action, RouteAction::Drop));
-                // Check explicit deny rules first at the same or higher specificity:
-                // Key-level deny and user-level deny both override allow at the same matcher rank.
                 matched.push(((s, is_deny, scope_pri), rule));
             }
         }
+        matched
+    }
 
+    /// Returns `true` if the highest-specificity matching rule for `query` is an explicit `Drop`.
+    pub fn matches_explicit_drop(&self, query: &RouteQuery<'_>) -> bool {
+        let Some(key) = self.keys.get(query.key_id) else {
+            return true;
+        };
+        let mut matched = self.collect_matching_rules(key, query);
+        if matched.is_empty() {
+            return false;
+        }
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let top_spec = matched[0].0.0;
+        matched
+            .iter()
+            .any(|((s, _, _), r)| *s == top_spec && matches!(r.action, RouteAction::Drop))
+    }
+
+    /// Evaluates the personal route for `query`. Fail-closed on every error/missing/outage/conflict case.
+    pub fn resolve(&self, query: &RouteQuery<'_>) -> RouteDecision {
+        let drop_with = |reason: PolicyDropReason| RouteDecision::Drop {
+            reason,
+            policy_version: self.version,
+        };
+
+        if query.now_epoch_sec > self.expires_at {
+            return drop_with(PolicyDropReason::PolicyExpired);
+        }
+        let Some(key) = self.keys.get(query.key_id) else {
+            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
+        };
+        if key.revoked {
+            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
+        }
+
+        let perms = self.effective_permissions(key);
+        if query.is_ipv6 && !perms.ipv6_allowed {
+            return drop_with(PolicyDropReason::Ipv6Blocked);
+        }
+
+        let mut matched = self.collect_matching_rules(key, query);
         if matched.is_empty() {
             return drop_with(PolicyDropReason::NoMatchingRule);
         }
 
-        // First check if ANY matching rule of equal or higher matcher specificity is an explicit Drop.
-        // In particular, any exact CIDR/DNS deny overrides a less-specific allow, AND any deny at
-        // the same specificity overrides allow regardless of user vs key level.
         matched.sort_by_key(|a| std::cmp::Reverse(a.0));
         let top_spec = matched[0].0.0;
         if matched
@@ -586,21 +987,40 @@ impl RoutingPolicySnapshot {
             return drop_with(PolicyDropReason::ExplicitDeny);
         }
 
-        // Now pick highest (spec, scope_pri) rule.
-        let chosen = matched
+        let top_scope_pri = matched
             .iter()
             .filter(|((s, _, _), _)| *s == top_spec)
-            .max_by_key(|((_, _, sp), _)| *sp)
-            .map(|(_, r)| *r)
+            .map(|((_, _, sp), _)| *sp)
+            .max()
             .unwrap();
+        let winners: Vec<&PersonalRule> = matched
+            .iter()
+            .filter(|((s, _, sp), _)| *s == top_spec && *sp == top_scope_pri)
+            .map(|(_, r)| *r)
+            .collect();
 
-        self.apply_action(&chosen.action, &perms)
+        // Equal specificity + equal scope with conflicting non-Drop actions MUST NOT depend on
+        // rule order; fail closed deterministically.
+        let first_action = &winners[0].action;
+        if winners.iter().any(|r| &r.action != first_action) {
+            return drop_with(PolicyDropReason::AmbiguousRuleConflict);
+        }
+
+        self.apply_action(key, first_action, &perms)
     }
 
-    fn apply_action(&self, action: &RouteAction, perms: &EffectivePermissions) -> RouteDecision {
+    fn apply_action(
+        &self,
+        key: &ClientKey,
+        action: &RouteAction,
+        perms: &EffectivePermissions,
+    ) -> RouteDecision {
         let drop_with = |reason: PolicyDropReason| RouteDecision::Drop {
             reason,
             policy_version: self.version,
+        };
+        let decide = |ep: &ExitEndpoint| {
+            endpoint_to_decision(ep, self.version, self.effective_grant_generation(key, ep))
         };
 
         match action {
@@ -625,7 +1045,7 @@ impl RoutingPolicySnapshot {
                 if ep.status != ExitStatus::Healthy {
                     return drop_with(PolicyDropReason::PinnedExitUnavailable);
                 }
-                endpoint_to_decision(ep, self.version)
+                decide(ep)
             }
             RouteAction::PinExitIp { exit_id } => {
                 let Some(ep) = self.exits.get(exit_id) else {
@@ -643,7 +1063,7 @@ impl RoutingPolicySnapshot {
                 if ep.status != ExitStatus::Healthy {
                     return drop_with(PolicyDropReason::PinnedExitUnavailable);
                 }
-                endpoint_to_decision(ep, self.version)
+                decide(ep)
             }
             RouteAction::PinNode { node_id } => {
                 let candidates: Vec<&ExitEndpoint> = self
@@ -665,7 +1085,7 @@ impl RoutingPolicySnapshot {
                     .into_iter()
                     .find(|ep| ep.is_eligible_for_strict_routing())
                 {
-                    Some(ep) => endpoint_to_decision(ep, self.version),
+                    Some(ep) => decide(ep),
                     None => drop_with(PolicyDropReason::PinnedExitUnavailable),
                 }
             }
@@ -687,7 +1107,7 @@ impl RoutingPolicySnapshot {
                     .into_iter()
                     .find(|ep| ep.is_eligible_for_strict_routing())
                 {
-                    Some(ep) => endpoint_to_decision(ep, self.version),
+                    Some(ep) => decide(ep),
                     None => drop_with(PolicyDropReason::PinnedExitUnavailable),
                 }
             }
@@ -716,7 +1136,7 @@ impl RoutingPolicySnapshot {
                             .into_iter()
                             .find(|ep| ep.is_eligible_for_strict_routing())
                         {
-                            return endpoint_to_decision(ep, self.version);
+                            return decide(ep);
                         }
                     }
                 }
@@ -739,7 +1159,7 @@ impl RoutingPolicySnapshot {
                 if ep.status != ExitStatus::Healthy {
                     return drop_with(PolicyDropReason::PinnedExitUnavailable);
                 }
-                endpoint_to_decision(ep, self.version)
+                decide(ep)
             }
         }
     }
@@ -748,9 +1168,11 @@ impl RoutingPolicySnapshot {
     /// Any malformed line aborts parsing so a corrupt policy is never partially applied.
     pub fn parse_str(input: &str) -> io::Result<Self> {
         let mut version: Option<u64> = None;
+        let mut min_grant_generation: u64 = 1;
         let mut issued_at: Option<u64> = None;
         let mut expires_at: Option<u64> = None;
         let mut exits = BTreeMap::new();
+        let mut geo_cidrs: BTreeMap<String, Vec<Ipv4Cidr>> = BTreeMap::new();
         let mut global_scope = ScopePolicy::default();
         let mut group_scopes: BTreeMap<String, ScopePolicy> = BTreeMap::new();
         let mut user_scopes: BTreeMap<String, ScopePolicy> = BTreeMap::new();
@@ -780,6 +1202,13 @@ impl RoutingPolicySnapshot {
                             .parse()
                             .map_err(|_| err("invalid version"))?,
                     );
+                    if let Some(mg) = m.get("min_grant_gen") {
+                        min_grant_generation =
+                            mg.parse().map_err(|_| err("invalid min_grant_gen"))?;
+                        if min_grant_generation == 0 {
+                            return Err(err("min_grant_gen must be >= 1"));
+                        }
+                    }
                     issued_at = Some(
                         m.get("issued_at")
                             .ok_or_else(|| err("meta missing issued_at"))?
@@ -792,6 +1221,18 @@ impl RoutingPolicySnapshot {
                             .parse()
                             .map_err(|_| err("invalid expires_at"))?,
                     );
+                }
+                "geo_cidr" => {
+                    let cc = m
+                        .get("country")
+                        .ok_or_else(|| err("geo_cidr missing country"))?
+                        .to_ascii_uppercase();
+                    let cidr_str = *m.get("cidr").ok_or_else(|| err("geo_cidr missing cidr"))?;
+                    let cidr = Ipv4Cidr::parse(cidr_str)?;
+                    let entry = geo_cidrs.entry(cc).or_default();
+                    if !entry.contains(&cidr) {
+                        entry.push(cidr);
+                    }
                 }
                 "exit" => {
                     let id = m
@@ -834,6 +1275,17 @@ impl RoutingPolicySnapshot {
                         other => return Err(err(&format!("invalid exit status '{other}'"))),
                     };
                     let is_local_bridge = m.get("local").copied() == Some("true");
+                    let grant_generation: u64 = match m.get("grant_gen") {
+                        Some(v) => {
+                            let parsed: u64 =
+                                v.parse().map_err(|_| err("invalid exit grant_gen"))?;
+                            if parsed == 0 {
+                                return Err(err("exit grant_gen must be >= 1"));
+                            }
+                            parsed
+                        }
+                        None => 1,
+                    };
                     exits.insert(
                         id.clone(),
                         ExitEndpoint {
@@ -847,6 +1299,7 @@ impl RoutingPolicySnapshot {
                             geo_status,
                             status,
                             is_local_bridge,
+                            grant_generation,
                         },
                     );
                 }
@@ -933,6 +1386,17 @@ impl RoutingPolicySnapshot {
                         .parse()
                         .map_err(|_| err("invalid client_ip"))?;
                     let revoked = m.get("revoked").copied() == Some("true");
+                    let grant_generation: u64 = match m.get("grant_gen") {
+                        Some(v) => {
+                            let parsed: u64 =
+                                v.parse().map_err(|_| err("invalid key grant_gen"))?;
+                            if parsed == 0 {
+                                return Err(err("key grant_gen must be >= 1"));
+                            }
+                            parsed
+                        }
+                        None => 1,
+                    };
                     keys.insert(
                         key_id.clone(),
                         ClientKey {
@@ -941,6 +1405,7 @@ impl RoutingPolicySnapshot {
                             groups,
                             client_ip,
                             revoked,
+                            grant_generation,
                         },
                     );
                 }
@@ -1023,9 +1488,11 @@ impl RoutingPolicySnapshot {
             version: version.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "policy missing meta version")
             })?,
+            min_grant_generation,
             issued_at: issued_at.unwrap_or(0),
             expires_at: expires_at.unwrap_or(0),
             exits,
+            geo_cidrs,
             global_scope,
             group_scopes,
             user_scopes,
@@ -1050,44 +1517,270 @@ fn parse_kv<'a>(tokens: &[&'a str], line_no: usize) -> io::Result<BTreeMap<&'a s
     Ok(m)
 }
 
-/// Loads policy snapshot from `primary_path` (control plane) with automatic atomic caching to
-/// `cache_path` and fail-closed fallback to the last valid cached policy when the panel is
-/// unreachable. Expired or corrupt policies always fail closed (`PolicyExpired`/`PolicyUnavailable`).
+/// Persistent anti-rollback watermark stored alongside the offline policy cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CacheWatermark {
+    max_version: u64,
+    max_min_grant_gen: u64,
+}
+
+fn watermark_path(cache_path: &Path) -> PathBuf {
+    let mut s = cache_path.as_os_str().to_os_string();
+    s.push(".state");
+    PathBuf::from(s)
+}
+
+fn read_watermark(cache_path: &Path) -> CacheWatermark {
+    let p = watermark_path(cache_path);
+    let Ok(text) = fs::read_to_string(p) else {
+        return CacheWatermark::default();
+    };
+    let mut wm = CacheWatermark::default();
+    for line in text.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            match k {
+                "max_version" => {
+                    if let Ok(n) = v.parse() {
+                        wm.max_version = n;
+                    }
+                }
+                "max_min_grant_gen" => {
+                    if let Ok(n) = v.parse() {
+                        wm.max_min_grant_gen = n;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    wm
+}
+
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_os);
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Detailed source/fallback classification returned by [`load_policy_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyLoadSource {
+    Primary,
+    CacheFallbackPanelUnavailable,
+    CacheFallbackCorruptPrimary,
+    CacheFallbackRollbackRejected,
+}
+
+impl PolicyLoadSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::CacheFallbackPanelUnavailable => "cache_panel_unavailable",
+            Self::CacheFallbackCorruptPrimary => "cache_corrupt_primary",
+            Self::CacheFallbackRollbackRejected => "cache_rollback_rejected",
+        }
+    }
+}
+
+/// Detailed result of loading, validating, anti-rollback checking, and caching a policy snapshot.
+#[derive(Clone, Debug)]
+pub struct PolicyLoadReport {
+    pub snapshot: RoutingPolicySnapshot,
+    pub source: PolicyLoadSource,
+    pub primary_warning: Option<String>,
+    pub cache_write_error: Option<String>,
+}
+
+/// Detailed failure classification when no valid policy can be applied (always fail-closed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyLoadFailure {
+    pub reason: PolicyDropReason,
+    pub detail: String,
+}
+
+/// Loads, validates, anti-rollback checks, and atomically caches a policy snapshot.
+/// Distinguishes panel unavailability, corrupt primary file, stale rollback version, cache write
+/// error, validation error, and natural TTL expiry. Expired or revoked grants are NEVER
+/// resurrected after a restart or delayed panel message.
+pub fn load_policy_checked(
+    primary_path: Option<&Path>,
+    cache_path: Option<&Path>,
+    now_epoch_sec: u64,
+) -> Result<PolicyLoadReport, PolicyLoadFailure> {
+    let wm = cache_path.map(read_watermark).unwrap_or_default();
+    let mut primary_warning: Option<String> = None;
+    let mut fallback_source = PolicyLoadSource::CacheFallbackPanelUnavailable;
+
+    if let Some(primary) = primary_path {
+        match fs::read_to_string(primary) {
+            Ok(text) => match RoutingPolicySnapshot::parse_str(&text) {
+                Ok(snap) => {
+                    if let Err((reason, msg)) = snap.validate_for_publish() {
+                        primary_warning = Some(format!("primary validation failed: {msg}"));
+                        fallback_source = PolicyLoadSource::CacheFallbackCorruptPrimary;
+                        if cache_path.is_none() {
+                            return Err(PolicyLoadFailure {
+                                reason,
+                                detail: msg,
+                            });
+                        }
+                    } else if snap.version < wm.max_version
+                        || snap.min_grant_generation < wm.max_min_grant_gen
+                    {
+                        let msg = format!(
+                            "rejected stale snapshot version={} (min_grant_gen={}) < watermark version={} (min_grant_gen={})",
+                            snap.version,
+                            snap.min_grant_generation,
+                            wm.max_version,
+                            wm.max_min_grant_gen
+                        );
+                        primary_warning = Some(msg.clone());
+                        fallback_source = PolicyLoadSource::CacheFallbackRollbackRejected;
+                        if cache_path.is_none() {
+                            return Err(PolicyLoadFailure {
+                                reason: PolicyDropReason::PolicyRollbackRejected,
+                                detail: msg,
+                            });
+                        }
+                    } else if now_epoch_sec > snap.expires_at {
+                        return Err(PolicyLoadFailure {
+                            reason: PolicyDropReason::PolicyExpired,
+                            detail: format!(
+                                "primary policy version {} expired at {} (now={})",
+                                snap.version, snap.expires_at, now_epoch_sec
+                            ),
+                        });
+                    } else {
+                        let mut cache_write_error = None;
+                        if let Some(cache) = cache_path {
+                            let new_wm = CacheWatermark {
+                                max_version: wm.max_version.max(snap.version),
+                                max_min_grant_gen: wm
+                                    .max_min_grant_gen
+                                    .max(snap.min_grant_generation),
+                            };
+                            let wm_text = format!(
+                                "max_version={}\nmax_min_grant_gen={}\n",
+                                new_wm.max_version, new_wm.max_min_grant_gen
+                            );
+                            if let Err(e) = write_atomic(cache, &text) {
+                                cache_write_error = Some(format!("cache write failed: {e}"));
+                            } else if let Err(e) = write_atomic(&watermark_path(cache), &wm_text) {
+                                cache_write_error = Some(format!("watermark write failed: {e}"));
+                            }
+                        }
+                        return Ok(PolicyLoadReport {
+                            snapshot: snap,
+                            source: PolicyLoadSource::Primary,
+                            primary_warning: None,
+                            cache_write_error,
+                        });
+                    }
+                }
+                Err(e) => {
+                    primary_warning = Some(format!("corrupt primary policy: {e}"));
+                    fallback_source = PolicyLoadSource::CacheFallbackCorruptPrimary;
+                    if cache_path.is_none() {
+                        return Err(PolicyLoadFailure {
+                            reason: PolicyDropReason::PolicyCorrupt,
+                            detail: e.to_string(),
+                        });
+                    }
+                }
+            },
+            Err(e) => {
+                primary_warning = Some(format!("panel primary unavailable: {e}"));
+                fallback_source = PolicyLoadSource::CacheFallbackPanelUnavailable;
+            }
+        }
+    }
+
+    if let Some(cache) = cache_path
+        && let Ok(text) = fs::read_to_string(cache)
+    {
+        match RoutingPolicySnapshot::parse_str(&text) {
+            Ok(snap) => {
+                if let Err((reason, msg)) = snap.validate_for_publish() {
+                    return Err(PolicyLoadFailure {
+                        reason,
+                        detail: format!("cached policy invalid: {msg}"),
+                    });
+                }
+                if snap.version < wm.max_version || snap.min_grant_generation < wm.max_min_grant_gen
+                {
+                    return Err(PolicyLoadFailure {
+                        reason: PolicyDropReason::PolicyRollbackRejected,
+                        detail: format!(
+                            "cached policy version={} behind watermark version={}",
+                            snap.version, wm.max_version
+                        ),
+                    });
+                }
+                if now_epoch_sec <= snap.expires_at {
+                    return Ok(PolicyLoadReport {
+                        snapshot: snap,
+                        source: fallback_source,
+                        primary_warning,
+                        cache_write_error: None,
+                    });
+                }
+                return Err(PolicyLoadFailure {
+                    reason: PolicyDropReason::PolicyExpired,
+                    detail: format!(
+                        "cached policy version {} expired at {} (now={})",
+                        snap.version, snap.expires_at, now_epoch_sec
+                    ),
+                });
+            }
+            Err(e) => {
+                return Err(PolicyLoadFailure {
+                    reason: PolicyDropReason::PolicyCorrupt,
+                    detail: format!("corrupt cached policy: {e}"),
+                });
+            }
+        }
+    }
+
+    if fallback_source == PolicyLoadSource::CacheFallbackRollbackRejected {
+        return Err(PolicyLoadFailure {
+            reason: PolicyDropReason::PolicyRollbackRejected,
+            detail: primary_warning.unwrap_or_else(|| "rollback rejected".to_string()),
+        });
+    }
+    if fallback_source == PolicyLoadSource::CacheFallbackCorruptPrimary {
+        return Err(PolicyLoadFailure {
+            reason: PolicyDropReason::PolicyCorrupt,
+            detail: primary_warning.unwrap_or_else(|| "corrupt primary".to_string()),
+        });
+    }
+
+    Err(PolicyLoadFailure {
+        reason: PolicyDropReason::PolicyUnavailable,
+        detail: primary_warning.unwrap_or_else(|| "no policy primary or cache".to_string()),
+    })
+}
+
+/// Backward-compatible policy loader wrapper returning `(snapshot, source_label)`.
 pub fn load_policy_with_cache(
     primary_path: Option<&Path>,
     cache_path: Option<&Path>,
     now_epoch_sec: u64,
 ) -> Result<(RoutingPolicySnapshot, &'static str), PolicyDropReason> {
-    if let Some(primary) = primary_path
-        && let Ok(text) = fs::read_to_string(primary)
-        && let Ok(snap) = RoutingPolicySnapshot::parse_str(&text)
-    {
-        if now_epoch_sec <= snap.expires_at {
-            if let Some(cache) = cache_path {
-                if let Some(parent) = cache.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let tmp = cache.with_extension("tmp");
-                if fs::write(&tmp, &text).is_ok() {
-                    let _ = fs::rename(&tmp, cache);
-                }
-            }
-            return Ok((snap, "primary"));
-        }
-        return Err(PolicyDropReason::PolicyExpired);
-    }
-
-    if let Some(cache) = cache_path
-        && let Ok(text) = fs::read_to_string(cache)
-        && let Ok(snap) = RoutingPolicySnapshot::parse_str(&text)
-    {
-        if now_epoch_sec <= snap.expires_at {
-            return Ok((snap, "cache"));
-        }
-        return Err(PolicyDropReason::PolicyExpired);
-    }
-
-    Err(PolicyDropReason::PolicyUnavailable)
+    load_policy_checked(primary_path, cache_path, now_epoch_sec)
+        .map(|rep| {
+            let label = match rep.source {
+                PolicyLoadSource::Primary => "primary",
+                _ => "cache",
+            };
+            (rep.snapshot, label)
+        })
+        .map_err(|f| f.reason)
 }
 
 #[cfg(test)]
@@ -1095,7 +1788,11 @@ mod tests {
     use super::*;
 
     const SAMPLE_POLICY: &str = r#"
-meta version=7 issued_at=1000 expires_at=2000
+meta version=7 min_grant_gen=1 issued_at=1000 expires_at=2000
+geo_cidr country=RU cidr=198.18.30.0/24
+geo_cidr country=US cidr=198.18.10.0/24
+geo_cidr country=US cidr=198.18.20.0/24
+geo_cidr country=DE cidr=198.18.40.0/24
 exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
 exit id=nl-1b node=nl-1 bridge=msk-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
 exit id=de-1a node=de-1 bridge=msk-1 if=wl3_de1a ip=198.51.100.21 country=DE geo=verified status=healthy
@@ -1106,16 +1803,17 @@ scope level=global id=* deny_ipv6=true allow_country_failover=false
 scope level=group id=vip allow_countries=NL,DE,RU
 scope level=user id=alice deny_countries=DE
 
-key id=alice-phone user=alice groups=vip client_ip=10.250.1.2
-key id=bob-laptop user=bob groups=vip client_ip=10.250.1.3
+key id=alice-phone user=alice groups=vip client_ip=10.250.1.2 grant_gen=1
+key id=bob-laptop user=bob groups=vip client_ip=10.250.1.3 grant_gen=1
 key id=charlie-revoked user=charlie groups=vip client_ip=10.250.1.4 revoked=true
 
 rule key=alice-phone match=cidr:198.18.10.0/24 action=pin_ip:nl-1a
 rule key=alice-phone match=cidr:198.18.20.0/24 action=pin_ip:nl-1b
-rule key=alice-phone match=cidr:198.18.30.0/24 action=pin_local:ru-local
+rule key=alice-phone match=country:RU action=pin_local:ru-local
 rule key=alice-phone match=cidr:198.18.40.0/24 action=pin_ip:de-1a
 rule key=alice-phone match=dns:198.18.53.53/32 action=pin_ip:nl-1a
 rule key=alice-phone match=dns action=drop
+rule key=alice-phone match=unknown_geo action=drop
 rule key=alice-phone match=default action=pin_country:NL
 
 rule key=bob-laptop match=cidr:198.18.10.0/24 action=pin_ip:de-1a
@@ -1127,6 +1825,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
     #[test]
     fn groups_exits_by_country_and_node() {
         let snap = RoutingPolicySnapshot::parse_str(SAMPLE_POLICY).unwrap();
+        snap.validate_for_publish().unwrap();
         let grouped = snap.grouped_by_country();
         assert_eq!(grouped["NL"]["nl-1"].len(), 2);
         assert_eq!(grouped["DE"]["de-1"].len(), 1);
@@ -1138,11 +1837,10 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
     fn deny_overrides_allow_and_pins_never_failover_silently() {
         let mut snap = RoutingPolicySnapshot::parse_str(SAMPLE_POLICY).unwrap();
 
-        // Alice: site A -> nl-1a (203.0.113.11), site B -> nl-1b (203.0.113.12), RU -> local (192.0.2.10)
         let d_a = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
             dst_ip: Some(Ipv4Addr::new(198, 18, 10, 10)),
-            dst_country: Some("US"),
+            dst_country: None,
             proto: 6,
             dport: 443,
             is_ipv6: false,
@@ -1156,7 +1854,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
         let d_b = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
             dst_ip: Some(Ipv4Addr::new(198, 18, 20, 20)),
-            dst_country: Some("US"),
+            dst_country: None,
             proto: 6,
             dport: 443,
             is_ipv6: false,
@@ -1167,10 +1865,11 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             RouteDecision::ForwardL3 { public_ip, .. } if public_ip == Ipv4Addr::new(203, 0, 113, 12)
         ));
 
+        // Destination country RU resolved directly from geo_cidrs (no dst_country hint needed).
         let d_ru = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
             dst_ip: Some(Ipv4Addr::new(198, 18, 30, 30)),
-            dst_country: Some("RU"),
+            dst_country: None,
             proto: 6,
             dport: 443,
             is_ipv6: false,
@@ -1180,6 +1879,24 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             d_ru,
             RouteDecision::LocalBridge { public_ip, .. } if public_ip == Ipv4Addr::new(192, 0, 2, 10)
         ));
+
+        // Unknown geo destination hits unknown_geo -> DROP
+        let d_unk = snap.resolve(&RouteQuery {
+            key_id: "alice-phone",
+            dst_ip: Some(Ipv4Addr::new(198, 18, 99, 99)),
+            dst_country: None,
+            proto: 6,
+            dport: 443,
+            is_ipv6: false,
+            now_epoch_sec: 1500,
+        });
+        assert_eq!(
+            d_unk,
+            RouteDecision::Drop {
+                reason: PolicyDropReason::ExplicitDeny,
+                policy_version: 7
+            }
+        );
 
         // Deny overrides allow: alice has user-level deny_countries=DE despite group allow_countries=NL,DE,RU.
         let d_de = snap.resolve(&RouteQuery {
@@ -1199,7 +1916,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             }
         );
 
-        // Bob on the exact same site A gets DE (198.51.100.21).
+        // Bob on site A gets DE (198.51.100.21).
         let d_bob = snap.resolve(&RouteQuery {
             key_id: "bob-laptop",
             dst_ip: Some(Ipv4Addr::new(198, 18, 10, 10)),
@@ -1254,10 +1971,9 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
     }
 
     #[test]
-    fn enforces_ipv6_block_dns_rules_revocation_and_offline_cache_ttl() {
+    fn enforces_ipv6_block_dns_rules_revocation_and_anti_rollback_cache() {
         let snap = RoutingPolicySnapshot::parse_str(SAMPLE_POLICY).unwrap();
 
-        // IPv6 blocked by default
         assert_eq!(
             snap.resolve(&RouteQuery {
                 key_id: "alice-phone",
@@ -1274,7 +1990,6 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             }
         );
 
-        // Controlled DNS goes via pinned exit; unauthorized DNS drops
         assert!(matches!(
             snap.resolve(&RouteQuery {
                 key_id: "alice-phone",
@@ -1303,7 +2018,6 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             }
         );
 
-        // Revoked key drops
         assert_eq!(
             snap.resolve(&RouteQuery {
                 key_id: "charlie-revoked",
@@ -1320,33 +2034,56 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             }
         );
 
-        // Offline policy cache preservation while panel unavailable, fail-closed after TTL
-        let dir = std::env::temp_dir().join(format!("wt_policy_test_{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        let dir =
+            std::env::temp_dir().join(format!("wt_policy_test_{}_{}", std::process::id(), 17u32));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
         let primary = dir.join("panel.policy");
         let cache = dir.join("cached.policy");
         fs::write(&primary, SAMPLE_POLICY).unwrap();
 
-        let (loaded, src) = load_policy_with_cache(Some(&primary), Some(&cache), 1500).unwrap();
-        assert_eq!(src, "primary");
-        assert_eq!(loaded.version, 7);
+        let rep = load_policy_checked(Some(&primary), Some(&cache), 1500).unwrap();
+        assert_eq!(rep.source, PolicyLoadSource::Primary);
+        assert_eq!(rep.snapshot.version, 7);
 
-        // Simulate panel outage: remove primary file -> cached policy remains active while valid
+        // Panel outage -> cached policy remains active while valid.
         fs::remove_file(&primary).unwrap();
-        let (cached, src2) = load_policy_with_cache(Some(&primary), Some(&cache), 1999).unwrap();
-        assert_eq!(src2, "cache");
-        assert_eq!(cached.version, 7);
-
-        // Expired TTL -> fail closed
+        let rep_cached = load_policy_checked(Some(&primary), Some(&cache), 1999).unwrap();
         assert_eq!(
-            load_policy_with_cache(Some(&primary), Some(&cache), 2001),
-            Err(PolicyDropReason::PolicyExpired)
+            rep_cached.source,
+            PolicyLoadSource::CacheFallbackPanelUnavailable
         );
+        assert_eq!(rep_cached.snapshot.version, 7);
+
+        // Panel returns with delayed older version=6 -> anti-rollback rejects it and keeps v7!
+        let older = SAMPLE_POLICY.replace("version=7", "version=6");
+        fs::write(&primary, older).unwrap();
+        let rep_rb = load_policy_checked(Some(&primary), Some(&cache), 1999).unwrap();
+        assert_eq!(
+            rep_rb.source,
+            PolicyLoadSource::CacheFallbackRollbackRejected
+        );
+        assert_eq!(rep_rb.snapshot.version, 7);
+
+        // Corrupt primary file -> classified as corrupt primary, falls back to valid v7 cache.
+        fs::write(&primary, "invalid garbage line").unwrap();
+        let rep_corrupt = load_policy_checked(Some(&primary), Some(&cache), 1999).unwrap();
+        assert_eq!(
+            rep_corrupt.source,
+            PolicyLoadSource::CacheFallbackCorruptPrimary
+        );
+        assert_eq!(rep_corrupt.snapshot.version, 7);
+
+        // Expired TTL -> fail closed even with cache present (never resurrects after restart).
+        fs::remove_file(&primary).unwrap();
+        let err_exp = load_policy_checked(Some(&primary), Some(&cache), 2001).unwrap_err();
+        assert_eq!(err_exp.reason, PolicyDropReason::PolicyExpired);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sticky_flow_preserves_exit_and_terminates_on_revocation() {
+    fn factual_binding_rejects_inventory_ip_swap_owner_change_and_revoked_queue() {
         let mut snap = RoutingPolicySnapshot::parse_str(SAMPLE_POLICY).unwrap();
         let mut table = FlowBindingTable::default();
         let flow = FlowKey {
@@ -1369,27 +2106,142 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
         let first = table.resolve_sticky(&snap, flow, &q);
         assert!(matches!(
             first,
-            RouteDecision::ForwardL3 { exit_id, .. } if exit_id == "nl-1a"
+            RouteDecision::ForwardL3 {
+                ref exit_id,
+                public_ip,
+                grant_generation: 1,
+                ..
+            } if exit_id == "nl-1a" && public_ip == Ipv4Addr::new(203, 0, 113, 11)
         ));
 
-        // Change rule preference for future flows to nl-1b: existing flow stays pinned to nl-1a
+        // 1) Preference change A -> B (policy_version 7 -> 8, same grant_generation):
+        //    existing flow stays pinned to factual nl-1a (203.0.113.11), NEW flow goes to nl-1b!
+        snap.version = 8;
         snap.rules[0].action = RouteAction::PinExitIp {
             exit_id: "nl-1b".to_string(),
         };
-        let second = table.resolve_sticky(&snap, flow, &q);
+        let existing_after_pref = table.resolve_sticky(&snap, flow, &q);
         assert!(matches!(
-            second,
-            RouteDecision::ForwardL3 { exit_id, .. } if exit_id == "nl-1a"
+            existing_after_pref,
+            RouteDecision::ForwardL3 {
+                ref exit_id,
+                public_ip,
+                policy_version: 8,
+                grant_generation: 1,
+                ..
+            } if exit_id == "nl-1a" && public_ip == Ipv4Addr::new(203, 0, 113, 11)
+        ));
+        let new_flow = FlowKey {
+            sport: 50001,
+            ..flow
+        };
+        let new_after_pref = table.resolve_sticky(&snap, new_flow, &q);
+        assert!(matches!(
+            new_after_pref,
+            RouteDecision::ForwardL3 {
+                ref exit_id,
+                public_ip,
+                ..
+            } if exit_id == "nl-1b" && public_ip == Ipv4Addr::new(203, 0, 113, 12)
         ));
 
-        // Revoke key -> existing flow terminates immediately
-        snap.keys.get_mut("alice-phone").unwrap().revoked = true;
-        let third = table.resolve_sticky(&snap, flow, &q);
+        // 2) Queue gate with two users (alice on nl-1a, bob on de-1a):
+        //    revoking alice's grant_generation drops ONLY alice's queued packets; bob continues!
+        let alice_grant = QueuedPacketGrant::from(table.get(&flow).unwrap());
+        let bob_flow = FlowKey {
+            client_ip: Ipv4Addr::new(10, 250, 1, 3),
+            proto: 6,
+            dst_ip: Ipv4Addr::new(198, 18, 10, 10),
+            sport: 51000,
+            dport: 443,
+        };
+        let bob_q = RouteQuery {
+            key_id: "bob-laptop",
+            dst_ip: Some(bob_flow.dst_ip),
+            dst_country: Some("US"),
+            proto: 6,
+            dport: 443,
+            is_ipv6: false,
+            now_epoch_sec: 1500,
+        };
+        let _ = table.resolve_sticky(&snap, bob_flow, &bob_q);
+        let bob_grant = QueuedPacketGrant::from(table.get(&bob_flow).unwrap());
+
+        let mut gate = GrantQueueGate::default();
+        gate.enqueue(alice_grant.clone(), "alice-pkt-1");
+        gate.enqueue(bob_grant.clone(), "bob-pkt-1");
+        gate.enqueue(alice_grant.clone(), "alice-pkt-2");
+
+        // Bump alice's grant_generation (revocation of gen 1) -> queued alice packets drop!
+        snap.keys.get_mut("alice-phone").unwrap().grant_generation = 2;
+        let next = gate.dequeue_valid(&snap, 1501).unwrap();
+        assert_eq!(next.1, "bob-pkt-1");
+        assert!(gate.dequeue_valid(&snap, 1501).is_none());
+        assert_eq!(gate.dropped_on_dequeue(), 2);
+
+        // Node egress verification rejects mismatched actual SNAT IP even for valid grant.
         assert_eq!(
-            third,
+            snap.verify_egress_release(&bob_grant, Ipv4Addr::new(198, 51, 100, 99), 1501),
+            Err(PolicyDropReason::ExitBindingChanged)
+        );
+        assert!(
+            snap.verify_egress_release(&bob_grant, Ipv4Addr::new(198, 51, 100, 21), 1501)
+                .is_ok()
+        );
+
+        // 3) Inventory IP change under same exit_id ("de-1a" IP mutated): active bob flow MUST DROP!
+        snap.exits.get_mut("de-1a").unwrap().public_ip = Ipv4Addr::new(198, 51, 100, 77);
+        let bob_after_ip_swap = table.resolve_sticky(&snap, bob_flow, &bob_q);
+        assert_eq!(
+            bob_after_ip_swap,
             RouteDecision::Drop {
-                reason: PolicyDropReason::FlowRevoked,
-                policy_version: 7
+                reason: PolicyDropReason::ExitBindingChanged,
+                policy_version: 8
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_country_rules_and_ambiguous_equal_specificity_conflicts() {
+        let missing_geo = r#"
+meta version=1 issued_at=100 expires_at=200
+exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
+key id=k1 user=u1 client_ip=10.250.1.2
+rule key=k1 match=country:FR action=pin_ip:nl-1a
+"#;
+        let snap = RoutingPolicySnapshot::parse_str(missing_geo).unwrap();
+        assert_eq!(
+            snap.validate_for_publish().unwrap_err().0,
+            PolicyDropReason::UnsupportedRule
+        );
+
+        let ambiguous = r#"
+meta version=1 issued_at=100 expires_at=200
+exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
+exit id=nl-1b node=nl-1 bridge=msk-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
+key id=k1 user=u1 client_ip=10.250.1.2
+rule key=k1 match=default action=pin_ip:nl-1a
+rule key=k1 match=default action=pin_ip:nl-1b
+"#;
+        let snap2 = RoutingPolicySnapshot::parse_str(ambiguous).unwrap();
+        assert_eq!(
+            snap2.validate_for_publish().unwrap_err().0,
+            PolicyDropReason::AmbiguousRuleConflict
+        );
+        let dec = snap2.resolve(&RouteQuery {
+            key_id: "k1",
+            dst_ip: Some(Ipv4Addr::new(198, 18, 1, 1)),
+            dst_country: None,
+            proto: 6,
+            dport: 443,
+            is_ipv6: false,
+            now_epoch_sec: 150,
+        });
+        assert_eq!(
+            dec,
+            RouteDecision::Drop {
+                reason: PolicyDropReason::AmbiguousRuleConflict,
+                policy_version: 1
             }
         );
     }
