@@ -103,6 +103,9 @@ pub struct Metrics {
     active_sessions: AtomicUsize,
     /// Exponentially smoothed RTT in microseconds (`0` = not yet measured).
     pool_rtt_us: AtomicU64,
+    /// Milliseconds elapsed since `started_at` when RTT was last updated (`0` = never sampled,
+    /// otherwise `elapsed_ms + 1`).
+    last_rtt_sample_ms: AtomicU64,
     rx_packets: AtomicU64,
     tx_packets: AtomicU64,
     fec_recovered: AtomicU64,
@@ -125,6 +128,20 @@ pub struct Metrics {
     cipher_mode: AtomicU8,
     transport_failovers_total: AtomicU64,
     transport_failbacks_total: AtomicU64,
+    downlink_queue_drops_full: AtomicU64,
+    downlink_queue_drops_closed: AtomicU64,
+    raw_rx_queue_drops_full: AtomicU64,
+    raw_rx_queue_drops_closed: AtomicU64,
+    fec_parity_queue_drops: AtomicU64,
+    raw_tx_send_errors: AtomicU64,
+    raw_tx_enobufs: AtomicU64,
+    raw_tx_would_block: AtomicU64,
+    raw_tx_oversized_drops: AtomicU64,
+    raw_tx_send_max_us: AtomicU64,
+    backend_send_errors: AtomicU64,
+    backend_refused_reads: AtomicU64,
+    backend_reader_restarts: AtomicU64,
+    backend_sessions_denied: AtomicU64,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -150,6 +167,7 @@ impl Metrics {
             draining_streams: AtomicUsize::new(0),
             active_sessions: AtomicUsize::new(0),
             pool_rtt_us: AtomicU64::new(0),
+            last_rtt_sample_ms: AtomicU64::new(0),
             rx_packets: AtomicU64::new(0),
             tx_packets: AtomicU64::new(0),
             fec_recovered: AtomicU64::new(0),
@@ -172,6 +190,20 @@ impl Metrics {
             cipher_mode: AtomicU8::new(CipherMode::ChaCha20Poly1305.as_u8()),
             transport_failovers_total: AtomicU64::new(0),
             transport_failbacks_total: AtomicU64::new(0),
+            downlink_queue_drops_full: AtomicU64::new(0),
+            downlink_queue_drops_closed: AtomicU64::new(0),
+            raw_rx_queue_drops_full: AtomicU64::new(0),
+            raw_rx_queue_drops_closed: AtomicU64::new(0),
+            fec_parity_queue_drops: AtomicU64::new(0),
+            raw_tx_send_errors: AtomicU64::new(0),
+            raw_tx_enobufs: AtomicU64::new(0),
+            raw_tx_would_block: AtomicU64::new(0),
+            raw_tx_oversized_drops: AtomicU64::new(0),
+            raw_tx_send_max_us: AtomicU64::new(0),
+            backend_send_errors: AtomicU64::new(0),
+            backend_refused_reads: AtomicU64::new(0),
+            backend_reader_restarts: AtomicU64::new(0),
+            backend_sessions_denied: AtomicU64::new(0),
             stack: OnceLock::new(),
         })
     }
@@ -246,6 +278,9 @@ impl Metrics {
             (prev * 3 + sample_us) / 4
         };
         self.pool_rtt_us.store(next, Ordering::Relaxed);
+        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
+        self.last_rtt_sample_ms
+            .store(elapsed_ms.saturating_add(1), Ordering::Relaxed);
     }
 
     pub fn add_rx_packets(&self, n: u64) {
@@ -320,6 +355,80 @@ impl Metrics {
         self.rotations_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_downlink_queue_drops_full(&self) {
+        self.downlink_queue_drops_full
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_downlink_queue_drops_closed(&self) {
+        self.downlink_queue_drops_closed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_rx_queue_drops_full(&self) {
+        self.raw_rx_queue_drops_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_rx_queue_drops_closed(&self) {
+        self.raw_rx_queue_drops_closed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_fec_parity_queue_drops(&self) {
+        self.fec_parity_queue_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_tx_send_errors(&self) {
+        self.raw_tx_send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_tx_enobufs(&self) {
+        self.raw_tx_enobufs.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_tx_would_block(&self) {
+        self.raw_tx_would_block.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_raw_tx_oversized_drops(&self) {
+        self.raw_tx_oversized_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_raw_tx_send_us(&self, us: u64) {
+        self.raw_tx_send_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn inc_backend_send_errors(&self) {
+        self.backend_send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_backend_refused_reads(&self) {
+        self.backend_refused_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_backend_reader_restarts(&self) {
+        self.backend_reader_restarts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_backend_sessions_denied(&self) {
+        self.backend_sessions_denied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn raw_health_counters(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+        (
+            self.backend_sessions_denied.load(Ordering::Relaxed),
+            self.backend_refused_reads.load(Ordering::Relaxed),
+            self.backend_reader_restarts.load(Ordering::Relaxed),
+            self.backend_send_errors.load(Ordering::Relaxed),
+            self.downlink_queue_drops_full.load(Ordering::Relaxed),
+            self.downlink_queue_drops_closed.load(Ordering::Relaxed),
+            self.raw_tx_send_errors.load(Ordering::Relaxed),
+            self.raw_tx_enobufs.load(Ordering::Relaxed),
+            self.raw_tx_would_block.load(Ordering::Relaxed),
+            self.raw_tx_oversized_drops.load(Ordering::Relaxed),
+        )
+    }
+
     /// Serializes current telemetry into a compact JSON string.
     pub fn to_json(&self) -> String {
         let uptime_sec = self.started_at.elapsed().as_secs();
@@ -337,6 +446,13 @@ impl Metrics {
             "null".to_string()
         } else {
             format!("{:.2}", rtt_us as f64 / 1000.0)
+        };
+        let last_rtt_ms = self.last_rtt_sample_ms.load(Ordering::Relaxed);
+        let last_rtt_age_json = if last_rtt_ms == 0 {
+            "null".to_string()
+        } else {
+            let now_ms = self.started_at.elapsed().as_millis() as u64;
+            now_ms.saturating_sub(last_rtt_ms - 1).to_string()
         };
         let connect_mode = ConnectMode::from_u8(self.connect_mode.load(Ordering::Relaxed)).as_str();
         let target_streams = self.target_streams.load(Ordering::Relaxed);
@@ -416,6 +532,20 @@ impl Metrics {
         let cipher = CipherMode::from_u8(self.cipher_mode.load(Ordering::Relaxed)).as_str();
         let transport_failovers_total = self.transport_failovers_total.load(Ordering::Relaxed);
         let transport_failbacks_total = self.transport_failbacks_total.load(Ordering::Relaxed);
+        let downlink_queue_drops_full = self.downlink_queue_drops_full.load(Ordering::Relaxed);
+        let downlink_queue_drops_closed = self.downlink_queue_drops_closed.load(Ordering::Relaxed);
+        let raw_rx_queue_drops_full = self.raw_rx_queue_drops_full.load(Ordering::Relaxed);
+        let raw_rx_queue_drops_closed = self.raw_rx_queue_drops_closed.load(Ordering::Relaxed);
+        let fec_parity_queue_drops = self.fec_parity_queue_drops.load(Ordering::Relaxed);
+        let raw_tx_send_errors = self.raw_tx_send_errors.load(Ordering::Relaxed);
+        let raw_tx_enobufs = self.raw_tx_enobufs.load(Ordering::Relaxed);
+        let raw_tx_would_block = self.raw_tx_would_block.load(Ordering::Relaxed);
+        let raw_tx_oversized_drops = self.raw_tx_oversized_drops.load(Ordering::Relaxed);
+        let raw_tx_send_max_us = self.raw_tx_send_max_us.load(Ordering::Relaxed);
+        let backend_send_errors = self.backend_send_errors.load(Ordering::Relaxed);
+        let backend_refused_reads = self.backend_refused_reads.load(Ordering::Relaxed);
+        let backend_reader_restarts = self.backend_reader_restarts.load(Ordering::Relaxed);
+        let backend_sessions_denied = self.backend_sessions_denied.load(Ordering::Relaxed);
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -435,6 +565,7 @@ impl Metrics {
                 "\"reverseHealthyStreams\":{reverse_healthy_streams},",
                 "\"targetStreams\":{target_streams},",
                 "\"drainingStreams\":{draining_streams},\"poolRttMs\":{rtt_json},",
+                "\"lastRttSampleAgeMs\":{last_rtt_age_json},",
                 "\"rxPackets\":{rx_packets},\"txPackets\":{tx_packets},",
                 "\"fecRecovered\":{fec_recovered},\"fecLostGroups\":{fec_lost_groups},",
                 "\"keepaliveResets\":{keepalive_resets},\"failoversTotal\":{failovers_total},",
@@ -446,7 +577,21 @@ impl Metrics {
                 "\"sessionsEvictedReplied\":{sessions_evicted_replied},",
                 "\"sessionsRejected\":{sessions_rejected},",
                 "\"rxQueueDrops\":{rx_queue_drops},\"halfOpenDrops\":{half_open_drops},",
-                "\"rejectedSyn\":{rejected_syn}}}"
+                "\"rejectedSyn\":{rejected_syn},",
+                "\"downlinkQueueDropsFull\":{downlink_queue_drops_full},",
+                "\"downlinkQueueDropsClosed\":{downlink_queue_drops_closed},",
+                "\"rawRxQueueDropsFull\":{raw_rx_queue_drops_full},",
+                "\"rawRxQueueDropsClosed\":{raw_rx_queue_drops_closed},",
+                "\"fecParityQueueDrops\":{fec_parity_queue_drops},",
+                "\"rawTxSendErrors\":{raw_tx_send_errors},",
+                "\"rawTxEnobufs\":{raw_tx_enobufs},",
+                "\"rawTxWouldBlock\":{raw_tx_would_block},",
+                "\"rawTxOversizedDrops\":{raw_tx_oversized_drops},",
+                "\"rawTxSendMaxUs\":{raw_tx_send_max_us},",
+                "\"backendSendErrors\":{backend_send_errors},",
+                "\"backendRefusedReads\":{backend_refused_reads},",
+                "\"backendReaderRestarts\":{backend_reader_restarts},",
+                "\"backendSessionsDenied\":{backend_sessions_denied}}}"
             ),
             version = version,
             role = self.role,
@@ -472,6 +617,7 @@ impl Metrics {
             target_streams = target_streams,
             draining_streams = draining_streams,
             rtt_json = rtt_json,
+            last_rtt_age_json = last_rtt_age_json,
             rx_packets = rx_packets,
             tx_packets = tx_packets,
             fec_recovered = fec_recovered,
@@ -488,6 +634,20 @@ impl Metrics {
             rx_queue_drops = rx_queue_drops,
             half_open_drops = half_open_drops,
             rejected_syn = rejected_syn,
+            downlink_queue_drops_full = downlink_queue_drops_full,
+            downlink_queue_drops_closed = downlink_queue_drops_closed,
+            raw_rx_queue_drops_full = raw_rx_queue_drops_full,
+            raw_rx_queue_drops_closed = raw_rx_queue_drops_closed,
+            fec_parity_queue_drops = fec_parity_queue_drops,
+            raw_tx_send_errors = raw_tx_send_errors,
+            raw_tx_enobufs = raw_tx_enobufs,
+            raw_tx_would_block = raw_tx_would_block,
+            raw_tx_oversized_drops = raw_tx_oversized_drops,
+            raw_tx_send_max_us = raw_tx_send_max_us,
+            backend_send_errors = backend_send_errors,
+            backend_refused_reads = backend_refused_reads,
+            backend_reader_restarts = backend_reader_restarts,
+            backend_sessions_denied = backend_sessions_denied,
         )
     }
 }
@@ -763,5 +923,43 @@ mod tests {
         assert!(json.contains("\"cipher\":\"chacha20poly1305\""));
         assert!(json.contains("\"transportFailoversTotal\":1"));
         assert!(json.contains("\"transportFailbacksTotal\":1"));
+    }
+
+    #[test]
+    fn render_json_includes_raw_reliability_counters_and_rtt_age() {
+        let m = Metrics::new("server", "raw", false, None, 1);
+        assert!(m.to_json().contains("\"lastRttSampleAgeMs\":null"));
+        m.record_rtt_us(42_500);
+        m.inc_downlink_queue_drops_full();
+        m.inc_downlink_queue_drops_closed();
+        m.inc_raw_rx_queue_drops_full();
+        m.inc_raw_rx_queue_drops_closed();
+        m.inc_fec_parity_queue_drops();
+        m.inc_raw_tx_send_errors();
+        m.inc_raw_tx_enobufs();
+        m.inc_raw_tx_would_block();
+        m.inc_raw_tx_oversized_drops();
+        m.record_raw_tx_send_us(123);
+        m.record_raw_tx_send_us(45);
+        m.inc_backend_send_errors();
+        m.inc_backend_refused_reads();
+        m.inc_backend_reader_restarts();
+        m.inc_backend_sessions_denied();
+        let json = m.to_json();
+        assert!(!json.contains("\"lastRttSampleAgeMs\":null"));
+        assert!(json.contains("\"downlinkQueueDropsFull\":1"));
+        assert!(json.contains("\"downlinkQueueDropsClosed\":1"));
+        assert!(json.contains("\"rawRxQueueDropsFull\":1"));
+        assert!(json.contains("\"rawRxQueueDropsClosed\":1"));
+        assert!(json.contains("\"fecParityQueueDrops\":1"));
+        assert!(json.contains("\"rawTxSendErrors\":1"));
+        assert!(json.contains("\"rawTxEnobufs\":1"));
+        assert!(json.contains("\"rawTxWouldBlock\":1"));
+        assert!(json.contains("\"rawTxOversizedDrops\":1"));
+        assert!(json.contains("\"rawTxSendMaxUs\":123"));
+        assert!(json.contains("\"backendSendErrors\":1"));
+        assert!(json.contains("\"backendRefusedReads\":1"));
+        assert!(json.contains("\"backendReaderRestarts\":1"));
+        assert!(json.contains("\"backendSessionsDenied\":1"));
     }
 }

@@ -172,7 +172,7 @@ for cipher in chacha20poly1305 none; do
 
   wait_json_field "${NS_CLI}" "${TMP_DIR}/cli.sock" 'd["activeTxTransport"]=="esp" and d["activeRxTransport"]=="esp" and d["healthyStreams"]==1 and d["targetStreams"]==1' 10
   udp_echo_check "esp-${cipher}-hello"
-  if grep -qE 'tun|wtc' < <(ip -n "${NS_CLI}" link show); then
+  if grep -qE '^[0-9]+: (tun[0-9]|wtc|wts)' < <(ip -n "${NS_CLI}" -o link show); then
     echo "FAIL: pure ESP unexpectedly created a TUN device" >&2
     exit 1
   fi
