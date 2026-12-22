@@ -577,7 +577,7 @@ impl RoutingPolicySnapshot {
         // First check if ANY matching rule of equal or higher matcher specificity is an explicit Drop.
         // In particular, any exact CIDR/DNS deny overrides a less-specific allow, AND any deny at
         // the same specificity overrides allow regardless of user vs key level.
-        matched.sort_by(|a, b| b.0.cmp(&a.0));
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
         let top_spec = matched[0].0.0;
         if matched
             .iter()

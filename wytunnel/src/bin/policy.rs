@@ -216,10 +216,7 @@ fn main() {
             // Assign deterministic fwmark/table IDs (101..) to each healthy exit.
             let mut exit_marks: std::collections::BTreeMap<String, u32> =
                 std::collections::BTreeMap::new();
-            let mut next_mark = 101u32;
-            for (eid, ep) in &snap.exits {
-                let mark = next_mark;
-                next_mark += 1;
+            for (mark, (eid, ep)) in (101u32..).zip(snap.exits.iter()) {
                 exit_marks.insert(eid.clone(), mark);
                 println!("ip route flush table {mark} 2>/dev/null || true");
                 if ep.is_local_bridge {
@@ -270,15 +267,11 @@ fn main() {
                         continue;
                     }
                     match r.matcher {
-                        DestMatcher::Cidr(c) => {
-                            if !cidr_matchers.contains(&c) {
-                                cidr_matchers.push(c);
-                            }
+                        DestMatcher::Cidr(c) if !cidr_matchers.contains(&c) => {
+                            cidr_matchers.push(c);
                         }
-                        DestMatcher::Dns(Some(c)) => {
-                            if !dns_cidrs.contains(&c) {
-                                dns_cidrs.push(c);
-                            }
+                        DestMatcher::Dns(Some(c)) if !dns_cidrs.contains(&c) => {
+                            dns_cidrs.push(c);
                         }
                         _ => {}
                     }
