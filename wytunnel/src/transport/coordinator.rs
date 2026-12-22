@@ -6,14 +6,14 @@ use crate::transport::codec::{
     is_control_packet, open_control_packet, open_data_packet, seal_control_packet, seal_data_packet,
 };
 use crate::transport::crypto::{DirectionalKeys, PskMaterial, ReplayWindow, SessionKeyMaterial};
+use crate::transport::packet_io::{ClientUdpIo, PacketIo, ServerUdpIo};
 use crate::transport::raw::{RawRxSocket, RawSocketConfig, RawTxSocket};
 use crate::transport::{CipherMode, Direction, TransportKind};
-use crate::utils::{connect_udp_ephemeral_now, udp_recv_pktinfo, udp_send_pktinfo};
 use log::{debug, info, trace, warn};
 use rand::RngCore;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -27,8 +27,6 @@ const MAX_PENDING_PINGS: usize = 32;
 const RAW_FAILBACK_BURST_PROBES: u8 = 3;
 const RAW_RX_CHANNEL_CAP: usize = 4096;
 const BRIDGE_CHANNEL_CAP: usize = 4096;
-const SERVER_TX_CHANNEL_CAP: usize = 4096;
-const UDP_BUF_LEN: usize = 2048;
 const UNI_SYN_REPRIME_INTERVAL: Duration = Duration::from_secs(15);
 
 fn now_epoch_secs() -> u64 {
@@ -1055,73 +1053,15 @@ impl CoordRuntime {
     }
 }
 
-struct ClientUdpTable {
-    next_id: u32,
-    by_addr: HashMap<SocketAddr, (u32, IpAddr, u64)>,
-    by_id: HashMap<u32, (SocketAddr, IpAddr, u64)>,
-}
-
-impl ClientUdpTable {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            by_addr: HashMap::new(),
-            by_id: HashMap::new(),
-        }
-    }
-
-    fn get_or_insert(&mut self, addr: SocketAddr, local_dst: IpAddr, now_sec: u64) -> u32 {
-        if let Some(entry) = self.by_addr.get_mut(&addr) {
-            entry.1 = local_dst;
-            entry.2 = now_sec;
-            let id = entry.0;
-            if let Some(rev) = self.by_id.get_mut(&id) {
-                rev.1 = local_dst;
-                rev.2 = now_sec;
-            }
-            return id;
-        }
-        let mut id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        while id == 0 || self.by_id.contains_key(&id) {
-            id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
-        }
-        self.by_addr.insert(addr, (id, local_dst, now_sec));
-        self.by_id.insert(id, (addr, local_dst, now_sec));
-        id
-    }
-
-    fn lookup_id(&mut self, id: u32, now_sec: u64) -> Option<(SocketAddr, IpAddr)> {
-        let entry = self.by_id.get_mut(&id)?;
-        entry.2 = now_sec;
-        let (addr, local_dst) = (entry.0, entry.1);
-        if let Some(fwd) = self.by_addr.get_mut(&addr) {
-            fwd.2 = now_sec;
-        }
-        Some((addr, local_dst))
-    }
-
-    fn reap(&mut self, now_sec: u64, ttl_secs: u64) -> usize {
-        let before = self.by_id.len();
-        self.by_id.retain(|_, (addr, _, last)| {
-            let keep = now_sec.saturating_sub(*last) < ttl_secs;
-            if !keep {
-                self.by_addr.remove(addr);
-            }
-            keep
-        });
-        before - self.by_id.len()
-    }
-
-    fn len(&self) -> usize {
-        self.by_id.len()
-    }
-}
-
-/// Runs the multi-transport coordinator on the client (bridge) side.
-pub async fn run_client_coordinator(
-    udp_sock: Arc<UdpSocket>,
+/// Runs the multi-transport coordinator against any decoupled [`PacketIo`] adapter.
+/// Preserves the exact wire format (`mux` + `codec` + raw/FakeTCP framing) regardless of
+/// whether the local side is UDP relay, in-memory test harness, or a future L3 TUN interface.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_coordinator<P: PacketIo>(
+    role_label: &'static str,
+    mut local_io: P,
+    tx_dir: Direction,
+    rx_dir: Direction,
     cfg: CoordinatorConfig,
     faketcp: Option<SymmetricFaketcpHandle>,
     metrics: Arc<Metrics>,
@@ -1133,8 +1073,8 @@ pub async fn run_client_coordinator(
     };
     let (tx_engine, raw_cfg) = TxEngine::open(
         &cfg,
-        Direction::ClientToServer,
-        Direction::ServerToClient,
+        tx_dir,
+        rx_dir,
         faketcp_tx,
         faketcp_ctrl,
         metrics.clone(),
@@ -1157,20 +1097,14 @@ pub async fn run_client_coordinator(
         });
     }
 
-    let mut rt = CoordRuntime::new(
-        tx_engine.clone(),
-        Direction::ServerToClient,
-        metrics.clone(),
-    );
-    let mut sessions = ClientUdpTable::new();
-    let mut udp_buf = [0u8; UDP_BUF_LEN];
+    let mut rt = CoordRuntime::new(tx_engine.clone(), rx_dir, metrics.clone());
     let mut probe_tick = time::interval(Duration::from_millis(250));
     let mut reap_tick = time::interval(Duration::from_secs(30));
     let mut syn_tick = time::interval(UNI_SYN_REPRIME_INTERVAL);
     let mut last_steady_probe = Instant::now() - Duration::from_secs(10);
 
     info!(
-        "Starting WyTunnel client coordinator: tx={:?}, rx={:?}, cipher={}, peer={}",
+        "Starting WyTunnel {role_label} coordinator: tx={:?}, rx={:?}, cipher={}, peer={}",
         cfg.tx_candidates,
         cfg.rx_candidates,
         cfg.cipher.as_str(),
@@ -1182,36 +1116,34 @@ pub async fn run_client_coordinator(
 
     loop {
         tokio::select! {
-            res = udp_recv_pktinfo(&udp_sock, &mut udp_buf) => match res {
-                Ok((size, client_addr, local_dst)) => {
-                    let now_sec = now_epoch_secs();
-                    let sid = sessions.get_or_insert(client_addr, local_dst, now_sec);
-                    metrics.set_active_sessions(sessions.len());
-                    let frame = mux::encode_with_headroom(0, sid, FrameKind::Data, &udp_buf[..size]);
+            res = local_io.recv_outbound() => match res {
+                Ok(Some(pkt)) => {
+                    let frame = mux::encode_with_headroom(0, pkt.session_id, FrameKind::Data, &pkt.payload);
                     if rt.tx.send_data_mux_frame(rt.fc.active_tx, &frame) {
                         metrics.add_tx_packets(1);
                     }
                 }
+                Ok(None) => {
+                    info!("Local PacketIo closed; shutting down {role_label} coordinator");
+                    local_io.shutdown();
+                    return Ok(());
+                }
                 Err(e) => {
-                    warn!("Client coordinator UDP recv error: {e}");
+                    warn!("Local PacketIo error in {role_label} coordinator: {e}");
                 }
             },
             Some((rx_kind, pkt)) = raw_rx.recv() => {
-                let mut to_send: Vec<(SocketAddr, IpAddr, Vec<u8>)> = Vec::new();
-                let now_sec = now_epoch_secs();
+                let mut to_deliver: Vec<(u32, Vec<u8>)> = Vec::new();
                 rt.process_raw_packet(rx_kind, &pkt, |frame| {
                     if let Some(m) = mux::decode(frame)
                         && m.kind == FrameKind::Data
-                        && let Some((addr, local_dst)) = sessions.lookup_id(m.session_id, now_sec)
                     {
-                        to_send.push((addr, local_dst, m.payload.to_vec()));
+                        to_deliver.push((m.session_id, m.payload.to_vec()));
                     }
                 });
-                for (addr, local_dst, payload) in to_send {
-                    if udp_send_pktinfo(&udp_sock, &payload, addr, Some(local_dst))
-                        .await
-                        .is_ok()
-                    {
+                let now_sec = now_epoch_secs();
+                for (sid, payload) in to_deliver {
+                    if local_io.deliver_inbound(sid, payload, now_sec).await {
                         metrics.add_rx_packets(1);
                     }
                 }
@@ -1222,21 +1154,17 @@ pub async fn run_client_coordinator(
                     None => std::future::pending().await,
                 }
             } => {
-                let mut to_send: Vec<(SocketAddr, IpAddr, Vec<u8>)> = Vec::new();
-                let now_sec = now_epoch_secs();
+                let mut to_deliver: Vec<(u32, Vec<u8>)> = Vec::new();
                 rt.process_faketcp_bridge_frame(&frame, |inner| {
                     if let Some(m) = mux::decode(inner)
                         && m.kind == FrameKind::Data
-                        && let Some((addr, local_dst)) = sessions.lookup_id(m.session_id, now_sec)
                     {
-                        to_send.push((addr, local_dst, m.payload.to_vec()));
+                        to_deliver.push((m.session_id, m.payload.to_vec()));
                     }
                 });
-                for (addr, local_dst, payload) in to_send {
-                    if udp_send_pktinfo(&udp_sock, &payload, addr, Some(local_dst))
-                        .await
-                        .is_ok()
-                    {
+                let now_sec = now_epoch_secs();
+                for (sid, payload) in to_deliver {
+                    if local_io.deliver_inbound(sid, payload, now_sec).await {
                         metrics.add_rx_packets(1);
                     }
                 }
@@ -1264,76 +1192,40 @@ pub async fn run_client_coordinator(
                 }
             },
             _ = reap_tick.tick() => {
-                let reaped = sessions.reap(now_epoch_secs(), cfg.client_ttl.as_secs());
-                if reaped > 0 {
-                    metrics.set_active_sessions(sessions.len());
-                }
+                local_io.on_reap_tick(now_epoch_secs());
             },
             _ = shutdown.cancelled() => {
-                info!("Shutting down client coordinator");
+                info!("Shutting down {role_label} coordinator");
+                local_io.shutdown();
                 return Ok(());
             }
         }
     }
 }
 
-// Only counts peers. Socket queue memory is budgeted separately by the OS.
-fn raw_peer_budget(value: Option<&str>) -> io::Result<Option<Arc<tokio::sync::Semaphore>>> {
-    let Some(raw) = value else {
-        return Ok(None);
-    };
-    let limit = raw
-        .parse::<usize>()
-        .ok()
-        .filter(|&v| v > 0 && v <= tokio::sync::Semaphore::MAX_PERMITS)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "WYTUNNEL_RAW_MAX_PEERS must be a positive semaphore capacity",
-            )
-        })?;
-    Ok(Some(Arc::new(tokio::sync::Semaphore::new(limit))))
+/// Runs the multi-transport coordinator on the client (bridge) side over UDP relay.
+pub async fn run_client_coordinator(
+    udp_sock: Arc<UdpSocket>,
+    cfg: CoordinatorConfig,
+    faketcp: Option<SymmetricFaketcpHandle>,
+    metrics: Arc<Metrics>,
+    shutdown: CancellationToken,
+) -> io::Result<()> {
+    let local_io = ClientUdpIo::new(udp_sock, cfg.client_ttl, metrics.clone());
+    run_coordinator(
+        "client",
+        local_io,
+        Direction::ClientToServer,
+        Direction::ServerToClient,
+        cfg,
+        faketcp,
+        metrics,
+        shutdown,
+    )
+    .await
 }
 
-struct ServerRawPeer {
-    _slot: Option<tokio::sync::OwnedSemaphorePermit>,
-    sock: Arc<UdpSocket>,
-    last_seen_sec: AtomicU64,
-    cancel: CancellationToken,
-}
-
-// A connected UDP socket can report a previous send's asynchronous ICMP error (ECONNREFUSED).
-// Retry reads only with short bounded backoff (1 -> 2 -> 4 ms) while the outer select remains
-// responsible for cancellation.
-async fn recv_backend(sock: &UdpSocket, buf: &mut [u8], metrics: &Metrics) -> io::Result<usize> {
-    let mut delay_ms = 1u64;
-    loop {
-        match sock.recv(buf).await {
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                metrics.inc_backend_refused_reads();
-                time::sleep(Duration::from_millis(delay_ms)).await;
-                delay_ms = (delay_ms * 2).min(4);
-            }
-            other => return other,
-        }
-    }
-}
-
-fn try_send_downlink(dl_tx: &mpsc::Sender<Vec<u8>>, frame: Vec<u8>, metrics: &Metrics) -> bool {
-    match dl_tx.try_send(frame) {
-        Ok(()) => true,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            metrics.inc_downlink_queue_drops_full();
-            true
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            metrics.inc_downlink_queue_drops_closed();
-            false
-        }
-    }
-}
-
-/// Runs the multi-transport coordinator on the server (node) side.
+/// Runs the multi-transport coordinator on the server (node) side over UDP relay.
 pub async fn run_server_coordinator(
     remote_addr: SocketAddr,
     cfg: CoordinatorConfig,
@@ -1341,267 +1233,32 @@ pub async fn run_server_coordinator(
     metrics: Arc<Metrics>,
     shutdown: CancellationToken,
 ) -> io::Result<()> {
-    let configured = std::env::var_os("WYTUNNEL_RAW_MAX_PEERS");
-    let limit = configured.as_ref().map(|s| s.to_string_lossy());
-    let budget = raw_peer_budget(limit.as_deref())?;
-    let (faketcp_tx, faketcp_ctrl, mut faketcp_rx) = match faketcp {
-        Some(h) => (Some(h.tx_tx), Some(h.control), Some(h.rx_rx)),
-        None => (None, None, None),
-    };
-    let (tx_engine, raw_cfg) = TxEngine::open(
-        &cfg,
+    let local_io = ServerUdpIo::new(
+        remote_addr,
+        cfg.udp_fwmark,
+        cfg.client_ttl,
+        metrics.clone(),
+        shutdown.clone(),
+    )?;
+    run_coordinator(
+        "server",
+        local_io,
         Direction::ServerToClient,
         Direction::ClientToServer,
-        faketcp_tx,
-        faketcp_ctrl,
-        metrics.clone(),
-    )?;
-    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &metrics, &shutdown)?;
-
-    let (fec_parity_tx, mut fec_parity_rx) = mpsc::channel::<Vec<u8>>(1024);
-    if let Some(ref fec) = tx_engine.fec {
-        let fec = fec.clone();
-        let fec_metrics = metrics.clone();
-        let sd = shutdown.clone();
-        tokio::spawn(async move {
-            fec.run_flusher_with(sd, move |parity| {
-                if fec_parity_tx.try_send(parity).is_err() {
-                    fec_metrics.inc_fec_parity_queue_drops();
-                }
-            })
-            .await;
-        });
-    }
-
-    let mut rt = CoordRuntime::new(
-        tx_engine.clone(),
-        Direction::ClientToServer,
-        metrics.clone(),
-    );
-    let mut peers: HashMap<u32, Arc<ServerRawPeer>> = HashMap::new();
-    let (downlink_tx, mut downlink_rx) = mpsc::channel::<Vec<u8>>(SERVER_TX_CHANNEL_CAP);
-    let mut probe_tick = time::interval(Duration::from_millis(250));
-    let mut reap_tick = time::interval(Duration::from_secs(30));
-    let mut syn_tick = time::interval(UNI_SYN_REPRIME_INTERVAL);
-    let mut last_steady_probe = Instant::now() - Duration::from_secs(10);
-    let mut prev_health = metrics.raw_health_counters();
-
-    info!(
-        "Starting WyTunnel server coordinator: tx={:?}, rx={:?}, cipher={}, peer={}, target={}",
-        cfg.tx_candidates,
-        cfg.rx_candidates,
-        cfg.cipher.as_str(),
-        cfg.peer_ip,
-        remote_addr
-    );
-
-    rt.on_tick(Instant::now());
-
-    let dispatch_to_backend = |sid: u32,
-                               payload: Vec<u8>,
-                               peers: &mut HashMap<u32, Arc<ServerRawPeer>>,
-                               now_sec: u64|
-     -> Option<(Arc<UdpSocket>, Vec<u8>)> {
-        if shutdown.is_cancelled() {
-            return None;
-        }
-        if let Some(peer) = peers.get(&sid).filter(|p| !p.cancel.is_cancelled()) {
-            peer.last_seen_sec.store(now_sec, Ordering::Relaxed);
-            return Some((peer.sock.clone(), payload));
-        }
-        // A stopped receiver must not be kept alive by new uplink packets.
-        if peers.remove(&sid).is_some() {
-            metrics.inc_backend_reader_restarts();
-            metrics.set_active_sessions(peers.len());
-        }
-        let slot = match &budget {
-            Some(sem) => match sem.clone().try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => {
-                    metrics.inc_backend_sessions_denied();
-                    return None;
-                }
-            },
-            None => None,
-        };
-        let sock = match connect_udp_ephemeral_now(remote_addr, cfg.udp_fwmark) {
-            Ok(s) => Arc::new(s),
-            Err(e) => {
-                warn!("Server coordinator failed to open UDP socket for session {sid}: {e}");
-                return None;
-            }
-        };
-        let cancel = shutdown.child_token();
-        let peer = Arc::new(ServerRawPeer {
-            _slot: slot,
-            sock: sock.clone(),
-            last_seen_sec: AtomicU64::new(now_sec),
-            cancel: cancel.clone(),
-        });
-        peers.insert(sid, peer.clone());
-        let dl_tx = downlink_tx.clone();
-        let peer_sock = sock.clone();
-        let reader_metrics = metrics.clone();
-        tokio::spawn(async move {
-            let mut buf = [0u8; UDP_BUF_LEN];
-            loop {
-                tokio::select! {
-                    res = recv_backend(&peer_sock, &mut buf, &reader_metrics) => match res {
-                        Ok(n) => {
-                            peer.last_seen_sec.store(now_epoch_secs(), Ordering::Relaxed);
-                            let frame = mux::encode_with_headroom(0, sid, FrameKind::Data, &buf[..n]);
-                            if !try_send_downlink(&dl_tx, frame, &reader_metrics) {
-                                cancel.cancel();
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            cancel.cancel();
-                            debug!("Server coordinator UDP session {sid} recv error: {e}");
-                            return;
-                        }
-                    },
-                    _ = cancel.cancelled() => return,
-                }
-            }
-        });
-        Some((sock, payload))
-    };
-
-    loop {
-        tokio::select! {
-            Some(frame) = downlink_rx.recv() => {
-                if rt.tx.send_data_mux_frame(rt.fc.active_tx, &frame) {
-                    metrics.add_tx_packets(1);
-                }
-            },
-            Some((rx_kind, pkt)) = raw_rx.recv() => {
-                let mut to_forward: Vec<(u32, Vec<u8>)> = Vec::new();
-                rt.process_raw_packet(rx_kind, &pkt, |frame| {
-                    if let Some(m) = mux::decode(frame)
-                        && m.kind == FrameKind::Data
-                    {
-                        to_forward.push((m.session_id, m.payload.to_vec()));
-                    }
-                });
-                let now_sec = now_epoch_secs();
-                for (sid, payload) in to_forward {
-                    if let Some((sock, data)) = dispatch_to_backend(sid, payload, &mut peers, now_sec)
-                    {
-                        metrics.set_active_sessions(peers.len());
-                        if sock.send(&data).await.is_ok() {
-                            metrics.add_rx_packets(1);
-                        } else {
-                            metrics.inc_backend_send_errors();
-                        }
-                    }
-                }
-            },
-            Some(frame) = async {
-                match faketcp_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                let mut to_forward: Vec<(u32, Vec<u8>)> = Vec::new();
-                rt.process_faketcp_bridge_frame(&frame, |inner| {
-                    if let Some(m) = mux::decode(inner)
-                        && m.kind == FrameKind::Data
-                    {
-                        to_forward.push((m.session_id, m.payload.to_vec()));
-                    }
-                });
-                let now_sec = now_epoch_secs();
-                for (sid, payload) in to_forward {
-                    if let Some((sock, data)) = dispatch_to_backend(sid, payload, &mut peers, now_sec)
-                    {
-                        metrics.set_active_sessions(peers.len());
-                        if sock.send(&data).await.is_ok() {
-                            metrics.add_rx_packets(1);
-                        } else {
-                            metrics.inc_backend_send_errors();
-                        }
-                    }
-                }
-            },
-            Some(parity) = fec_parity_rx.recv() => {
-                if !(rt.fc.active_tx == TransportKind::Faketcp && rt.tx.cfg.symmetric_faketcp) {
-                    let _ = rt.tx.send_raw_payload(rt.fc.active_tx, &parity);
-                }
-            },
-            _ = probe_tick.tick() => {
-                let now = Instant::now();
-                let fast = !rt.fc.is_confirmed()
-                    || rt.rx_handshake.peer_session_key.is_none()
-                    || rt.fc.has_active_raw_failback_burst()
-                    || (rt.fc.wants_faketcp_probe(now)
-                        && rt.tx.faketcp_control.as_ref().is_some_and(|c| c.healthy_streams() > 0));
-                if fast || now.saturating_duration_since(last_steady_probe) >= Duration::from_secs(2) {
-                    last_steady_probe = now;
-                    rt.on_tick(now);
-                }
-            },
-            _ = syn_tick.tick() => {
-                if rt.fc.active_tx == TransportKind::Faketcp && !rt.tx.cfg.symmetric_faketcp {
-                    rt.tx.reprime_uni_syn();
-                }
-            },
-            _ = reap_tick.tick() => {
-                let now_sec = now_epoch_secs();
-                let ttl = cfg.client_ttl.as_secs();
-                let cur_health = metrics.raw_health_counters();
-                let d_denied = cur_health.0.saturating_sub(prev_health.0);
-                let d_refused = cur_health.1.saturating_sub(prev_health.1);
-                let d_restarts = cur_health.2.saturating_sub(prev_health.2);
-                let d_send_err = cur_health.3.saturating_sub(prev_health.3);
-                let d_dl_full = cur_health.4.saturating_sub(prev_health.4);
-                let d_dl_closed = cur_health.5.saturating_sub(prev_health.5);
-                let d_raw_tx_err = cur_health.6.saturating_sub(prev_health.6);
-                let d_raw_tx_enobufs = cur_health.7.saturating_sub(prev_health.7);
-                let d_raw_tx_would_block = cur_health.8.saturating_sub(prev_health.8);
-                let d_raw_tx_oversized = cur_health.9.saturating_sub(prev_health.9);
-                prev_health = cur_health;
-                if (d_denied
-                    | d_refused
-                    | d_restarts
-                    | d_send_err
-                    | d_dl_full
-                    | d_dl_closed
-                    | d_raw_tx_err
-                    | d_raw_tx_oversized)
-                    != 0
-                {
-                    warn!(
-                        "Server raw interval: denied={d_denied} refused_reads={d_refused} reader_restarts={d_restarts} backend_send_errors={d_send_err} dl_full={d_dl_full} dl_closed={d_dl_closed} raw_tx_errors={d_raw_tx_err} raw_tx_enobufs={d_raw_tx_enobufs} raw_tx_would_block={d_raw_tx_would_block} raw_tx_oversized={d_raw_tx_oversized}"
-                    );
-                }
-                let before = peers.len();
-                peers.retain(|_, peer| {
-                    let keep = !peer.cancel.is_cancelled()
-                        && now_sec.saturating_sub(peer.last_seen_sec.load(Ordering::Relaxed)) < ttl;
-                    if !keep {
-                        peer.cancel.cancel();
-                    }
-                    keep
-                });
-                if peers.len() != before {
-                    metrics.set_active_sessions(peers.len());
-                }
-            },
-            _ = shutdown.cancelled() => {
-                info!("Shutting down server coordinator");
-                for (_, peer) in peers.drain() {
-                    peer.cancel.cancel();
-                }
-                return Ok(());
-            }
-        }
-    }
+        cfg,
+        faketcp,
+        metrics,
+        shutdown,
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::packet_io::{
+        MemoryPacketIo, OutboundPacket, raw_peer_budget, recv_backend, try_send_downlink,
+    };
 
     #[test]
     fn backend_limit_is_optional_and_counts_draining_references() {
@@ -1696,15 +1353,127 @@ mod tests {
     #[test]
     fn downlink_try_send_separates_full_and_closed_drops() {
         let metrics = Metrics::new("server", "raw", false, None, 1);
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
-        assert!(try_send_downlink(&tx, vec![1], &metrics));
-        assert!(try_send_downlink(&tx, vec![2], &metrics));
+        let (tx, rx) = mpsc::channel::<OutboundPacket>(1);
+        let mk = |b: u8| OutboundPacket {
+            session_id: 1,
+            payload: vec![b],
+        };
+        assert!(try_send_downlink(&tx, mk(1), &metrics));
+        assert!(try_send_downlink(&tx, mk(2), &metrics));
         assert_eq!(metrics.raw_health_counters().4, 1);
         assert_eq!(metrics.raw_health_counters().5, 0);
         drop(rx);
-        assert!(!try_send_downlink(&tx, vec![3], &metrics));
+        assert!(!try_send_downlink(&tx, mk(3), &metrics));
         assert_eq!(metrics.raw_health_counters().4, 1);
         assert_eq!(metrics.raw_health_counters().5, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn coordinator_round_trip_over_memory_packet_io_and_esp_loopback() {
+        let psk = PskMaterial::from_bytes([0x42; 32]);
+        let make_cfg = || CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Esp],
+            rx_candidates: vec![TransportKind::Esp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: Ipv4Addr::LOCALHOST,
+            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+        };
+        let probe_raw = RawRxSocket::open(
+            TransportKind::Esp,
+            &RawSocketConfig {
+                peer_ip: Ipv4Addr::LOCALHOST,
+                bind_ip: Some(Ipv4Addr::LOCALHOST),
+                raw_fwmark: None,
+                uni_tcp_dst_port: 0,
+                uni_tcp_listen_port: 0,
+                rx_keys: psk.for_direction(Direction::ClientToServer).clone(),
+            },
+        );
+        if let Err(e) = probe_raw {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("unexpected raw socket error: {e}");
+        }
+        drop(probe_raw);
+
+        let shutdown = CancellationToken::new();
+        let (cli_io, mut cli_h) = MemoryPacketIo::pair(16);
+        let (srv_io, mut srv_h) = MemoryPacketIo::pair(16);
+        let cli_m = Metrics::new("client", "raw", false, None, 1);
+        let srv_m = Metrics::new("server", "raw", false, None, 1);
+
+        let srv_task = tokio::spawn(run_coordinator(
+            "server",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            make_cfg(),
+            None,
+            srv_m.clone(),
+            shutdown.clone(),
+        ));
+        let cli_task = tokio::spawn(run_coordinator(
+            "client",
+            cli_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            make_cfg(),
+            None,
+            cli_m.clone(),
+            shutdown.clone(),
+        ));
+
+        // Wait for 1-RTT boot handshake to complete on both sides.
+        time::timeout(Duration::from_secs(5), async {
+            while !cli_m.to_json().contains("\"healthyStreams\":1")
+                || !srv_m.to_json().contains("\"healthyStreams\":1")
+            {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("ESP coordinator handshake timed out");
+
+        cli_h
+            .push_outbound(42, b"from-client-mem".to_vec())
+            .await
+            .unwrap();
+        let srv_got = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(srv_got.session_id, 42);
+        assert_eq!(srv_got.payload, b"from-client-mem");
+
+        srv_h
+            .push_outbound(42, b"from-server-mem".to_vec())
+            .await
+            .unwrap();
+        let cli_got = time::timeout(Duration::from_secs(2), cli_h.recv_inbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli_got.session_id, 42);
+        assert_eq!(cli_got.payload, b"from-server-mem");
+
+        shutdown.cancel();
+        srv_task.await.unwrap().unwrap();
+        cli_task.await.unwrap().unwrap();
+        assert!(cli_h.shutdown_called());
+        assert!(srv_h.shutdown_called());
     }
 
     #[test]

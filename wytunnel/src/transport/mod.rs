@@ -1,6 +1,7 @@
 pub mod codec;
 pub mod coordinator;
 pub mod crypto;
+pub mod packet_io;
 pub mod raw;
 
 use crate::transport::crypto::PskMaterial;
