@@ -261,6 +261,11 @@ async fn main() -> io::Result<()> {
                 )
             })?;
         let metrics = Metrics::new("client", "l3", false, None, 1);
+        if let Some(ref diag_path) = l3_cfg.diag_events_path {
+            metrics.set_diag_logger(Arc::new(wytunnel::l3::confidence::DiagEventLogger::open(
+                diag_path,
+            )?));
+        }
         if let Some(obs_cfg) = l3_cfg.budget_observe {
             metrics.set_budget_observer(Arc::new(wytunnel::l3::budget::BudgetObserver::new(
                 obs_cfg.dir_count,

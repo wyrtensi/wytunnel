@@ -429,8 +429,21 @@ pub struct DualTokenPacer {
 
 impl DualTokenPacer {
     pub fn new(rate_pps: u64, rate_bps: u64, burst_pkts: u64) -> Self {
+        Self::new_with_burst_bytes(rate_pps, rate_bps, burst_pkts, 0)
+    }
+
+    pub fn new_with_burst_bytes(
+        rate_pps: u64,
+        rate_bps: u64,
+        burst_pkts: u64,
+        burst_bytes: u64,
+    ) -> Self {
         let bp = burst_pkts.max(1) as f64;
-        let bb = (burst_pkts.max(1) * 1500) as f64;
+        let bb = if burst_bytes > 0 {
+            burst_bytes as f64
+        } else {
+            (burst_pkts.max(1) * 1500) as f64
+        };
         Self {
             rate_pps: rate_pps as f64,
             rate_bps: rate_bps as f64,
@@ -440,6 +453,22 @@ impl DualTokenPacer {
             tokens_bytes: bb,
             last_refill: Instant::now(),
         }
+    }
+
+    pub fn burst_pkts(&self) -> f64 {
+        self.burst_pkts
+    }
+
+    pub fn burst_bytes(&self) -> f64 {
+        self.burst_bytes
+    }
+
+    pub fn rate_pps(&self) -> f64 {
+        self.rate_pps
+    }
+
+    pub fn rate_bps(&self) -> f64 {
+        self.rate_bps
     }
 
     fn refill(&mut self, now: Instant) {

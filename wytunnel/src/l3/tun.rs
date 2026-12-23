@@ -155,6 +155,9 @@ pub struct L3TunIo {
     tx_gate: Option<LivePolicyTxGate<OutboundPacket>>,
     egress_verifier: Option<LiveEgressVerifier>,
     rust_pacer: Option<DualTokenPacer>,
+    /// Holds a dequeued packet across `tokio::select!` cancellations while `rust_pacer` sleeps,
+    /// guaranteeing `recv_outbound` is cancellation-safe and never drops a packet read from TUN.
+    pending_paced: Option<(OutboundPacket, bool)>,
 }
 
 impl L3TunIo {
@@ -228,8 +231,14 @@ impl L3TunIo {
             }
             _ => (None, None),
         };
-        let rust_pacer =
-            rust_pacer_cfg.map(|c| DualTokenPacer::new(c.rate_pps, c.rate_bps, c.burst_pkts));
+        let rust_pacer = rust_pacer_cfg.map(|c| {
+            DualTokenPacer::new_with_burst_bytes(
+                c.rate_pps,
+                c.rate_bps,
+                c.burst_pkts,
+                c.burst_bytes,
+            )
+        });
         info!(
             "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?}, live_policy={}, rust_pacer={})",
             actual_name,
@@ -254,6 +263,7 @@ impl L3TunIo {
             tx_gate,
             egress_verifier,
             rust_pacer,
+            pending_paced: None,
         })
     }
 
@@ -316,9 +326,40 @@ impl PacketIo for L3TunIo {
     async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
+            if let Some(ref mut pacer) = self.rust_pacer
+                && self.pending_paced.is_some()
+            {
+                let pkt_len = self
+                    .pending_paced
+                    .as_ref()
+                    .expect("pending_paced checked Some")
+                    .0
+                    .payload
+                    .len();
+                while let Some(wait) = pacer.check_and_debit(pkt_len, Instant::now()) {
+                    if let Some((_, ref mut delayed)) = self.pending_paced {
+                        *delayed = true;
+                    }
+                    tokio::time::sleep(wait).await;
+                }
+                let (ready_pkt, delayed) = self
+                    .pending_paced
+                    .take()
+                    .expect("pending_paced present after pace loop");
+                self.metrics
+                    .log_diag_stage(&ready_pkt.payload, "pacer_out", 0);
+                self.metrics
+                    .record_rust_pacer_dispatch(ready_pkt.payload.len(), delayed);
+                return Ok(Some(ready_pkt));
+            }
             if let Some(ref mut gate) = self.tx_gate
                 && let Some(pkt) = gate.dequeue_next(now_epoch_sec(), Instant::now())
             {
+                if self.rust_pacer.is_some() {
+                    self.metrics.log_diag_stage(&pkt.payload, "pacer_in", 0);
+                    self.pending_paced = Some((pkt, false));
+                    continue;
+                }
                 return Ok(Some(pkt));
             }
             let n = self.read_raw_packet().await?;
@@ -327,10 +368,12 @@ impl PacketIo for L3TunIo {
             }
             match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.cidr_policy, check_src) {
                 Ok(info) => {
+                    self.metrics.record_l3_tx_ipv4_proto(info.proto);
                     let pkt = OutboundPacket {
                         session_id: info.session_id,
                         payload: self.buf[..info.total_len].to_vec(),
                     };
+                    self.metrics.log_diag_stage(&pkt.payload, "tun_read", 0);
                     let ready_pkt = if let Some(ref mut gate) = self.tx_gate {
                         let now_sec = now_epoch_sec();
                         let now_inst = Instant::now();
@@ -345,16 +388,11 @@ impl PacketIo for L3TunIo {
                     } else {
                         pkt
                     };
-                    if let Some(ref mut pacer) = self.rust_pacer {
-                        let mut delayed = false;
-                        while let Some(wait) =
-                            pacer.check_and_debit(ready_pkt.payload.len(), Instant::now())
-                        {
-                            delayed = true;
-                            tokio::time::sleep(wait).await;
-                        }
+                    if self.rust_pacer.is_some() {
                         self.metrics
-                            .record_rust_pacer_dispatch(ready_pkt.payload.len(), delayed);
+                            .log_diag_stage(&ready_pkt.payload, "pacer_in", 0);
+                        self.pending_paced = Some((ready_pkt, false));
+                        continue;
                     }
                     return Ok(Some(ready_pkt));
                 }
@@ -408,6 +446,7 @@ impl PacketIo for L3TunIo {
     }
 
     fn on_reap_tick(&mut self, now_sec: u64) {
+        self.metrics.flush_diag();
         if let Some(ref mut gate) = self.tx_gate {
             let _ = gate.refresh_and_purge(now_sec, Instant::now());
         }
@@ -427,6 +466,7 @@ impl PacketIo for L3TunIo {
     }
 
     fn shutdown(&mut self) {
+        self.metrics.flush_diag();
         info!("Closing dedicated L3 TUN '{}'", self.name);
     }
 }
@@ -469,5 +509,44 @@ mod tests {
             "non-blocking write stalled for {:?}",
             elapsed
         );
+    }
+
+    #[tokio::test]
+    async fn pending_paced_slot_is_cancellation_safe_under_select() {
+        let mut pacer = DualTokenPacer::new(50, 0, 1); // 20ms per packet
+        let mut pending: Option<(usize, bool)> = None;
+        let mut next_id = 0usize;
+        let mut delivered = Vec::new();
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(5));
+        let mut ticks = 0usize;
+
+        while delivered.len() < 8 {
+            let fut = async {
+                loop {
+                    if pending.is_none() && next_id < 8 {
+                        pending = Some((next_id, false));
+                        next_id += 1;
+                    }
+                    if let Some((_, ref mut delayed)) = pending {
+                        while let Some(wait) = pacer.check_and_debit(400, Instant::now()) {
+                            *delayed = true;
+                            tokio::time::sleep(wait).await;
+                        }
+                        return pending.take().unwrap();
+                    }
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                (id, _delayed) = fut => {
+                    delivered.push(id);
+                }
+                _ = ticker.tick() => {
+                    ticks += 1;
+                }
+            }
+        }
+        assert!(ticks > 0, "expected select interruptions while pacing");
+        assert_eq!(delivered, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

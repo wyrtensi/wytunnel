@@ -1130,7 +1130,13 @@ pub async fn run_coordinator<P: PacketIo>(
                 Ok(Some(pkt)) => {
                     metrics.observe_budget_outbound(pkt.payload.len());
                     let frame = mux::encode_with_headroom(0, pkt.session_id, FrameKind::Data, &pkt.payload);
+                    let wire_before = metrics.wire_data_tx_bytes_total();
                     if rt.tx.send_data_mux_frame(rt.fc.active_tx, &frame) {
+                        let wire_bytes = metrics
+                            .wire_data_tx_bytes_total()
+                            .saturating_sub(wire_before)
+                            as usize;
+                        metrics.log_diag_stage(&pkt.payload, "wire_tx", wire_bytes);
                         metrics.add_tx_packets(1);
                         metrics.inc_dp_queue_dispatched();
                     }
@@ -1145,11 +1151,13 @@ pub async fn run_coordinator<P: PacketIo>(
                 }
             },
             Some((rx_kind, pkt)) = raw_rx.recv() => {
+                let wire_rx_len = pkt.len();
                 let mut to_deliver: Vec<(u32, Vec<u8>)> = Vec::new();
                 rt.process_raw_packet(rx_kind, &pkt, |frame| {
                     if let Some(m) = mux::decode(frame)
                         && m.kind == FrameKind::Data
                     {
+                        metrics.log_diag_stage(m.payload, "wire_rx", wire_rx_len);
                         to_deliver.push((m.session_id, m.payload.to_vec()));
                     }
                 });
@@ -1230,6 +1238,7 @@ pub async fn run_coordinator<P: PacketIo>(
             },
             _ = shutdown.cancelled() => {
                 info!("Shutting down {role_label} coordinator");
+                metrics.flush_diag();
                 local_io.shutdown();
                 return Ok(());
             }

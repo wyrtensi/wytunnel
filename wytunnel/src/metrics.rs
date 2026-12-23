@@ -5,6 +5,7 @@
 
 use crate::fec::FecConfig;
 use crate::l3::budget::BudgetObserver;
+use crate::l3::confidence::DiagEventLogger;
 use crate::transport::{CipherMode, TransportKind};
 use log::{debug, info, warn};
 use std::fs;
@@ -173,7 +174,11 @@ pub struct Metrics {
     rust_pacer_packets: AtomicU64,
     rust_pacer_bytes: AtomicU64,
     rust_pacer_delayed: AtomicU64,
+    l3_tx_ipv4_udp_packets: AtomicU64,
+    l3_tx_ipv4_icmp_packets: AtomicU64,
+    l3_tx_ipv4_other_packets: AtomicU64,
     budget_observer: OnceLock<Arc<BudgetObserver>>,
+    diag_logger: OnceLock<Arc<DiagEventLogger>>,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -266,7 +271,11 @@ impl Metrics {
             rust_pacer_packets: AtomicU64::new(0),
             rust_pacer_bytes: AtomicU64::new(0),
             rust_pacer_delayed: AtomicU64::new(0),
+            l3_tx_ipv4_udp_packets: AtomicU64::new(0),
+            l3_tx_ipv4_icmp_packets: AtomicU64::new(0),
+            l3_tx_ipv4_other_packets: AtomicU64::new(0),
             budget_observer: OnceLock::new(),
+            diag_logger: OnceLock::new(),
             stack: OnceLock::new(),
         })
     }
@@ -577,6 +586,41 @@ impl Metrics {
         }
     }
 
+    pub fn record_l3_tx_ipv4_proto(&self, proto: u8) {
+        match proto {
+            17 => {
+                self.l3_tx_ipv4_udp_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            1 => {
+                self.l3_tx_ipv4_icmp_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.l3_tx_ipv4_other_packets
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn wire_data_tx_bytes_total(&self) -> u64 {
+        self.wire_data_tx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_diag_logger(&self, logger: Arc<DiagEventLogger>) {
+        let _ = self.diag_logger.set(logger);
+    }
+
+    pub fn log_diag_stage(&self, ipv4_pkt: &[u8], stage: &str, wire_bytes: usize) {
+        if let Some(logger) = self.diag_logger.get() {
+            logger.record_if_tagged(ipv4_pkt, stage, wire_bytes);
+        }
+    }
+
+    pub fn flush_diag(&self) {
+        if let Some(logger) = self.diag_logger.get() {
+            logger.flush();
+        }
+    }
+
     pub fn set_budget_observer(&self, observer: Arc<BudgetObserver>) {
         let _ = self.budget_observer.set(observer);
     }
@@ -757,6 +801,11 @@ impl Metrics {
         let rust_pacer_packets = self.rust_pacer_packets.load(Ordering::Relaxed);
         let rust_pacer_bytes = self.rust_pacer_bytes.load(Ordering::Relaxed);
         let rust_pacer_delayed = self.rust_pacer_delayed.load(Ordering::Relaxed);
+        let l3_tx_ipv4_udp_packets = self.l3_tx_ipv4_udp_packets.load(Ordering::Relaxed);
+        let l3_tx_ipv4_icmp_packets = self.l3_tx_ipv4_icmp_packets.load(Ordering::Relaxed);
+        let l3_tx_ipv4_other_packets = self.l3_tx_ipv4_other_packets.load(Ordering::Relaxed);
+        let (diag_events_written, diag_events_dropped) =
+            self.diag_logger.get().map_or((0, 0), |l| l.counts());
         let pid = self.pid;
         let boot_id = format!("{:016x}", self.boot_id);
         let budget_observer_json = self
@@ -825,6 +874,8 @@ impl Metrics {
                 "\"dpQueueDropAge\":{dp_queue_drop_age},\"dpQueueDropPolicy\":{dp_queue_drop_policy},",
                 "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
                 "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
+                "\"l3TxIpv4UdpPackets\":{l3_tx_ipv4_udp_packets},\"l3TxIpv4IcmpPackets\":{l3_tx_ipv4_icmp_packets},\"l3TxIpv4OtherPackets\":{l3_tx_ipv4_other_packets},",
+                "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},",
                 "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
@@ -912,6 +963,11 @@ impl Metrics {
             rust_pacer_packets = rust_pacer_packets,
             rust_pacer_bytes = rust_pacer_bytes,
             rust_pacer_delayed = rust_pacer_delayed,
+            l3_tx_ipv4_udp_packets = l3_tx_ipv4_udp_packets,
+            l3_tx_ipv4_icmp_packets = l3_tx_ipv4_icmp_packets,
+            l3_tx_ipv4_other_packets = l3_tx_ipv4_other_packets,
+            diag_events_written = diag_events_written,
+            diag_events_dropped = diag_events_dropped,
             budget_observer_json = budget_observer_json,
         )
     }

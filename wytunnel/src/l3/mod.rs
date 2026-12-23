@@ -6,6 +6,7 @@
 //! - FakeTCP is disallowed in L3 pilot mode so L3 never shares the FakeTCP TUN interface.
 
 pub mod budget;
+pub mod confidence;
 pub mod policy;
 pub mod policy_gate;
 pub mod scheduler;
@@ -35,6 +36,7 @@ pub struct RustPacerConfig {
     pub rate_pps: u64,
     pub rate_bps: u64,
     pub burst_pkts: u64,
+    pub burst_bytes: u64,
 }
 
 /// Validated L3 pilot configuration.
@@ -48,10 +50,11 @@ pub struct L3Config {
     pub live_policy: Option<LivePolicyConfig>,
     pub budget_observe: Option<BudgetObserveConfig>,
     pub rust_pacer: Option<RustPacerConfig>,
+    pub diag_events_path: Option<PathBuf>,
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 18] {
+pub fn args() -> [Arg; 20] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -162,6 +165,18 @@ pub fn args() -> [Arg; 18] {
             .default_value("8")
             .value_parser(value_parser!(u64))
             .help("Experimental active Rust dataplane TX pacer burst allowance in packets"),
+        Arg::new("l3_tx_burst_bytes")
+            .long("l3-tx-burst-bytes")
+            .required(false)
+            .value_name("BYTES")
+            .default_value("0")
+            .value_parser(value_parser!(u64))
+            .help("Experimental active Rust dataplane TX pacer burst allowance in bytes (0 = burst_pkts * 1500)"),
+        Arg::new("l3_diag_events")
+            .long("l3-diag-events")
+            .required(false)
+            .value_name("PATH")
+            .help("Opt-in bounded CSV stage logger for synthetic W40T test probes only (off by default)"),
     ]
 }
 
@@ -312,15 +327,20 @@ impl L3Config {
         let pace_pps = *matches.get_one::<u64>("l3_tx_pace_pps").unwrap_or(&0);
         let pace_bps = *matches.get_one::<u64>("l3_tx_pace_bps").unwrap_or(&0);
         let burst_pkts = *matches.get_one::<u64>("l3_tx_burst_pkts").unwrap_or(&8);
+        let burst_bytes = *matches.get_one::<u64>("l3_tx_burst_bytes").unwrap_or(&0);
         let rust_pacer = if pace_pps > 0 || pace_bps > 0 {
             Some(RustPacerConfig {
                 rate_pps: pace_pps,
                 rate_bps: pace_bps,
                 burst_pkts: burst_pkts.max(1),
+                burst_bytes,
             })
         } else {
             None
         };
+        let diag_events_path = matches
+            .get_one::<String>("l3_diag_events")
+            .map(PathBuf::from);
 
         Ok(Some(Self {
             tun_name: tun_name.clone(),
@@ -331,6 +351,7 @@ impl L3Config {
             live_policy,
             budget_observe,
             rust_pacer,
+            diag_events_path,
         }))
     }
 }
