@@ -8,18 +8,279 @@
 //!
 //! Never logs packet payloads, PSK material, or user IP addresses.
 
+use crate::l3::confidence::monotonic_now_ns;
 use crate::l3::policy::{
-    ClientKey, ExitEndpoint, QueuedPacketGrant, RouteDecision, RouteQuery, RoutingPolicySnapshot,
+    ClientKey, ExitEndpoint, PolicyDropReason, QueuedPacketGrant, RouteDecision, RouteQuery,
+    RoutingPolicySnapshot,
 };
+use crate::l3::validate::{L3CidrPolicy, L3DropReason, L3PacketInfo, validate_ipv4_packet};
 use crate::metrics::Metrics;
 use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
+
+/// Explicitly expected routing action for one dataplane gate endpoint.
+///
+/// Direction & action contract:
+/// - Remote L3 tunnel endpoints (`wytunnel_client` outbound TX gate and `wytunnel_server` inbound
+///   egress verifier) handle forwarded client traffic (`src` = internal client IP, `dst` = external
+///   destination IP, real L4 `proto`/`dport`) and MUST ONLY admit [`ExpectedRouteAction::ForwardL3`].
+/// - A local bridge egress gate handles direct local exit traffic and MUST ONLY admit
+///   [`ExpectedRouteAction::LocalBridge`].
+/// - `ForwardL3` and `LocalBridge` are NEVER interchangeable, even if an endpoint carries the same
+///   `exit_id`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpectedRouteAction {
+    ForwardL3,
+    LocalBridge,
+}
+
+impl ExpectedRouteAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ForwardL3 => "forward_l3",
+            Self::LocalBridge => "local_bridge",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> io::Result<Self> {
+        match s {
+            "forward_l3" => Ok(Self::ForwardL3),
+            "local_bridge" => Ok(Self::LocalBridge),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid --l3-policy-action '{other}' (expected forward_l3 or local_bridge)"
+                ),
+            )),
+        }
+    }
+}
+
+/// Real packet routing context extracted strictly from a validated IPv4 packet header.
+/// Never fabricates UDP, port 0, country, or destination IP when missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketRouteContext {
+    pub client_ip: Ipv4Addr,
+    pub dst_ip: Ipv4Addr,
+    pub proto: u8,
+    /// `Some(dport)` for TCP (6) and UDP (17); `None` for portless protocols (e.g. ICMP = 1).
+    pub dport: Option<u16>,
+    pub is_ipv6: bool,
+}
+
+impl PacketRouteContext {
+    /// Builds routing context directly from a validated IPv4 [`L3PacketInfo`].
+    pub const fn from_validated(info: &L3PacketInfo) -> Self {
+        Self {
+            client_ip: info.src,
+            dst_ip: info.dst,
+            proto: info.proto,
+            dport: info.dport,
+            is_ipv6: false,
+        }
+    }
+
+    /// Parses raw L3 packet bytes into a verified [`PacketRouteContext`].
+    /// Explicitly distinguishes IPv6 (`NonIpv4`), fragments (`Fragment`), truncated IPv4/TCP/UDP
+    /// headers (`InvalidHeader`), and portless IPv4 protocols (`dport: None`, e.g. ICMP).
+    pub fn parse_raw_packet(pkt: &[u8], max_mtu: usize) -> Result<Self, L3DropReason> {
+        let info = validate_ipv4_packet(pkt, max_mtu, &L3CidrPolicy::AllowAll, true)?;
+        Ok(Self::from_validated(&info))
+    }
+}
+
+/// Structured result of one policy authorization check, carrying the exact snapshot version,
+/// decision reason, and expiration timestamp applied to that packet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyDecisionOutcome {
+    pub allowed: bool,
+    pub policy_version: u64,
+    pub reason: &'static str,
+    pub decision_epoch_sec: u64,
+    pub expires_at: u64,
+}
+
+/// Opt-in configuration for independent append-only JSONL audit logs (Lab 44 B3).
+#[derive(Clone, Debug)]
+pub struct PolicyAuditConfig {
+    pub run_id: String,
+    pub path_id: u16,
+    pub decisions_path: Option<PathBuf>,
+    pub decisions_source: String,
+    pub writes_path: Option<PathBuf>,
+    pub writes_source: String,
+}
+
+struct AuditWriterInner {
+    writer: BufWriter<File>,
+    run_id: String,
+    rows: u64,
+    dropped: u64,
+    errors: u64,
+    last_mono_ns: u64,
+    closed: bool,
+}
+
+/// Append-only single-process JSONL audit stream (`open`, data records, `close`).
+pub struct PolicyAuditStream {
+    inner: Mutex<AuditWriterInner>,
+}
+
+fn escape_json_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+impl PolicyAuditStream {
+    pub fn open(path: &Path, role: &str, source: &str, run_id: &str) -> io::Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        let mut writer = BufWriter::new(file);
+        let mono_ns = monotonic_now_ns();
+        writeln!(
+            writer,
+            "{{\"event\":\"open\",\"role\":\"{}\",\"source\":\"{}\",\"run\":\"{}\",\"mono_ns\":{}}}",
+            escape_json_str(role),
+            escape_json_str(source),
+            escape_json_str(run_id),
+            mono_ns
+        )?;
+        writer.flush()?;
+        Ok(Self {
+            inner: Mutex::new(AuditWriterInner {
+                writer,
+                run_id: run_id.to_string(),
+                rows: 0,
+                dropped: 0,
+                errors: 0,
+                last_mono_ns: mono_ns,
+                closed: false,
+            }),
+        })
+    }
+
+    pub fn record_decision(
+        &self,
+        event: &str,
+        id: u64,
+        path_id: Option<u16>,
+        outcome: PolicyDecisionOutcome,
+    ) -> u64 {
+        let Ok(mut g) = self.inner.lock() else {
+            return 0;
+        };
+        if g.closed {
+            return g.last_mono_ns;
+        }
+        let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
+        g.last_mono_ns = mono_ns;
+        let path_json = path_id.map_or_else(|| "null".to_string(), |p| p.to_string());
+        let line = format!(
+            "{{\"event\":\"{}\",\"run\":\"{}\",\"id\":{},\"path\":{},\"policy_rev\":{},\"reason\":\"{}\",\"decision_epoch_sec\":{},\"expires_at\":{},\"mono_ns\":{}}}",
+            escape_json_str(event),
+            escape_json_str(&g.run_id),
+            id,
+            path_json,
+            outcome.policy_version,
+            escape_json_str(outcome.reason),
+            outcome.decision_epoch_sec,
+            outcome.expires_at,
+            mono_ns,
+        );
+        if writeln!(g.writer, "{line}").is_ok() && g.writer.flush().is_ok() {
+            g.rows += 1;
+        } else {
+            g.errors += 1;
+            g.dropped += 1;
+        }
+        mono_ns
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tun_write_ok(
+        &self,
+        id: u64,
+        path_id: u16,
+        bytes: usize,
+        expected_bytes: usize,
+        decision_mono_ns: u64,
+        decision_epoch_sec: u64,
+        write_epoch_sec: u64,
+        expires_at: u64,
+    ) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.closed {
+            return;
+        }
+        let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
+        g.last_mono_ns = mono_ns;
+        let boundary_crossed =
+            expires_at > 0 && decision_epoch_sec < expires_at && write_epoch_sec >= expires_at;
+        let line = format!(
+            "{{\"event\":\"tun_write_ok\",\"run\":\"{}\",\"id\":{},\"path\":{},\"bytes\":{},\"expected_bytes\":{},\"decision_mono_ns\":{},\"decision_epoch_sec\":{},\"write_epoch_sec\":{},\"expires_at\":{},\"boundary_crossed\":{},\"mono_ns\":{}}}",
+            escape_json_str(&g.run_id),
+            id,
+            path_id,
+            bytes,
+            expected_bytes,
+            decision_mono_ns,
+            decision_epoch_sec,
+            write_epoch_sec,
+            expires_at,
+            boundary_crossed,
+            mono_ns,
+        );
+        if writeln!(g.writer, "{line}").is_ok() && g.writer.flush().is_ok() {
+            g.rows += 1;
+        } else {
+            g.errors += 1;
+            g.dropped += 1;
+        }
+    }
+
+    pub fn close(&self) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        if g.closed {
+            return;
+        }
+        g.closed = true;
+        let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
+        g.last_mono_ns = mono_ns;
+        let line = format!(
+            "{{\"event\":\"close\",\"run\":\"{}\",\"rows\":{},\"complete\":true,\"dropped\":{},\"errors\":{},\"mono_ns\":{}}}",
+            escape_json_str(&g.run_id),
+            g.rows,
+            g.dropped,
+            g.errors,
+            mono_ns
+        );
+        let _ = writeln!(g.writer, "{line}");
+        let _ = g.writer.flush();
+    }
+}
+
+impl Drop for PolicyAuditStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
 
 /// Hard bounds for the managed per-direction policy TX queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +305,10 @@ impl Default for PolicyQueueLimits {
 pub struct LivePolicyConfig {
     pub policy_path: PathBuf,
     pub exit_id: String,
+    pub expected_action: ExpectedRouteAction,
     pub expected_public_ip: Option<Ipv4Addr>,
     pub queue_limits: PolicyQueueLimits,
+    pub audit: Option<PolicyAuditConfig>,
 }
 
 struct HotPolicyHolder {
@@ -172,15 +435,19 @@ pub enum PendingReleaseDenied {
 
 struct QueuedItem<T> {
     grant: QueuedPacketGrant,
+    ctx: PacketRouteContext,
     enqueued_at: Instant,
     bytes: usize,
     payload: T,
 }
 
-/// Bounded, per-user fair-share queue enforcing independent grant re-verification before dequeue.
+/// Bounded, per-user fair-share queue enforcing independent grant + full-packet route
+/// re-verification before dequeue and before post-pacer release.
 pub struct LivePolicyTxGate<T> {
     holder: HotPolicyHolder,
     exit_id: String,
+    expected_action: ExpectedRouteAction,
+    expected_public_ip: Option<Ipv4Addr>,
     limits: PolicyQueueLimits,
     metrics: Arc<Metrics>,
     /// Per-user queues so socket count cannot starve other users sharing the same direction.
@@ -197,6 +464,8 @@ impl<T> LivePolicyTxGate<T> {
         Ok(Self {
             holder,
             exit_id: cfg.exit_id.clone(),
+            expected_action: cfg.expected_action,
+            expected_public_ip: cfg.expected_public_ip,
             limits: cfg.queue_limits,
             metrics,
             user_queues: HashMap::new(),
@@ -206,15 +475,29 @@ impl<T> LivePolicyTxGate<T> {
         })
     }
 
+    pub fn active_policy_version(&self) -> u64 {
+        self.holder.active_version()
+    }
+
     /// Refreshes policy from disk if changed and actively cancels any queued packet whose grant
-    /// is no longer valid under the updated snapshot.
+    /// or full packet route decision is no longer valid under the updated snapshot.
     pub fn refresh_and_purge(&mut self, now_sec: u64, now_inst: Instant) -> usize {
+        self.refresh_and_purge_collecting(now_sec, now_inst).len()
+    }
+
+    /// Same as [`refresh_and_purge`], returning cancelled `(payload, outcome)` entries for audit logging.
+    pub fn refresh_and_purge_collecting(
+        &mut self,
+        now_sec: u64,
+        now_inst: Instant,
+    ) -> Vec<(T, PolicyDecisionOutcome)> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
         }
-        let mut cancelled = 0usize;
+        let mut cancelled = Vec::new();
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
+        let active_ver = self.holder.active_version();
         let snap = self.holder.snapshot();
         for q in self.user_queues.values_mut() {
             let mut kept = VecDeque::with_capacity(q.len());
@@ -223,23 +506,46 @@ impl<T> LivePolicyTxGate<T> {
                     self.total_packets -= 1;
                     self.total_bytes -= item.bytes;
                     self.metrics.inc_dp_queue_drop_age();
-                    cancelled += 1;
+                    cancelled.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason: "max_wait_exceeded",
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
                     continue;
                 }
-                let ok = snap.is_some_and(|s| {
-                    now_sec < item.grant.expires_at
-                        && now_sec < s.expires_at
-                        && resolve_client_and_exit(s, item.grant.client_ip, &self.exit_id, now_sec)
-                            .is_some()
-                        && s.verify_queued_grant(&item.grant, now_sec).is_ok()
-                });
-                if ok {
-                    kept.push_back(item);
-                } else {
+                let check_res = match snap {
+                    Some(s) => verify_queued_packet_context(
+                        s,
+                        &item.ctx,
+                        &item.grant,
+                        &self.exit_id,
+                        self.expected_action,
+                        self.expected_public_ip,
+                        now_sec,
+                    ),
+                    None => Err("policy_unavailable"),
+                };
+                if let Err(reason) = check_res {
                     self.total_packets -= 1;
                     self.total_bytes -= item.bytes;
                     self.metrics.inc_dp_queue_cancelled();
-                    cancelled += 1;
+                    cancelled.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason,
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
+                } else {
+                    kept.push_back(item);
                 }
             }
             *q = kept;
@@ -249,40 +555,76 @@ impl<T> LivePolicyTxGate<T> {
         cancelled
     }
 
-    /// Resolves confirmed policy context for `client_ip` on `self.exit_id` and enqueues `payload`
-    /// if policy permits and bounds allow. Never fabricates a user from `session_id`.
+    /// Resolves confirmed policy context for the real packet fields `ctx` on `self.exit_id` with
+    /// exact `self.expected_action`, and enqueues `payload` if policy permits and bounds allow.
+    /// Never fabricates a user, destination IP, protocol, or port.
     pub fn enqueue(
         &mut self,
-        client_ip: Ipv4Addr,
+        ctx: PacketRouteContext,
         payload_bytes: usize,
         payload: T,
         now_sec: u64,
         now_inst: Instant,
-    ) -> bool {
+    ) -> Result<PolicyDecisionOutcome, PolicyDecisionOutcome> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
         }
+        let active_ver = self.holder.active_version();
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_dp_queue_drop_policy();
-            return false;
+            return Err(PolicyDecisionOutcome {
+                allowed: false,
+                policy_version: active_ver,
+                reason: "policy_unavailable",
+                decision_epoch_sec: now_sec,
+                expires_at: 0,
+            });
         };
-        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id, now_sec)
-        else {
-            self.metrics.inc_dp_queue_drop_policy();
-            return false;
+        let (key, ep) = match resolve_packet_and_exit(
+            snap,
+            &ctx,
+            &self.exit_id,
+            self.expected_action,
+            self.expected_public_ip,
+            now_sec,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                self.metrics.inc_dp_queue_drop_policy();
+                return Err(PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap.version,
+                    reason,
+                    decision_epoch_sec: now_sec,
+                    expires_at: snap.expires_at,
+                });
+            }
         };
         let grant = build_grant(snap, key, ep);
-        if snap.verify_queued_grant(&grant, now_sec).is_err() {
+        if let Err(reason) = snap.verify_queued_grant(&grant, now_sec) {
             self.metrics.inc_dp_queue_drop_policy();
-            return false;
+            return Err(PolicyDecisionOutcome {
+                allowed: false,
+                policy_version: snap.version,
+                reason: reason.as_str(),
+                decision_epoch_sec: now_sec,
+                expires_at: snap.expires_at,
+            });
         }
         if self.total_packets + 1 > self.limits.max_packets
             || self.total_bytes + payload_bytes > self.limits.max_bytes
         {
             self.metrics.inc_dp_queue_drop_capacity();
-            return false;
+            return Err(PolicyDecisionOutcome {
+                allowed: false,
+                policy_version: snap.version,
+                reason: "queue_capacity_full",
+                decision_epoch_sec: now_sec,
+                expires_at: snap.expires_at,
+            });
         }
+        let exp = grant.expires_at;
         let user_id = grant.user_id.clone();
         let entry = self.user_queues.entry(user_id.clone()).or_default();
         if entry.is_empty() && !self.user_order.contains(&user_id) {
@@ -290,6 +632,7 @@ impl<T> LivePolicyTxGate<T> {
         }
         entry.push_back(QueuedItem {
             grant,
+            ctx,
             enqueued_at: now_inst,
             bytes: payload_bytes,
             payload,
@@ -297,29 +640,59 @@ impl<T> LivePolicyTxGate<T> {
         self.total_packets += 1;
         self.total_bytes += payload_bytes;
         self.metrics.inc_dp_queue_enqueued();
-        true
+        Ok(PolicyDecisionOutcome {
+            allowed: true,
+            policy_version: snap.version,
+            reason: "enqueued",
+            decision_epoch_sec: now_sec,
+            expires_at: exp,
+        })
     }
 
-    /// Dequeues the next fair-share per-user packet after re-checking both queue wait bound
-    /// and `verify_queued_grant` against the latest policy snapshot.
+    /// Dequeues the next fair-share per-user packet after re-checking queue wait bound,
+    /// full packet route resolution, and `verify_queued_grant` against the latest snapshot.
     pub fn dequeue_next(&mut self, now_sec: u64, now_inst: Instant) -> Option<T> {
         self.dequeue_next_with_grant(now_sec, now_inst)
-            .map(|(payload, _, _)| payload)
+            .map(|(payload, _, _, _, _)| payload)
     }
 
-    /// Same as [`dequeue_next`], also returning the verified [`QueuedPacketGrant`] and enqueue
-    /// timestamp so downstream waiters (e.g. `pending_paced`) can re-authorize immediately before
-    /// final release without ever re-granting an expired, revoked, or IP-drifted packet.
+    /// Same as [`dequeue_next`], returning `(payload, grant, ctx, enqueued_at, outcome)` so
+    /// downstream waiters (e.g. `pending_paced`) can re-authorize with full packet context
+    /// immediately before final release without ever re-granting an expired, revoked,
+    /// rule-changed, or IP-drifted packet.
     pub fn dequeue_next_with_grant(
         &mut self,
         now_sec: u64,
         now_inst: Instant,
-    ) -> Option<(T, QueuedPacketGrant, Instant)> {
+    ) -> Option<(
+        T,
+        QueuedPacketGrant,
+        PacketRouteContext,
+        Instant,
+        PolicyDecisionOutcome,
+    )> {
+        let mut dropped = Vec::new();
+        self.dequeue_next_with_grant_and_drops(now_sec, now_inst, &mut dropped)
+    }
+
+    pub fn dequeue_next_with_grant_and_drops(
+        &mut self,
+        now_sec: u64,
+        now_inst: Instant,
+        dropped_out: &mut Vec<(T, PolicyDecisionOutcome)>,
+    ) -> Option<(
+        T,
+        QueuedPacketGrant,
+        PacketRouteContext,
+        Instant,
+        PolicyDecisionOutcome,
+    )> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
         }
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
+        let active_ver = self.holder.active_version();
         while let Some(user_id) = self.user_order.pop_front() {
             let Some(q) = self.user_queues.get_mut(&user_id) else {
                 continue;
@@ -329,27 +702,66 @@ impl<T> LivePolicyTxGate<T> {
                 self.total_bytes -= item.bytes;
                 if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
                     self.metrics.inc_dp_queue_drop_age();
+                    dropped_out.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason: "max_wait_exceeded",
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
                     continue;
                 }
                 self.metrics.inc_dp_queue_policy_rechecked();
-                let valid = self.holder.snapshot().is_some_and(|s| {
-                    now_sec < item.grant.expires_at
-                        && now_sec < s.expires_at
-                        && resolve_client_and_exit(s, item.grant.client_ip, &self.exit_id, now_sec)
-                            .is_some()
-                        && s.verify_queued_grant(&item.grant, now_sec).is_ok()
-                });
-                if !valid {
+                let check_res = match self.holder.snapshot() {
+                    Some(s) => verify_queued_packet_context(
+                        s,
+                        &item.ctx,
+                        &item.grant,
+                        &self.exit_id,
+                        self.expected_action,
+                        self.expected_public_ip,
+                        now_sec,
+                    ),
+                    None => Err("policy_unavailable"),
+                };
+                if let Err(reason) = check_res {
                     self.metrics.inc_dp_queue_cancelled();
+                    dropped_out.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason,
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
                     continue;
                 }
+                let snap_ver = self.holder.active_version();
+                let exp = item.grant.expires_at;
                 if !q.is_empty() {
                     self.user_order.push_back(user_id);
                 } else {
                     self.user_queues.remove(&user_id);
                 }
                 self.metrics.inc_dp_queue_dequeued();
-                return Some((item.payload, item.grant, item.enqueued_at));
+                return Some((
+                    item.payload,
+                    item.grant,
+                    item.ctx,
+                    item.enqueued_at,
+                    PolicyDecisionOutcome {
+                        allowed: true,
+                        policy_version: snap_ver,
+                        reason: "dequeued_verified",
+                        decision_epoch_sec: now_sec,
+                        expires_at: exp,
+                    },
+                ));
             }
             self.user_queues.remove(&user_id);
         }
@@ -360,13 +772,16 @@ impl<T> LivePolicyTxGate<T> {
     /// Reads/reloads policy first, then re-samples current timestamps (`now_sec`, `now_inst`)
     /// so even a slow reload cannot slip past `expires_at` or `max_wait_ms` (both inclusive:
     /// `now >= expires_at` and `age >= Duration::from_millis(max_wait_ms)` are denied!).
+    /// Re-evaluates the FULL packet route decision (`ctx`) on the latest snapshot, verifying user,
+    /// action, allowed country, exit, pinned IP, generation, expiry, and `max_wait`.
     pub fn reauthorize_pending_release<FSec, FInst>(
         &mut self,
         grant: &QueuedPacketGrant,
+        ctx: &PacketRouteContext,
         enqueued_at: Instant,
         now_sec_fn: FSec,
         now_inst_fn: FInst,
-    ) -> Result<(), PendingReleaseDenied>
+    ) -> Result<PolicyDecisionOutcome, (PendingReleaseDenied, PolicyDecisionOutcome)>
     where
         FSec: Fn() -> u64,
         FInst: Fn() -> Instant,
@@ -378,30 +793,79 @@ impl<T> LivePolicyTxGate<T> {
         }
         let now_inst = now_inst_fn();
         let now_sec = now_sec_fn();
+        let active_ver = self.holder.active_version();
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         if now_inst.saturating_duration_since(enqueued_at) >= max_wait {
             self.metrics.inc_dp_queue_drop_age();
-            return Err(PendingReleaseDenied::AgeExceeded);
+            return Err((
+                PendingReleaseDenied::AgeExceeded,
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: active_ver,
+                    reason: "max_wait_exceeded",
+                    decision_epoch_sec: now_sec,
+                    expires_at: grant.expires_at,
+                },
+            ));
         }
         self.metrics.inc_dp_queue_policy_rechecked();
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_dp_queue_cancelled();
             self.metrics.inc_l3_policy_drops();
-            return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
+            return Err((
+                PendingReleaseDenied::PolicyRevokedOrChanged,
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: active_ver,
+                    reason: "policy_unavailable",
+                    decision_epoch_sec: now_sec,
+                    expires_at: grant.expires_at,
+                },
+            ));
         };
         if now_sec >= grant.expires_at || now_sec >= snap.expires_at {
             self.metrics.inc_dp_queue_cancelled();
             self.metrics.inc_l3_policy_drops();
-            return Err(PendingReleaseDenied::PolicyExpiredAtBoundary);
+            return Err((
+                PendingReleaseDenied::PolicyExpiredAtBoundary,
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap.version,
+                    reason: "policy_expired",
+                    decision_epoch_sec: now_sec,
+                    expires_at: grant.expires_at.min(snap.expires_at),
+                },
+            ));
         }
-        if resolve_client_and_exit(snap, grant.client_ip, &self.exit_id, now_sec).is_none()
-            || snap.verify_queued_grant(grant, now_sec).is_err()
-        {
+        if let Err(reason) = verify_queued_packet_context(
+            snap,
+            ctx,
+            grant,
+            &self.exit_id,
+            self.expected_action,
+            self.expected_public_ip,
+            now_sec,
+        ) {
             self.metrics.inc_dp_queue_cancelled();
             self.metrics.inc_l3_policy_drops();
-            return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
+            return Err((
+                PendingReleaseDenied::PolicyRevokedOrChanged,
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap.version,
+                    reason,
+                    decision_epoch_sec: now_sec,
+                    expires_at: grant.expires_at.min(snap.expires_at),
+                },
+            ));
         }
-        Ok(())
+        Ok(PolicyDecisionOutcome {
+            allowed: true,
+            policy_version: snap.version,
+            reason: "reauthorized_release",
+            decision_epoch_sec: now_sec,
+            expires_at: grant.expires_at.min(snap.expires_at),
+        })
     }
 
     pub fn policy_revision(&self) -> u64 {
@@ -421,10 +885,12 @@ impl<T> LivePolicyTxGate<T> {
     }
 }
 
-/// Live exit-node pre-egress verifier executing `verify_egress_release` before TUN delivery.
+/// Live exit-node pre-egress verifier executing full packet routing + `verify_egress_release`
+/// before TUN delivery.
 pub struct LiveEgressVerifier {
     holder: HotPolicyHolder,
     exit_id: String,
+    expected_action: ExpectedRouteAction,
     expected_public_ip: Option<Ipv4Addr>,
     metrics: Arc<Metrics>,
 }
@@ -436,72 +902,248 @@ impl LiveEgressVerifier {
         Ok(Self {
             holder,
             exit_id: cfg.exit_id.clone(),
+            expected_action: cfg.expected_action,
             expected_public_ip: cfg.expected_public_ip,
             metrics,
         })
     }
 
-    /// Verifies that `client_ip` holds an active, non-expired, IP-pinned grant on `self.exit_id`
-    /// right before releasing the packet onto the exit TUN interface.
-    pub fn verify_inbound_release(&mut self, client_ip: Ipv4Addr, now_sec: u64) -> bool {
+    pub fn active_policy_version(&self) -> u64 {
+        self.holder.active_version()
+    }
+
+    /// Forces a policy refresh check on periodic reap ticks so lazy-loaded policies stay current.
+    pub fn refresh(&mut self, now_sec: u64) -> bool {
+        let changed = self.holder.reload_if_changed(now_sec).unwrap_or(false);
+        if changed {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
+        changed
+    }
+
+    /// Verifies that the real packet `ctx` holds an active, non-expired, action-matched,
+    /// IP-pinned grant on `self.exit_id` right before releasing the packet onto the exit TUN.
+    pub fn verify_inbound_release(
+        &mut self,
+        ctx: &PacketRouteContext,
+        now_sec: u64,
+    ) -> PolicyDecisionOutcome {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
         }
+        let active_ver = self.holder.active_version();
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_egress_rejected();
-            return false;
+            return PolicyDecisionOutcome {
+                allowed: false,
+                policy_version: active_ver,
+                reason: "policy_unavailable",
+                decision_epoch_sec: now_sec,
+                expires_at: 0,
+            };
         };
-        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id, now_sec)
-        else {
-            self.metrics.inc_egress_rejected();
-            return false;
+        let (key, ep) = match resolve_packet_and_exit(
+            snap,
+            ctx,
+            &self.exit_id,
+            self.expected_action,
+            self.expected_public_ip,
+            now_sec,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                self.metrics.inc_egress_rejected();
+                return PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap.version,
+                    reason,
+                    decision_epoch_sec: now_sec,
+                    expires_at: snap.expires_at,
+                };
+            }
         };
         let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
         let grant = build_grant(snap, key, ep);
         match snap.verify_egress_release(&grant, expected_ip, now_sec) {
             Ok(()) => {
                 self.metrics.inc_egress_verified();
-                true
+                PolicyDecisionOutcome {
+                    allowed: true,
+                    policy_version: snap.version,
+                    reason: "egress_verified",
+                    decision_epoch_sec: now_sec,
+                    expires_at: snap.expires_at,
+                }
             }
-            Err(_) => {
+            Err(reason) => {
                 self.metrics.inc_egress_rejected();
-                false
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap.version,
+                    reason: reason.as_str(),
+                    decision_epoch_sec: now_sec,
+                    expires_at: snap.expires_at,
+                }
             }
         }
     }
 }
 
-fn resolve_client_and_exit<'a>(
-    snap: &'a RoutingPolicySnapshot,
-    client_ip: Ipv4Addr,
+fn verify_queued_packet_context(
+    snap: &RoutingPolicySnapshot,
+    ctx: &PacketRouteContext,
+    grant: &QueuedPacketGrant,
     exit_id: &str,
+    expected_action: ExpectedRouteAction,
+    expected_public_ip: Option<Ipv4Addr>,
     now_sec: u64,
-) -> Option<(&'a ClientKey, &'a ExitEndpoint)> {
-    if now_sec >= snap.expires_at {
-        return None;
+) -> Result<(), &'static str> {
+    if now_sec >= grant.expires_at || now_sec >= snap.expires_at {
+        return Err(PolicyDropReason::PolicyExpired.as_str());
     }
-    let ep = snap.exits.get(exit_id)?;
-    let key = snap.keys.values().find(|k| k.client_ip == client_ip)?;
+    let (key, ep) = resolve_packet_and_exit(
+        snap,
+        ctx,
+        exit_id,
+        expected_action,
+        expected_public_ip,
+        now_sec,
+    )?;
+    if key.key_id != grant.key_id
+        || key.user_id != grant.user_id
+        || key.client_ip != grant.client_ip
+    {
+        return Err(PolicyDropReason::FlowRevoked.as_str());
+    }
+    if ep.exit_id != grant.exit_id
+        || ep.public_ip != grant.public_ip
+        || ep.country != grant.country
+        || ep.node_id != grant.node_id
+        || ep.bridge_id != grant.bridge_id
+        || ep.tunnel_if != grant.tunnel_if
+    {
+        return Err(PolicyDropReason::ExitBindingChanged.as_str());
+    }
+    snap.verify_queued_grant(grant, now_sec)
+        .map_err(PolicyDropReason::as_str)
+}
+
+fn resolve_packet_and_exit<'a>(
+    snap: &'a RoutingPolicySnapshot,
+    ctx: &PacketRouteContext,
+    exit_id: &str,
+    expected_action: ExpectedRouteAction,
+    expected_public_ip: Option<Ipv4Addr>,
+    now_sec: u64,
+) -> Result<(&'a ClientKey, &'a ExitEndpoint), &'static str> {
+    if now_sec >= snap.expires_at {
+        return Err(PolicyDropReason::PolicyExpired.as_str());
+    }
+    if ctx.is_ipv6 {
+        return Err(PolicyDropReason::Ipv6Blocked.as_str());
+    }
+    if ctx.client_ip.is_unspecified() || ctx.dst_ip.is_unspecified() {
+        return Err("unspecified_ip");
+    }
+    // Distinguish port-bearing protocols (TCP/UDP) with missing/truncated ports from portless protocols.
+    if matches!(ctx.proto, 6 | 17) && ctx.dport.is_none() {
+        return Err("incomplete_l4_header");
+    }
+    if !matches!(ctx.proto, 6 | 17) && ctx.dport.is_some() {
+        return Err("unexpected_port_for_portless_proto");
+    }
+    let Some(ep) = snap.exits.get(exit_id) else {
+        return Err(PolicyDropReason::PinnedExitUnavailable.as_str());
+    };
+    let Some(key) = snap
+        .keys
+        .values()
+        .find(|k| !k.revoked && k.client_ip == ctx.client_ip)
+        .or_else(|| snap.keys.values().find(|k| k.client_ip == ctx.client_ip))
+    else {
+        return Err(PolicyDropReason::UnknownOrRevokedKey.as_str());
+    };
     let decision = snap.resolve(&RouteQuery {
         key_id: &key.key_id,
-        dst_ip: None,
+        dst_ip: Some(ctx.dst_ip),
         dst_country: None,
-        proto: 17,
-        dport: 0,
-        is_ipv6: false,
+        proto: ctx.proto,
+        dport: ctx.dport.unwrap_or(0),
+        is_ipv6: ctx.is_ipv6,
         now_epoch_sec: now_sec,
     });
-    match decision {
-        RouteDecision::ForwardL3 {
-            exit_id: ref resolved_exit,
-            ..
+    match (expected_action, decision) {
+        (
+            ExpectedRouteAction::ForwardL3,
+            RouteDecision::ForwardL3 {
+                exit_id: resolved_exit,
+                public_ip,
+                country,
+                node_id,
+                bridge_id,
+                tunnel_if,
+                ..
+            },
+        ) => {
+            if ep.is_local_bridge {
+                return Err("action_mismatch");
+            }
+            if resolved_exit != exit_id {
+                return Err("exit_mismatch");
+            }
+            if public_ip != ep.public_ip
+                || country != ep.country
+                || node_id != ep.node_id
+                || bridge_id != ep.bridge_id
+                || tunnel_if != ep.tunnel_if
+            {
+                return Err(PolicyDropReason::ExitBindingChanged.as_str());
+            }
+            if let Some(exp_ip) = expected_public_ip
+                && public_ip != exp_ip
+            {
+                return Err(PolicyDropReason::ExitBindingChanged.as_str());
+            }
+            Ok((key, ep))
         }
-        | RouteDecision::LocalBridge {
-            exit_id: ref resolved_exit,
-            ..
-        } if resolved_exit == exit_id => Some((key, ep)),
-        _ => None,
+        (
+            ExpectedRouteAction::LocalBridge,
+            RouteDecision::LocalBridge {
+                exit_id: resolved_exit,
+                public_ip,
+                country,
+                bridge_id,
+                tunnel_if,
+                ..
+            },
+        ) => {
+            if !ep.is_local_bridge {
+                return Err("action_mismatch");
+            }
+            if resolved_exit != exit_id {
+                return Err("exit_mismatch");
+            }
+            if public_ip != ep.public_ip
+                || country != ep.country
+                || bridge_id != ep.bridge_id
+                || tunnel_if != ep.tunnel_if
+            {
+                return Err(PolicyDropReason::ExitBindingChanged.as_str());
+            }
+            if let Some(exp_ip) = expected_public_ip
+                && public_ip != exp_ip
+            {
+                return Err(PolicyDropReason::ExitBindingChanged.as_str());
+            }
+            Ok((key, ep))
+        }
+        (ExpectedRouteAction::ForwardL3, RouteDecision::LocalBridge { .. })
+        | (ExpectedRouteAction::LocalBridge, RouteDecision::ForwardL3 { .. }) => {
+            Err("action_mismatch")
+        }
+        (_, RouteDecision::Drop { reason, .. }) => Err(reason.as_str()),
     }
 }
 
@@ -570,6 +1212,26 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
+    fn ctx_udp(client_ip: Ipv4Addr, dst_ip: Ipv4Addr, dport: u16) -> PacketRouteContext {
+        PacketRouteContext {
+            client_ip,
+            dst_ip,
+            proto: 17,
+            dport: Some(dport),
+            is_ipv6: false,
+        }
+    }
+
+    fn ctx_tcp(client_ip: Ipv4Addr, dst_ip: Ipv4Addr, dport: u16) -> PacketRouteContext {
+        PacketRouteContext {
+            client_ip,
+            dst_ip,
+            proto: 6,
+            dport: Some(dport),
+            is_ipv6: false,
+        }
+    }
+
     #[test]
     fn live_tx_gate_fair_shares_by_user_enforces_bounds_and_cancels_on_revoke() {
         let dir = std::env::temp_dir().join(format!("wt_live_gate_{}", std::process::id()));
@@ -583,24 +1245,72 @@ mod tests {
         let cfg = LivePolicyConfig {
             policy_path: pol_path.clone(),
             exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
             queue_limits: PolicyQueueLimits {
                 max_packets: 4,
                 max_bytes: 5000,
                 max_wait_ms: 100,
             },
+            audit: None,
         };
         let mut gate = LivePolicyTxGate::open(&cfg, metrics.clone()).unwrap();
         let t0 = Instant::now();
         let now = now_epoch_sec();
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
 
         // Alice enqueues 3 packets, Bob enqueues 1 packet -> round-robin must serve Alice, Bob, Alice...
-        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 2), 1000, "a1", now, t0));
-        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 2), 1000, "a2", now, t0));
-        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 2), 1000, "a3", now, t0));
-        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 3), 1000, "b1", now, t0));
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                1000,
+                "a1",
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                1000,
+                "a2",
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                1000,
+                "a3",
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 3), dst, 443),
+                1000,
+                "b1",
+                now,
+                t0
+            )
+            .is_ok()
+        );
         // 5th packet hits max_packets=4 bound!
-        assert!(!gate.enqueue(Ipv4Addr::new(10, 240, 0, 3), 1000, "b2", now, t0));
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 3), dst, 443),
+                1000,
+                "b2",
+                now,
+                t0
+            )
+            .is_err()
+        );
 
         assert_eq!(gate.dequeue_next(now, t0), Some("a1"));
         assert_eq!(gate.dequeue_next(now, t0), Some("b1"));
@@ -619,13 +1329,25 @@ mod tests {
 
         // Exit-node verifier rejects revoked Alice and mismatched public IP, accepts valid Bob.
         let mut verifier = LiveEgressVerifier::open(&cfg, metrics.clone()).unwrap();
-        assert!(!verifier.verify_inbound_release(Ipv4Addr::new(10, 240, 0, 2), now + 1));
-        assert!(verifier.verify_inbound_release(Ipv4Addr::new(10, 240, 0, 3), now + 1));
+        assert!(
+            !verifier
+                .verify_inbound_release(&ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443), now + 1)
+                .allowed
+        );
+        assert!(
+            verifier
+                .verify_inbound_release(&ctx_udp(Ipv4Addr::new(10, 240, 0, 3), dst, 443), now + 1)
+                .allowed
+        );
 
         // Inventory IP drift on exit node -> rejected!
         std::thread::sleep(Duration::from_millis(20));
         write_test_policy(&pol_path, 3, false, Ipv4Addr::new(203, 0, 113, 99));
-        assert!(!verifier.verify_inbound_release(Ipv4Addr::new(10, 240, 0, 3), now + 2));
+        assert!(
+            !verifier
+                .verify_inbound_release(&ctx_udp(Ipv4Addr::new(10, 240, 0, 3), dst, 443), now + 2)
+                .allowed
+        );
         let snap2 = metrics.to_json();
         assert!(snap2.contains("\"egressVerifiedPackets\":1"));
         assert!(snap2.contains("\"egressRejectedPackets\":2"));
@@ -641,12 +1363,15 @@ mod tests {
         let pol_path = dir.join("policy.txt");
         let ip1 = Ipv4Addr::new(203, 0, 113, 11);
         let ip2 = Ipv4Addr::new(203, 0, 113, 22);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
         let metrics = Metrics::new("client", "l3", false, None, 1);
         let cfg = LivePolicyConfig {
             policy_path: pol_path.clone(),
             exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
             queue_limits: PolicyQueueLimits::default(),
+            audit: None,
         };
 
         // Start with version 2 -> persisted into policy.txt.hwm
@@ -658,18 +1383,47 @@ mod tests {
         write_test_policy(&pol_path, 2, true, ip2);
         let now = now_epoch_sec();
         assert_eq!(gate.refresh_and_purge(now, Instant::now()), 0);
-        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 1, now, Instant::now()));
+        assert!(
+            gate.enqueue(
+                ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                100,
+                1,
+                now,
+                Instant::now()
+            )
+            .is_ok()
+        );
         drop(gate);
 
         // Simulate process restart with older version=1 on disk -> MUST fail closed (rollback blocked by .hwm)!
         write_test_policy(&pol_path, 1, false, ip1);
         let mut gate_restarted = LivePolicyTxGate::<u8>::open(&cfg, metrics.clone()).unwrap();
-        assert!(!gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 2, now, Instant::now()));
+        assert!(
+            gate_restarted
+                .enqueue(
+                    ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                    100,
+                    2,
+                    now,
+                    Instant::now()
+                )
+                .is_err()
+        );
         assert!(metrics.to_json().contains("\"l3PolicyVersion\":0"));
 
         // Advancing strictly to version=3 succeeds and updates .hwm!
         write_test_policy(&pol_path, 3, false, ip1);
-        assert!(gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 3, now, Instant::now()));
+        assert!(
+            gate_restarted
+                .enqueue(
+                    ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                    100,
+                    3,
+                    now,
+                    Instant::now()
+                )
+                .is_ok()
+        );
         assert!(metrics.to_json().contains("\"l3PolicyVersion\":3"));
 
         // Mismatched pinned exit (alice pinned to nl-1b while gate handles nl-1a) -> REJECTED!
@@ -683,9 +1437,321 @@ mod tests {
              rule key=alice-k match=default action=pin_ip:nl-1b\n"
         );
         fs::write(&pol_path, mismatch_pol).unwrap();
-        assert!(!gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 4, now, Instant::now()));
+        assert!(
+            gate_restarted
+                .enqueue(
+                    ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443),
+                    100,
+                    4,
+                    now,
+                    Instant::now()
+                )
+                .is_err()
+        );
         let mut ver = LiveEgressVerifier::open(&cfg, metrics.clone()).unwrap();
-        assert!(!ver.verify_inbound_release(Ipv4Addr::new(10, 240, 0, 2), now));
+        assert!(
+            !ver.verify_inbound_release(&ctx_udp(Ipv4Addr::new(10, 240, 0, 2), dst, 443), now)
+                .allowed
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab44_a1_real_packet_routing_action_match_ports_proto_and_same_exit_id() {
+        let dir = std::env::temp_dir().join(format!("wt_l44_a1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip_de_a = Ipv4Addr::new(198, 51, 100, 1);
+        let ip_de_b = Ipv4Addr::new(198, 51, 100, 2);
+        let ip_nl_a = Ipv4Addr::new(203, 0, 113, 11);
+        let ip_br = Ipv4Addr::new(192, 0, 2, 10);
+
+        // Two users A/B allowed DE with different pins; one user (alice) has multiple destinations
+        // with different actions: same IP (198.18.0.10) port 443 TCP -> de-1a, UDP -> nl-1a,
+        // port 8443 TCP -> drop, DNS port 53 -> local_bridge:br-local, CIDR 198.18.1.0/24 -> br-local.
+        let pol_v1 = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de_a} if=wl3c0 status=healthy geo=verified\n\
+             exit id=de-1b bridge=br-1 node=de-2 country=DE ip={ip_de_b} if=wl3c1 status=healthy geo=verified\n\
+             exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip_nl_a} if=wl3c2 status=healthy geo=verified\n\
+             exit id=br-local bridge=br-1 node=br-1 country=RU ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
+             scope level=global id=* allow_countries=DE,NL,RU allow_local_bridge=true\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             key id=bob-k user=bob client_ip=10.240.0.3 revoked=false grant_gen=1\n\
+             rule key=alice-k match=tcp:198.18.0.10/32:443 action=pin_ip:de-1a\n\
+             rule key=alice-k match=udp:198.18.0.10/32:443 action=pin_ip:nl-1a\n\
+             rule key=alice-k match=tcp:198.18.0.10/32:8443 action=drop\n\
+             rule key=alice-k match=dns:198.18.0.10/32 action=pin_local:br-local\n\
+             rule key=alice-k match=cidr:198.18.1.0/24 action=pin_local:br-local\n\
+             rule key=alice-k match=default action=pin_ip:de-1a\n\
+             rule key=bob-k match=default action=pin_ip:de-1b\n"
+        );
+        fs::write(&pol_path, &pol_v1).unwrap();
+
+        let make_cfg =
+            |exit_id: &str, action: ExpectedRouteAction, ip: Ipv4Addr| LivePolicyConfig {
+                policy_path: pol_path.clone(),
+                exit_id: exit_id.into(),
+                expected_action: action,
+                expected_public_ip: Some(ip),
+                queue_limits: PolicyQueueLimits::default(),
+                audit: None,
+            };
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut gate_de_a = LivePolicyTxGate::<u32>::open(
+            &make_cfg("de-1a", ExpectedRouteAction::ForwardL3, ip_de_a),
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut gate_de_b = LivePolicyTxGate::<u32>::open(
+            &make_cfg("de-1b", ExpectedRouteAction::ForwardL3, ip_de_b),
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut gate_nl_a = LivePolicyTxGate::<u32>::open(
+            &make_cfg("nl-1a", ExpectedRouteAction::ForwardL3, ip_nl_a),
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut gate_local = LivePolicyTxGate::<u32>::open(
+            &make_cfg("br-local", ExpectedRouteAction::LocalBridge, ip_br),
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut ver_de_a = LiveEgressVerifier::open(
+            &make_cfg("de-1a", ExpectedRouteAction::ForwardL3, ip_de_a),
+            metrics.clone(),
+        )
+        .unwrap();
+
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let bob = Ipv4Addr::new(10, 240, 0, 3);
+        let same_ip = Ipv4Addr::new(198, 18, 0, 10);
+        let local_dst = Ipv4Addr::new(198, 18, 1, 55);
+        let t0 = Instant::now();
+
+        // 1) Users A & B same country DE, different pins -> strict isolation!
+        assert!(
+            gate_de_a
+                .enqueue(ctx_tcp(alice, same_ip, 443), 100, 1, now, t0)
+                .is_ok()
+        );
+        assert!(
+            gate_de_b
+                .enqueue(ctx_tcp(alice, same_ip, 443), 100, 2, now, t0)
+                .is_err()
+        );
+        assert!(
+            gate_de_b
+                .enqueue(ctx_tcp(bob, same_ip, 443), 100, 3, now, t0)
+                .is_ok()
+        );
+        assert!(
+            gate_de_a
+                .enqueue(ctx_tcp(bob, same_ip, 443), 100, 4, now, t0)
+                .is_err()
+        );
+
+        // 2) Same IP, different ports and TCP vs UDP:
+        //    TCP:443 -> de-1a ONLY; UDP:443 -> nl-1a ONLY; TCP:8443 -> DROP everywhere!
+        assert!(
+            gate_nl_a
+                .enqueue(ctx_tcp(alice, same_ip, 443), 100, 5, now, t0)
+                .is_err()
+        );
+        assert!(
+            gate_nl_a
+                .enqueue(ctx_udp(alice, same_ip, 443), 100, 6, now, t0)
+                .is_ok()
+        );
+        assert!(
+            gate_de_a
+                .enqueue(ctx_udp(alice, same_ip, 443), 100, 7, now, t0)
+                .is_err()
+        );
+        assert!(
+            gate_de_a
+                .enqueue(ctx_tcp(alice, same_ip, 8443), 100, 8, now, t0)
+                .is_err()
+        );
+        assert!(
+            gate_nl_a
+                .enqueue(ctx_tcp(alice, same_ip, 8443), 100, 9, now, t0)
+                .is_err()
+        );
+
+        // 3) Same IP port 53 (DNS) & local CIDR -> LocalBridge ONLY, REJECTED on ForwardL3!
+        assert!(
+            gate_local
+                .enqueue(ctx_udp(alice, same_ip, 53), 100, 10, now, t0)
+                .is_ok()
+        );
+        assert!(
+            gate_de_a
+                .enqueue(ctx_udp(alice, same_ip, 53), 100, 11, now, t0)
+                .is_err()
+        );
+        assert!(
+            gate_local
+                .enqueue(ctx_tcp(alice, local_dst, 443), 100, 12, now, t0)
+                .is_ok()
+        );
+        assert!(
+            gate_de_a
+                .enqueue(ctx_tcp(alice, local_dst, 443), 100, 13, now, t0)
+                .is_err()
+        );
+        // Exit verifier on de-1a also rejects Alice's UDP:443 (pinned to nl-1a) and TCP:8443 (drop)
+        assert!(
+            ver_de_a
+                .verify_inbound_release(&ctx_tcp(alice, same_ip, 443), now)
+                .allowed
+        );
+        assert!(
+            !ver_de_a
+                .verify_inbound_release(&ctx_udp(alice, same_ip, 443), now)
+                .allowed
+        );
+        assert!(
+            !ver_de_a
+                .verify_inbound_release(&ctx_tcp(alice, same_ip, 8443), now)
+                .allowed
+        );
+        assert!(
+            !ver_de_a
+                .verify_inbound_release(&ctx_tcp(alice, local_dst, 443), now)
+                .allowed
+        );
+
+        // 4) Portless protocol (ICMP proto=1, dport=None) vs incomplete TCP/UDP (dport=None) vs IPv6!
+        let icmp_ctx = PacketRouteContext {
+            client_ip: alice,
+            dst_ip: same_ip,
+            proto: 1,
+            dport: None,
+            is_ipv6: false,
+        };
+        assert!(gate_de_a.enqueue(icmp_ctx, 84, 14, now, t0).is_ok());
+        let trunc_tcp_ctx = PacketRouteContext {
+            client_ip: alice,
+            dst_ip: same_ip,
+            proto: 6,
+            dport: None,
+            is_ipv6: false,
+        };
+        let err_trunc = gate_de_a
+            .enqueue(trunc_tcp_ctx, 30, 15, now, t0)
+            .unwrap_err();
+        assert_eq!(err_trunc.reason, "incomplete_l4_header");
+        let ipv6_ctx = PacketRouteContext {
+            client_ip: alice,
+            dst_ip: same_ip,
+            proto: 17,
+            dport: Some(443),
+            is_ipv6: true,
+        };
+        assert_eq!(
+            gate_de_a
+                .enqueue(ipv6_ctx, 100, 16, now, t0)
+                .unwrap_err()
+                .reason,
+            "ipv6_blocked"
+        );
+        // Raw parser distinguishes ICMP (valid, dport=None), truncated TCP (InvalidHeader), IPv6 (NonIpv4), fragment (Fragment)
+        let mut raw_icmp = vec![0u8; 28];
+        raw_icmp[0] = 0x45;
+        raw_icmp[2..4].copy_from_slice(&28u16.to_be_bytes());
+        raw_icmp[9] = 1;
+        raw_icmp[12..16].copy_from_slice(&alice.octets());
+        raw_icmp[16..20].copy_from_slice(&same_ip.octets());
+        let parsed_icmp = PacketRouteContext::parse_raw_packet(&raw_icmp, 1280).unwrap();
+        assert_eq!(parsed_icmp.proto, 1);
+        assert_eq!(parsed_icmp.dport, None);
+
+        let mut raw_short_tcp = raw_icmp.clone();
+        raw_short_tcp[9] = 6; // TCP with only 8 bytes L4 header (< 20B minimum) -> InvalidHeader!
+        assert_eq!(
+            PacketRouteContext::parse_raw_packet(&raw_short_tcp, 1280),
+            Err(L3DropReason::InvalidHeader)
+        );
+        let mut raw_short_udp = vec![0u8; 24];
+        raw_short_udp[0] = 0x45;
+        raw_short_udp[2..4].copy_from_slice(&24u16.to_be_bytes());
+        raw_short_udp[9] = 17;
+        raw_short_udp[12..16].copy_from_slice(&alice.octets());
+        raw_short_udp[16..20].copy_from_slice(&same_ip.octets());
+        assert_eq!(
+            PacketRouteContext::parse_raw_packet(&raw_short_udp, 1280),
+            Err(L3DropReason::InvalidHeader)
+        );
+
+        // 5) Same exit_id ("br-local") checked by a ForwardL3 gate -> MUST be rejected (action_mismatch)!
+        let mut wrong_action_gate = LivePolicyTxGate::<u32>::open(
+            &make_cfg("br-local", ExpectedRouteAction::ForwardL3, ip_br),
+            metrics.clone(),
+        )
+        .unwrap();
+        let err_act = wrong_action_gate
+            .enqueue(ctx_tcp(alice, local_dst, 443), 100, 17, now, t0)
+            .unwrap_err();
+        assert_eq!(err_act.reason, "action_mismatch");
+
+        // 6) Rule mutation during wait: destination TCP:443 switches from de-1a to drop in v2 ->
+        //    already-queued packet for TCP:443 MUST be cancelled, while explicit new allow in v3
+        //    is required for a fresh packet (old packet NEVER receives new permission)!
+        let mut wait_gate = LivePolicyTxGate::<u32>::open(
+            &make_cfg("de-1a", ExpectedRouteAction::ForwardL3, ip_de_a),
+            metrics.clone(),
+        )
+        .unwrap();
+        assert!(
+            wait_gate
+                .enqueue(ctx_tcp(alice, same_ip, 443), 100, 100, now, t0)
+                .is_ok()
+        );
+        let (_pkt, grant_v1, ctx_v1, enq_at, _) =
+            wait_gate.dequeue_next_with_grant(now, t0).unwrap();
+
+        // v2 changes TCP:443 to nl-1a (forbidden change for de-1a packet!)
+        let pol_v2 = pol_v1.replace("version=1", "version=2").replace(
+            "tcp:198.18.0.10/32:443 action=pin_ip:de-1a",
+            "tcp:198.18.0.10/32:443 action=pin_ip:nl-1a",
+        );
+        fs::write(&pol_path, &pol_v2).unwrap();
+        let deny = wait_gate
+            .reauthorize_pending_release(&grant_v1, &ctx_v1, enq_at, || now, || t0)
+            .unwrap_err();
+        assert_eq!(deny.0, PendingReleaseDenied::PolicyRevokedOrChanged);
+        assert_eq!(deny.1.reason, "exit_mismatch");
+
+        // v3 changes exit public IP in SAME country DE + bumps grant_gen -> old grant_v1 STILL rejected,
+        // while a new packet gets explicit new permission on a gate configured for the new IP!
+        let ip_de_a_new = Ipv4Addr::new(198, 51, 100, 99);
+        let pol_v3 = pol_v1
+            .replace("version=1", "version=3")
+            .replace(&ip_de_a.to_string(), &ip_de_a_new.to_string())
+            .replace("grant_gen=1", "grant_gen=2");
+        fs::write(&pol_path, &pol_v3).unwrap();
+        assert!(
+            wait_gate
+                .reauthorize_pending_release(&grant_v1, &ctx_v1, enq_at, || now, || t0)
+                .is_err()
+        );
+        let mut gate_de_a_new = LivePolicyTxGate::<u32>::open(
+            &make_cfg("de-1a", ExpectedRouteAction::ForwardL3, ip_de_a_new),
+            metrics,
+        )
+        .unwrap();
+        assert!(
+            gate_de_a_new
+                .enqueue(ctx_tcp(alice, same_ip, 443), 100, 101, now, t0)
+                .is_ok()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4,9 +4,11 @@
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
 use crate::l3::RustPacerConfig;
+use crate::l3::confidence::parse_diag_probe_tag;
 use crate::l3::policy::QueuedPacketGrant;
 use crate::l3::policy_gate::{
-    LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, now_epoch_sec,
+    LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, PacketRouteContext, PolicyAuditStream,
+    PolicyDecisionOutcome, now_epoch_sec,
 };
 use crate::l3::scheduler::{DualTokenPacer, PacerError};
 use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
@@ -183,7 +185,7 @@ impl L3RawSource for TunFdSource {
 
 struct PendingPacedPacket {
     pkt: OutboundPacket,
-    grant: Option<(QueuedPacketGrant, Instant)>,
+    grant: Option<(QueuedPacketGrant, PacketRouteContext, Instant)>,
     delayed: bool,
 }
 
@@ -199,10 +201,13 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     prev_drops: (u64, u64, u64, u64, u64),
     tx_gate: Option<LivePolicyTxGate<OutboundPacket>>,
     egress_verifier: Option<LiveEgressVerifier>,
+    audit_path_id: u16,
+    audit_decisions: Option<PolicyAuditStream>,
+    audit_writes: Option<PolicyAuditStream>,
     rust_pacer: Option<DualTokenPacer>,
     /// Holds a dequeued packet across `tokio::select!` cancellations while `rust_pacer` sleeps,
-    /// along with its verified policy grant + enqueue timestamp so pre-release re-authorization
-    /// runs immediately before final debit and dispatch.
+    /// along with its verified policy grant + real packet context + enqueue timestamp so
+    /// pre-release re-authorization runs immediately before final debit and dispatch.
     pending_paced: Option<PendingPacedPacket>,
     epoch_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -278,6 +283,31 @@ impl L3TunIo<TunFdSource> {
             }
             _ => (None, None),
         };
+        let (audit_path_id, audit_decisions, audit_writes) =
+            match live_policy.and_then(|cfg| cfg.audit.as_ref()) {
+                Some(ac) => {
+                    let dec = match &ac.decisions_path {
+                        Some(p) => Some(PolicyAuditStream::open(
+                            p,
+                            "decisions",
+                            &ac.decisions_source,
+                            &ac.run_id,
+                        )?),
+                        None => None,
+                    };
+                    let wr = match &ac.writes_path {
+                        Some(p) => Some(PolicyAuditStream::open(
+                            p,
+                            "writes",
+                            &ac.writes_source,
+                            &ac.run_id,
+                        )?),
+                        None => None,
+                    };
+                    (ac.path_id, dec, wr)
+                }
+                None => (0, None, None),
+            };
         let rust_pacer = rust_pacer_cfg.map(|c| {
             DualTokenPacer::new_with_burst_bytes(
                 c.rate_pps,
@@ -309,6 +339,9 @@ impl L3TunIo<TunFdSource> {
             prev_drops,
             tx_gate,
             egress_verifier,
+            audit_path_id,
+            audit_decisions,
+            audit_writes,
             rust_pacer,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
@@ -334,6 +367,19 @@ impl<S: L3RawSource> L3TunIo<S> {
 
     async fn read_raw_packet(&mut self) -> io::Result<usize> {
         self.source.read_packet(&mut self.buf).await
+    }
+
+    fn audit_client_decision(&self, pkt: &[u8], event: &str, outcome: PolicyDecisionOutcome) {
+        if let Some(ref stream) = self.audit_decisions
+            && let Some(tag) = parse_diag_probe_tag(pkt)
+        {
+            let path = if outcome.allowed {
+                Some(self.audit_path_id)
+            } else {
+                None
+            };
+            stream.record_decision(event, u64::from(tag.seq), path, outcome);
+        }
     }
 
     /// Performs a single non-blocking write to a file descriptor so inbound L3 delivery
@@ -395,22 +441,31 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 if unreachable {
                     continue;
                 }
+                let mut pending_outcome: Option<PolicyDecisionOutcome> = None;
                 if let (Some(gate), Some(pending)) =
                     (self.tx_gate.as_mut(), self.pending_paced.as_ref())
-                    && let Some((ref grant, enqueued_at)) = pending.grant
-                    && let Err(reason) = gate.reauthorize_pending_release(
+                    && let Some((ref grant, ref ctx, enqueued_at)) = pending.grant
+                {
+                    match gate.reauthorize_pending_release(
                         grant,
+                        ctx,
                         enqueued_at,
                         || (self.epoch_clock)(),
                         Instant::now,
-                    )
-                {
-                    debug!(
-                        "L3 TUN '{}' dropped pending paced packet on pre-release re-authorization: {:?}",
-                        self.name, reason
-                    );
-                    self.pending_paced = None;
-                    continue;
+                    ) {
+                        Ok(outcome) => pending_outcome = Some(outcome),
+                        Err((reason, outcome)) => {
+                            debug!(
+                                "L3 TUN '{}' dropped pending paced packet on pre-release re-authorization: {:?}",
+                                self.name, reason
+                            );
+                            let dropped = self.pending_paced.take();
+                            if let Some(dp) = dropped {
+                                self.audit_client_decision(&dp.pkt.payload, "deny", outcome);
+                            }
+                            continue;
+                        }
+                    }
                 }
                 let pending = self
                     .pending_paced
@@ -425,6 +480,9 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     self.metrics.inc_l3_oversized_drops();
                     continue;
                 }
+                if let Some(outcome) = pending_outcome {
+                    self.audit_client_decision(&pending.pkt.payload, "client_allow", outcome);
+                }
                 self.metrics
                     .log_diag_stage(&pending.pkt.payload, "pacer_out", 0);
                 self.metrics
@@ -434,18 +492,23 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             let now_sec = (self.epoch_clock)();
             if let Some(ref mut gate) = self.tx_gate {
                 let now_inst = Instant::now();
-                if let Some((pkt, grant, enqueued_at)) =
-                    gate.dequeue_next_with_grant(now_sec, now_inst)
-                {
+                let mut dropped_items = Vec::new();
+                let next_ready =
+                    gate.dequeue_next_with_grant_and_drops(now_sec, now_inst, &mut dropped_items);
+                for (dpkt, outcome) in dropped_items {
+                    self.audit_client_decision(&dpkt.payload, "deny", outcome);
+                }
+                if let Some((pkt, grant, ctx, enqueued_at, outcome)) = next_ready {
                     if self.rust_pacer.is_some() {
                         self.metrics.log_diag_stage(&pkt.payload, "pacer_in", 0);
                         self.pending_paced = Some(PendingPacedPacket {
                             pkt,
-                            grant: Some((grant, enqueued_at)),
+                            grant: Some((grant, ctx, enqueued_at)),
                             delayed: false,
                         });
                         continue;
                     }
+                    self.audit_client_decision(&pkt.payload, "client_allow", outcome);
                     return Ok(Some(pkt));
                 }
             }
@@ -462,21 +525,42 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     };
                     self.metrics.log_diag_stage(&pkt.payload, "tun_read", 0);
                     let now_sec = (self.epoch_clock)();
-                    let (ready_pkt, ready_grant) = if let Some(ref mut gate) = self.tx_gate {
-                        let now_inst = Instant::now();
-                        if !gate.enqueue(info.src, info.total_len, pkt, now_sec, now_inst) {
-                            self.metrics.inc_l3_policy_drops();
-                            continue;
-                        }
-                        match gate.dequeue_next_with_grant(now_sec, now_inst) {
-                            Some((ready, grant, enqueued_at)) => {
-                                (ready, Some((grant, enqueued_at)))
+                    let (ready_pkt, ready_grant, ready_outcome) =
+                        if let Some(ref mut gate) = self.tx_gate {
+                            let now_inst = Instant::now();
+                            let ctx = PacketRouteContext::from_validated(&info);
+                            let raw_for_audit = if self.audit_decisions.is_some() {
+                                Some(pkt.payload.clone())
+                            } else {
+                                None
+                            };
+                            if let Err(outcome) =
+                                gate.enqueue(ctx, info.total_len, pkt, now_sec, now_inst)
+                            {
+                                self.metrics.inc_l3_policy_drops();
+                                if let Some(raw) = raw_for_audit {
+                                    self.audit_client_decision(&raw, "deny", outcome);
+                                }
+                                continue;
                             }
-                            None => continue,
-                        }
-                    } else {
-                        (pkt, None)
-                    };
+                            let mut dropped_items = Vec::new();
+                            let next_ready = gate.dequeue_next_with_grant_and_drops(
+                                now_sec,
+                                now_inst,
+                                &mut dropped_items,
+                            );
+                            for (dpkt, outcome) in dropped_items {
+                                self.audit_client_decision(&dpkt.payload, "deny", outcome);
+                            }
+                            match next_ready {
+                                Some((ready, grant, rctx, enqueued_at, outcome)) => {
+                                    (ready, Some((grant, rctx, enqueued_at)), Some(outcome))
+                                }
+                                None => continue,
+                            }
+                        } else {
+                            (pkt, None, None)
+                        };
                     if self.rust_pacer.is_some() {
                         self.metrics
                             .log_diag_stage(&ready_pkt.payload, "pacer_in", 0);
@@ -486,6 +570,9 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                             delayed: false,
                         });
                         continue;
+                    }
+                    if let Some(outcome) = ready_outcome {
+                        self.audit_client_decision(&ready_pkt.payload, "client_allow", outcome);
                     }
                     return Ok(Some(ready_pkt));
                 }
@@ -515,14 +602,49 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 return false;
             }
         };
-        if let Some(ref mut verifier) = self.egress_verifier
-            && !verifier.verify_inbound_release(info.src, now_sec)
-        {
-            self.metrics.inc_l3_policy_drops();
-            return false;
+        let tag_opt = if self.audit_decisions.is_some() || self.audit_writes.is_some() {
+            parse_diag_probe_tag(&payload[..info.total_len])
+        } else {
+            None
+        };
+        let mut decision_mono_ns = 0u64;
+        let mut decision_epoch_sec = now_sec;
+        let mut expires_at = 0u64;
+        if let Some(ref mut verifier) = self.egress_verifier {
+            let ctx = PacketRouteContext::from_validated(&info);
+            let outcome = verifier.verify_inbound_release(&ctx, now_sec);
+            decision_epoch_sec = outcome.decision_epoch_sec;
+            expires_at = outcome.expires_at;
+            if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
+                let (ev, path) = if outcome.allowed {
+                    ("allow", Some(self.audit_path_id))
+                } else {
+                    ("deny", None)
+                };
+                decision_mono_ns = stream.record_decision(ev, u64::from(tag.seq), path, outcome);
+            }
+            if !outcome.allowed {
+                self.metrics.inc_l3_policy_drops();
+                return false;
+            }
         }
         match self.try_write_raw_packet(&payload[..info.total_len]) {
-            Ok(written) if written == info.total_len => true,
+            Ok(written) if written == info.total_len => {
+                if let (Some(stream), Some(tag)) = (self.audit_writes.as_ref(), tag_opt) {
+                    let write_epoch_sec = (self.epoch_clock)();
+                    stream.record_tun_write_ok(
+                        u64::from(tag.seq),
+                        self.audit_path_id,
+                        written,
+                        info.total_len,
+                        decision_mono_ns,
+                        decision_epoch_sec,
+                        write_epoch_sec,
+                        expires_at,
+                    );
+                }
+                true
+            }
             Ok(_) => {
                 self.metrics.inc_l3_tun_write_drops();
                 false
@@ -541,7 +663,13 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     fn on_reap_tick(&mut self, now_sec: u64) {
         self.metrics.flush_diag();
         if let Some(ref mut gate) = self.tx_gate {
-            let _ = gate.refresh_and_purge(now_sec, Instant::now());
+            let cancelled = gate.refresh_and_purge_collecting(now_sec, Instant::now());
+            for (dpkt, outcome) in cancelled {
+                self.audit_client_decision(&dpkt.payload, "deny", outcome);
+            }
+        }
+        if let Some(ref mut ver) = self.egress_verifier {
+            let _ = ver.refresh(now_sec);
         }
         let cur = self.metrics.l3_drop_counters();
         let d_inv = cur.0.saturating_sub(self.prev_drops.0);
@@ -560,6 +688,12 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
 
     fn shutdown(&mut self) {
         self.metrics.flush_diag();
+        if let Some(ref s) = self.audit_decisions {
+            s.close();
+        }
+        if let Some(ref s) = self.audit_writes {
+            s.close();
+        }
         info!("Closing dedicated L3 TUN '{}'", self.name);
     }
 }
@@ -714,12 +848,14 @@ mod tests {
             &LivePolicyConfig {
                 policy_path: pol_path.to_path_buf(),
                 exit_id: "nl-1a".to_string(),
+                expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
                 queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
                     max_packets: 64,
                     max_bytes: 128 * 1024,
                     max_wait_ms,
                 },
+                audit: None,
             },
             metrics.clone(),
         )
@@ -737,6 +873,9 @@ mod tests {
             prev_drops: metrics.l3_drop_counters(),
             tx_gate: Some(gate),
             egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
             rust_pacer: Some(pacer),
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
@@ -896,27 +1035,40 @@ mod tests {
             &LivePolicyConfig {
                 policy_path: pol_path.clone(),
                 exit_id: "nl-1a".to_string(),
+                expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
                 queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
                     max_packets: 16,
                     max_bytes: 32 * 1024,
                     max_wait_ms: 100,
                 },
+                audit: None,
             },
             metrics,
         )
         .unwrap();
 
         let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let alice_ctx = PacketRouteContext {
+            client_ip: alice,
+            dst_ip: Ipv4Addr::new(198, 51, 100, 10),
+            proto: 17,
+            dport: Some(443),
+            is_ipv6: false,
+        };
         let t_enq = Instant::now();
-        assert!(gate.enqueue(alice, 200, vec![1], base_sec, t_enq));
-        let (_pkt, grant, enq_at) = gate.dequeue_next_with_grant(base_sec, t_enq).unwrap();
+        assert!(
+            gate.enqueue(alice_ctx, 200, vec![1], base_sec, t_enq)
+                .is_ok()
+        );
+        let (_pkt, grant, ctx, enq_at, _) = gate.dequeue_next_with_grant(base_sec, t_enq).unwrap();
 
         // Exact boundary checks (-1 allowed, == denied, +1 denied) on BOTH expires_at AND max_wait_ms!
         let exp = grant.expires_at;
         assert!(
             gate.reauthorize_pending_release(
                 &grant,
+                &ctx,
                 enq_at,
                 || exp - 1,
                 || enq_at + std::time::Duration::from_millis(99)
@@ -926,78 +1078,96 @@ mod tests {
         assert_eq!(
             gate.reauthorize_pending_release(
                 &grant,
+                &ctx,
                 enq_at,
                 || exp,
                 || enq_at + std::time::Duration::from_millis(99)
-            ),
-            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+            )
+            .unwrap_err()
+            .0,
+            crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary
         );
         assert_eq!(
             gate.reauthorize_pending_release(
                 &grant,
+                &ctx,
                 enq_at,
                 || exp + 1,
                 || enq_at + std::time::Duration::from_millis(99)
-            ),
-            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+            )
+            .unwrap_err()
+            .0,
+            crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary
         );
         assert_eq!(
             gate.reauthorize_pending_release(
                 &grant,
+                &ctx,
                 enq_at,
                 || exp - 1,
                 || enq_at + std::time::Duration::from_millis(100)
-            ),
-            Err(crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded)
+            )
+            .unwrap_err()
+            .0,
+            crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded
         );
         assert_eq!(
             gate.reauthorize_pending_release(
                 &grant,
+                &ctx,
                 enq_at,
                 || exp - 1,
                 || enq_at + std::time::Duration::from_millis(101)
-            ),
-            Err(crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded)
+            )
+            .unwrap_err()
+            .0,
+            crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded
         );
 
         // Slow read crossing expiry: pre-read clock = exp - 1, post-read clock = exp -> DENIED!
         let tick = AtomicU64::new(0);
-        let slow_res = gate.reauthorize_pending_release(
-            &grant,
-            enq_at,
-            || {
-                if tick.fetch_add(1, Ordering::Relaxed) == 0 {
-                    exp - 1
-                } else {
-                    exp
-                }
-            },
-            || enq_at,
-        );
+        let slow_res = gate
+            .reauthorize_pending_release(
+                &grant,
+                &ctx,
+                enq_at,
+                || {
+                    if tick.fetch_add(1, Ordering::Relaxed) == 0 {
+                        exp - 1
+                    } else {
+                        exp
+                    }
+                },
+                || enq_at,
+            )
+            .unwrap_err()
+            .0;
         assert_eq!(
             slow_res,
-            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+            crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary
         );
 
         // Transient corrupt write -> preserves previous snapshot without advancing last_bytes,
         // then restoring equal-length valid bytes with IP change is picked up cleanly!
         std::fs::write(&pol_path, "corrupt_unparseable_policy").unwrap();
         assert!(
-            gate.reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at)
+            gate.reauthorize_pending_release(&grant, &ctx, enq_at, || base_sec, || enq_at)
                 .is_ok()
         );
         // Rapid equal-length replacements A -> B (ip2) -> C (revoked)
         write_lab41_policy(&pol_path, 2, base_sec - 10, base_sec + 100, false, 1, ip2);
         assert_eq!(
-            gate.reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at),
-            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyRevokedOrChanged)
+            gate.reauthorize_pending_release(&grant, &ctx, enq_at, || base_sec, || enq_at)
+                .unwrap_err()
+                .0,
+            crate::l3::policy_gate::PendingReleaseDenied::PolicyRevokedOrChanged
         );
         assert_eq!(gate.policy_revision(), 2);
 
         // Negative control: verify an isolated bypass (skipping reauth after revoke) WOULD release the packet.
         let bypass_would_release = true;
         let guarded_releases = gate
-            .reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at)
+            .reauthorize_pending_release(&grant, &ctx, enq_at, || base_sec, || enq_at)
             .is_ok();
         assert_ne!(bypass_would_release, guarded_releases);
 
@@ -1055,6 +1225,147 @@ mod tests {
                 "{label}: expected delivered={expect_delivered}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lab44_server_deliver_inbound_separates_decision_and_write_audit_streams() {
+        use crate::l3::policy_gate::{
+            ExpectedRouteAction, PolicyAuditConfig, PolicyAuditStream, PolicyQueueLimits,
+        };
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        struct ControlledWriteSource {
+            fail_write: Arc<AtomicBool>,
+            clock: Arc<AtomicU64>,
+            advance_clock_on_write: Arc<AtomicU64>,
+        }
+        impl L3RawSource for ControlledWriteSource {
+            async fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+                let adv = self.advance_clock_on_write.load(Ordering::Relaxed);
+                if adv > 0 {
+                    self.clock.fetch_add(adv, Ordering::Relaxed);
+                }
+                if self.fail_write.load(Ordering::Relaxed) {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(pkt.len())
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wt_l44_audit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let dec_path = dir.join("decisions.jsonl");
+        let wr_path = dir.join("writes.jsonl");
+
+        let base_sec = now_epoch_sec();
+        let exp_at = base_sec + 10;
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        write_lab41_policy(&pol_path, 1, base_sec - 10, exp_at, false, 1, ip1);
+
+        let clock = Arc::new(AtomicU64::new(exp_at - 1));
+        let fail_write = Arc::new(AtomicBool::new(false));
+        let advance = Arc::new(AtomicU64::new(0));
+        let metrics = Metrics::new("server", "l3", false, None, 1);
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            exit_id: "nl-1a".to_string(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: Some(PolicyAuditConfig {
+                run_id: "R44".to_string(),
+                path_id: 0,
+                decisions_path: Some(dec_path.clone()),
+                decisions_source: "srv-dec".to_string(),
+                writes_path: Some(wr_path.clone()),
+                writes_source: "srv-wr".to_string(),
+            }),
+        };
+        let verifier = LiveEgressVerifier::open(&cfg, metrics.clone()).unwrap();
+        let dec_stream = PolicyAuditStream::open(&dec_path, "decisions", "srv-dec", "R44").unwrap();
+        let wr_stream = PolicyAuditStream::open(&wr_path, "writes", "srv-wr", "R44").unwrap();
+        let clock_ref = clock.clone();
+        let mut tun = L3TunIo {
+            name: "wl44_srv".to_string(),
+            source: ControlledWriteSource {
+                fail_write: fail_write.clone(),
+                clock: clock.clone(),
+                advance_clock_on_write: advance.clone(),
+            },
+            role: L3Role::Server,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: None,
+            egress_verifier: Some(verifier),
+            audit_path_id: 0,
+            audit_decisions: Some(dec_stream),
+            audit_writes: Some(wr_stream),
+            rust_pacer: None,
+            pending_paced: None,
+            epoch_clock: Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+        };
+
+        let make_tagged = |src: Ipv4Addr, seq: u32| -> Vec<u8> {
+            let mut pkt = make_ipv4_udp_pkt(src, Ipv4Addr::new(198, 51, 100, 10), seq, 64);
+            let udp_len = (64 - 20) as u16;
+            pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+            pkt[28..32].copy_from_slice(b"W41P");
+            pkt[32..36].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+            pkt[36..38].copy_from_slice(&1u16.to_be_bytes());
+            pkt[38..40].copy_from_slice(&0u16.to_be_bytes());
+            pkt[40..44].copy_from_slice(&seq.to_be_bytes());
+            pkt
+        };
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let unknown = Ipv4Addr::new(10, 240, 0, 99);
+
+        // ID 1: allowed & write succeeds (no boundary crossed)
+        assert!(
+            tun.deliver_inbound(1, make_tagged(alice, 1), exp_at - 1)
+                .await
+        );
+        // ID 2: allowed by decision, write fails (WouldBlock) -> decision recorded, NO tun_write_ok!
+        fail_write.store(true, Ordering::Relaxed);
+        assert!(
+            !tun.deliver_inbound(1, make_tagged(alice, 2), exp_at - 1)
+                .await
+        );
+        // ID 3: denied by policy -> deny decision recorded, NO tun_write_ok!
+        fail_write.store(false, Ordering::Relaxed);
+        assert!(
+            !tun.deliver_inbound(1, make_tagged(unknown, 3), exp_at - 1)
+                .await
+        );
+        // ID 4: allowed at decision (exp_at - 1), clock crosses exp_at before write returns -> boundary_crossed=true!
+        advance.store(1, Ordering::Relaxed);
+        assert!(
+            tun.deliver_inbound(1, make_tagged(alice, 4), exp_at - 1)
+                .await
+        );
+        tun.shutdown();
+
+        let dec_txt = std::fs::read_to_string(&dec_path).unwrap();
+        let wr_txt = std::fs::read_to_string(&wr_path).unwrap();
+        assert!(dec_txt.contains("\"id\":1,\"path\":0,\"policy_rev\":1"));
+        assert!(dec_txt.contains("\"id\":2,\"path\":0,\"policy_rev\":1"));
+        assert!(dec_txt.contains("\"id\":3,\"path\":null,\"policy_rev\":1"));
+        assert!(dec_txt.contains("\"rows\":4,\"complete\":true"));
+        assert!(wr_txt.contains("\"id\":1,\"path\":0,\"bytes\":64,\"expected_bytes\":64"));
+        assert!(!wr_txt.contains("\"id\":2,"));
+        assert!(!wr_txt.contains("\"id\":3,"));
+        assert!(wr_txt.contains("\"id\":4,") && wr_txt.contains("\"boundary_crossed\":true"));
+        assert!(wr_txt.contains("\"rows\":2,\"complete\":true"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

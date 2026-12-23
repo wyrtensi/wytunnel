@@ -90,12 +90,16 @@ pub enum L3DropReason {
 }
 
 /// Validated IPv4 packet summary.
+/// `sport` and `dport` are `Some(...)` for TCP (proto 6, >=20B L4 header) and UDP (proto 17,
+/// >=8B L4 header), and `None` for portless IPv4 protocols (e.g. ICMP proto 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct L3PacketInfo {
     pub total_len: usize,
     pub proto: u8,
     pub src: Ipv4Addr,
     pub dst: Ipv4Addr,
+    pub sport: Option<u16>,
+    pub dport: Option<u16>,
     pub session_id: u32,
 }
 
@@ -207,20 +211,36 @@ pub fn validate_ipv4_packet(
     if !policy.is_allowed(checked) {
         return Err(L3DropReason::PolicyDenied);
     }
-    let (sport, dport) = if matches!(proto, 6 | 17) && total_len >= ihl + 4 {
-        (
-            u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
-            u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
-        )
-    } else {
-        (0, 0)
+    let (sport, dport) = match proto {
+        6 => {
+            if total_len < ihl + 20 {
+                return Err(L3DropReason::InvalidHeader);
+            }
+            (
+                Some(u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]])),
+                Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])),
+            )
+        }
+        17 => {
+            if total_len < ihl + 8 {
+                return Err(L3DropReason::InvalidHeader);
+            }
+            (
+                Some(u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]])),
+                Some(u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]])),
+            )
+        }
+        _ => (None, None),
     };
-    let session_id = derive_flow_session_id(proto, src, dst, sport, dport);
+    let session_id =
+        derive_flow_session_id(proto, src, dst, sport.unwrap_or(0), dport.unwrap_or(0));
     Ok(L3PacketInfo {
         total_len,
         proto,
         src,
         dst,
+        sport,
+        dport,
         session_id,
     })
 }

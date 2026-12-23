@@ -244,6 +244,12 @@ pub struct ClientKey {
 /// Destination matcher for a personal routing rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DestMatcher {
+    /// Exact protocol + destination port + IPv4 CIDR matcher (e.g. `tcp:198.51.100.10/32:443`).
+    CidrProtoPort {
+        cidr: Ipv4Cidr,
+        proto: u8,
+        dport: u16,
+    },
     /// Explicit DNS traffic matcher (port 53), optionally scoped to a specific resolver CIDR.
     Dns(Option<Ipv4Cidr>),
     /// IPv4 CIDR prefix (longest-prefix match wins).
@@ -898,6 +904,16 @@ impl RoutingPolicySnapshot {
             };
 
             let spec: Option<u16> = match &rule.matcher {
+                DestMatcher::CidrProtoPort { cidr, proto, dport } => {
+                    if query.proto == *proto
+                        && query.dport == *dport
+                        && query.dst_ip.is_some_and(|ip| cidr.contains(ip))
+                    {
+                        Some(600 + u16::from(cidr.prefix_len()))
+                    } else {
+                        None
+                    }
+                }
                 DestMatcher::Dns(opt_cidr) => {
                     if !is_dns {
                         None
@@ -1421,6 +1437,32 @@ impl RoutingPolicySnapshot {
                         DestMatcher::Dns(None)
                     } else if let Some(cidr_s) = match_str.strip_prefix("dns:") {
                         DestMatcher::Dns(Some(Ipv4Cidr::parse(cidr_s)?))
+                    } else if let Some(rest) = match_str.strip_prefix("tcp:") {
+                        let (cidr_s, port_s) = rest
+                            .rsplit_once(':')
+                            .ok_or_else(|| err("tcp matcher requires tcp:<cidr>:<dport>"))?;
+                        let dport: u16 = port_s.parse().map_err(|_| err("invalid tcp dport"))?;
+                        if dport == 0 {
+                            return Err(err("tcp dport must be >= 1"));
+                        }
+                        DestMatcher::CidrProtoPort {
+                            cidr: Ipv4Cidr::parse(cidr_s)?,
+                            proto: 6,
+                            dport,
+                        }
+                    } else if let Some(rest) = match_str.strip_prefix("udp:") {
+                        let (cidr_s, port_s) = rest
+                            .rsplit_once(':')
+                            .ok_or_else(|| err("udp matcher requires udp:<cidr>:<dport>"))?;
+                        let dport: u16 = port_s.parse().map_err(|_| err("invalid udp dport"))?;
+                        if dport == 0 {
+                            return Err(err("udp dport must be >= 1"));
+                        }
+                        DestMatcher::CidrProtoPort {
+                            cidr: Ipv4Cidr::parse(cidr_s)?,
+                            proto: 17,
+                            dport,
+                        }
                     } else if let Some(cidr_s) = match_str.strip_prefix("cidr:") {
                         DestMatcher::Cidr(Ipv4Cidr::parse(cidr_s)?)
                     } else if let Some(cc) = match_str.strip_prefix("country:") {

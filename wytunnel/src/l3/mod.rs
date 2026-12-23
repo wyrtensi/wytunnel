@@ -13,7 +13,10 @@ pub mod scheduler;
 pub mod tun;
 pub mod validate;
 
-use crate::l3::policy_gate::{LivePolicyConfig, PolicyQueueLimits, validate_policy_path};
+use crate::l3::policy_gate::{
+    ExpectedRouteAction, LivePolicyConfig, PolicyAuditConfig, PolicyQueueLimits,
+    validate_policy_path,
+};
 use crate::l3::validate::{DEFAULT_L3_MTU, Ipv4Cidr, L3CidrPolicy, MAX_L3_MTU, MIN_L3_MTU};
 use crate::transport::{CipherMode, TransportConfig, TransportKind};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
@@ -54,7 +57,7 @@ pub struct L3Config {
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 20] {
+pub fn args() -> [Arg; 27] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -104,6 +107,46 @@ pub fn args() -> [Arg; 20] {
             .required(false)
             .value_name("IPV4")
             .help("Expected factual exit public IPv4 checked by verify_egress_release on the exit node"),
+        Arg::new("l3_policy_action")
+            .long("l3-policy-action")
+            .required(false)
+            .value_name("ACTION")
+            .default_value("forward_l3")
+            .help("Expected routing action enforced by this gate (forward_l3 or local_bridge)"),
+        Arg::new("l3_audit_run")
+            .long("l3-audit-run")
+            .required(false)
+            .value_name("RUN_ID")
+            .help("Run ID for opt-in append-only JSONL policy decision/write audit logs"),
+        Arg::new("l3_audit_path_id")
+            .long("l3-audit-path-id")
+            .required(false)
+            .value_name("N")
+            .default_value("0")
+            .value_parser(value_parser!(u16).range(0..=7))
+            .help("Logical path ID (0..7) tagged on opt-in JSONL policy audit logs"),
+        Arg::new("l3_audit_decisions")
+            .long("l3-audit-decisions")
+            .required(false)
+            .value_name("PATH")
+            .help("Opt-in append-only JSONL file for per-ID policy decisions"),
+        Arg::new("l3_audit_decisions_source")
+            .long("l3-audit-decisions-source")
+            .required(false)
+            .value_name("SOURCE")
+            .default_value("l3-policy-gate")
+            .help("Source identifier written to the decisions JSONL open record"),
+        Arg::new("l3_audit_writes")
+            .long("l3-audit-writes")
+            .required(false)
+            .value_name("PATH")
+            .help("Opt-in append-only JSONL file for post-decision successful TUN writes"),
+        Arg::new("l3_audit_writes_source")
+            .long("l3-audit-writes-source")
+            .required(false)
+            .value_name("SOURCE")
+            .default_value("l3-tun-writer")
+            .help("Source identifier written to the writes JSONL open record"),
         Arg::new("l3_queue_max_pkts")
             .long("l3-queue-max-pkts")
             .required(false)
@@ -300,11 +343,52 @@ impl L3Config {
                     .get_one::<u64>("l3_queue_max_wait_ms")
                     .unwrap_or(&250),
             };
+            let expected_action = ExpectedRouteAction::parse_str(
+                matches
+                    .get_one::<String>("l3_policy_action")
+                    .map(String::as_str)
+                    .unwrap_or("forward_l3"),
+            )?;
+            let decisions_path = matches
+                .get_one::<String>("l3_audit_decisions")
+                .map(PathBuf::from);
+            let writes_path = matches
+                .get_one::<String>("l3_audit_writes")
+                .map(PathBuf::from);
+            let audit = if decisions_path.is_some() || writes_path.is_some() {
+                let run_id = matches
+                    .get_one::<String>("l3_audit_run")
+                    .cloned()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--l3-audit-decisions / --l3-audit-writes require --l3-audit-run <RUN_ID>",
+                        )
+                    })?;
+                Some(PolicyAuditConfig {
+                    run_id,
+                    path_id: *matches.get_one::<u16>("l3_audit_path_id").unwrap_or(&0),
+                    decisions_path,
+                    decisions_source: matches
+                        .get_one::<String>("l3_audit_decisions_source")
+                        .cloned()
+                        .unwrap_or_else(|| "l3-policy-gate".to_string()),
+                    writes_path,
+                    writes_source: matches
+                        .get_one::<String>("l3_audit_writes_source")
+                        .cloned()
+                        .unwrap_or_else(|| "l3-tun-writer".to_string()),
+                })
+            } else {
+                None
+            };
             Some(LivePolicyConfig {
                 policy_path: path,
                 exit_id,
+                expected_action,
                 expected_public_ip,
                 queue_limits: limits,
+                audit,
             })
         } else {
             None

@@ -542,6 +542,7 @@ fn render_bridge_script(
             ipv6_allowed_clients.push(key.client_ip);
         }
 
+        let mut proto_port_matchers: Vec<(Ipv4Cidr, u8, u16)> = Vec::new();
         let mut cidr_matchers: Vec<Ipv4Cidr> = Vec::new();
         let mut dns_cidrs: Vec<Ipv4Cidr> = Vec::new();
         let mut country_matchers: BTreeSet<String> = BTreeSet::new();
@@ -557,6 +558,11 @@ fn render_bridge_script(
                 continue;
             }
             match &r.matcher {
+                DestMatcher::CidrProtoPort { cidr, proto, dport }
+                    if !proto_port_matchers.contains(&(*cidr, *proto, *dport)) =>
+                {
+                    proto_port_matchers.push((*cidr, *proto, *dport));
+                }
                 DestMatcher::Cidr(c) if !cidr_matchers.contains(c) => cidr_matchers.push(*c),
                 DestMatcher::Dns(Some(c)) if !dns_cidrs.contains(c) => dns_cidrs.push(*c),
                 DestMatcher::DestCountry(cc) => {
@@ -568,8 +574,32 @@ fn render_bridge_script(
                 _ => {}
             }
         }
+        proto_port_matchers.sort_by_key(|(c, p, d)| (std::cmp::Reverse(c.prefix_len()), *p, *d));
         cidr_matchers.sort_by_key(|c| std::cmp::Reverse(c.prefix_len()));
         dns_cidrs.sort_by_key(|c| std::cmp::Reverse(c.prefix_len()));
+
+        // 0) Exact protocol + port + CIDR rules
+        for &(c, proto, dport) in &proto_port_matchers {
+            let dec = snap.resolve(&RouteQuery {
+                key_id: kid,
+                dst_ip: Some(c.network_addr()),
+                dst_country: None,
+                proto,
+                dport,
+                is_ipv6: false,
+                now_epoch_sec: now,
+            });
+            let proto_kw = if proto == 6 { "tcp" } else { "udp" };
+            emit_bridge_rule(
+                &mut nft,
+                &mut check_dest_deny_rules,
+                awg_if,
+                key,
+                Some(format!("ip daddr {c} {proto_kw} dport {dport}")),
+                &dec,
+                &exit_tables,
+            );
+        }
 
         // 1) DNS CIDR rules (port 53)
         for dc in &dns_cidrs {
