@@ -999,6 +999,7 @@ fn parse_snapshot_response(
     body: &str,
     expected_req_id: u64,
     expected_n_dirs: usize,
+    apply_us: u64,
     recv_us: u64,
     error_us: u64,
 ) -> Option<Vec<ParsedPathSnap>> {
@@ -1049,7 +1050,7 @@ fn parse_snapshot_response(
             Some(Ref42Quality {
                 scope: scope.clone(),
                 rev: q_rev,
-                origin_us: recv_us,
+                origin_us: apply_us,
                 until_us: recv_us.saturating_add(q_left).saturating_sub(error_us),
                 complete: paired_complete,
                 delta_ms,
@@ -1522,22 +1523,26 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
             }
             Some((rid, trig, res)) = fetch_res_rx.recv() => {
                 fetch_in_flight = false;
+                // Sample monotonic time on the main consumer task so cross-task scheduling
+                // jitter between fetch_task's recv_us and eval_all's now_us NEVER triggers a
+                // false clock-rollback denial inside Ref42Indicator::clock().
+                let apply_us = monotonic_now_ns() / 1000;
                 match res {
                     Ok((req_us, recv_us, nbytes, body)) => {
                         bytes_rx += nbytes;
-                        let parsed = parse_snapshot_response(&body, rid, n_dirs, recv_us, error_us);
+                        let parsed = parse_snapshot_response(&body, rid, n_dirs, apply_us, recv_us, error_us);
                         let ok = parsed.is_some();
                         if let Some(items) = parsed {
                             for item in items {
                                 let d = usize::from(item.path);
                                 if d >= n_dirs { continue; }
                                 if let Some(q) = item.quality {
-                                    ind_guard[d].quality(recv_us, q.clone());
-                                    ind_ttl[d].quality(recv_us, q);
+                                    ind_guard[d].quality(apply_us, q.clone());
+                                    ind_ttl[d].quality(apply_us, q);
                                 }
                                 if let Some(sn) = item.snap {
-                                    let acc_g = ind_guard[d].apply(recv_us, rid, sn.clone(), error_us);
-                                    let _ = ind_ttl[d].apply(recv_us, rid, sn, error_us);
+                                    let acc_g = ind_guard[d].apply(apply_us, rid, sn.clone(), error_us);
+                                    let _ = ind_ttl[d].apply(apply_us, rid, sn, error_us);
                                     if acc_g { apply_accepted += 1; } else { apply_rejected += 1; }
                                 }
                             }
@@ -1548,8 +1553,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                     }
                     Err(_) => {
                         snapshot_errors += 1;
-                        let now_u = monotonic_now_ns() / 1000;
-                        req_rows.push((rid, now_u, now_u, 0, 0, false, "fetch_err"));
+                        req_rows.push((rid, apply_us, apply_us, 0, 0, false, "fetch_err"));
                     }
                 }
                 if let Some(qt) = queued_trigger.take() {
