@@ -897,12 +897,16 @@ pub struct Ref42Scope {
     pub path: u16,
 }
 
-/// Independent quality measurement with its own origin, expiry, and revision.
+/// Independent quality measurement with verifiable provenance (`evidence43.py::quality_ok`).
 #[derive(Clone, Debug)]
 pub struct Ref42Quality {
     pub scope: Ref42Scope,
+    pub measurement_id: String,
+    /// `true` = real paired idle/load measurement; `false` = synthetic control value (NEVER green!).
+    pub is_measured: bool,
     pub rev: u64,
-    pub origin_us: u64,
+    pub started_us: u64,
+    pub finished_us: u64,
     pub until_us: u64,
     pub complete: bool,
     pub delta_ms: Option<f64>,
@@ -968,6 +972,7 @@ pub struct Ref42Indicator {
     pending: std::collections::HashMap<u64, (u64, i128)>,
     sample: Option<Ref42Snapshot>,
     q: Option<Ref42Quality>,
+    seen_q_ids: std::collections::HashSet<String>,
     qrev: i128,
     pub_high: i128,
     seq_high: i128,
@@ -993,6 +998,7 @@ impl Ref42Indicator {
             pending: std::collections::HashMap::new(),
             sample: None,
             q: None,
+            seen_q_ids: std::collections::HashSet::new(),
             qrev: -1,
             pub_high: -1,
             seq_high: -1,
@@ -1024,6 +1030,7 @@ impl Ref42Indicator {
         self.pending.clear();
         self.sample = None;
         self.q = None;
+        self.seen_q_ids.clear();
         self.qrev = -1;
         self.pub_high = -1;
         self.seq_high = -1;
@@ -1033,23 +1040,51 @@ impl Ref42Indicator {
     }
 
     pub fn quality(&mut self, t: u64, q: Ref42Quality) -> bool {
+        self.quality_checked(t, q).is_ok()
+    }
+
+    /// Validates quality provenance strictly (`evidence43.py::quality_ok` contract):
+    /// - Same trusted `scope`, strictly increasing `rev`, non-empty unseen `measurement_id`
+    ///   (re-delivery of an already-seen `measurement_id` is rejected and NEVER extends `until_us`).
+    /// - `is_measured == true` required for admission (synthetic entries clear `self.q` -> `INCOMPLETE`).
+    /// - `bound_since <= started_us < finished_us <= t < until_us`.
+    pub fn quality_checked(&mut self, t: u64, q: Ref42Quality) -> Result<(), &'static str> {
         if !self.clock(t) {
-            return false;
+            return Err("clock_rollback");
         }
         let Some(ref sc) = self.scope else {
-            return false;
+            return Err("unbound");
         };
-        if &q.scope != sc || i128::from(q.rev) <= self.qrev {
-            return false;
+        if &q.scope != sc {
+            return Err("scope_mismatch");
+        }
+        if i128::from(q.rev) <= self.qrev {
+            return Err("stale_q_rev");
+        }
+        if !q.measurement_id.is_empty() && self.seen_q_ids.contains(&q.measurement_id) {
+            return Err("duplicate_measurement_id");
         }
         self.qrev = i128::from(q.rev);
         let valid = q.complete
-            && self.bound_since <= q.origin_us
-            && q.origin_us <= t
+            && q.is_measured
+            && !q.measurement_id.is_empty()
+            && self.bound_since <= q.started_us
+            && q.started_us < q.finished_us
+            && q.finished_us <= t
             && t < q.until_us
             && q.delta_ms.is_some_and(f64::is_finite);
-        self.q = if valid { Some(q) } else { None };
-        true
+        if valid {
+            self.seen_q_ids.insert(q.measurement_id.clone());
+            self.q = Some(q);
+            Ok(())
+        } else {
+            self.q = None;
+            Err(if !q.is_measured {
+                "synthetic_quality_not_admitted"
+            } else {
+                "invalid_quality_provenance"
+            })
+        }
     }
 
     pub fn request(&mut self, t: u64, rid: u64) -> bool {
@@ -1067,25 +1102,48 @@ impl Ref42Indicator {
     }
 
     pub fn apply(&mut self, t: u64, expected_req: u64, s: Ref42Snapshot, err_us: u64) -> bool {
-        if !self.clock(t) || t >= self.policy_until {
-            return false;
+        self.apply_checked(t, expected_req, s, err_us).is_ok()
+    }
+
+    pub fn apply_checked(
+        &mut self,
+        t: u64,
+        expected_req: u64,
+        s: Ref42Snapshot,
+        err_us: u64,
+    ) -> Result<(), &'static str> {
+        if !self.clock(t) {
+            return Err("clock_rollback");
+        }
+        if t >= self.policy_until {
+            return Err("policy_expired");
         }
         let Some(ref sc) = self.scope else {
-            return false;
+            return Err("unbound");
         };
-        if s.req != expected_req || &s.scope != sc {
-            return false;
+        if s.req != expected_req {
+            return Err("req_mismatch");
+        }
+        if &s.scope != sc {
+            return Err("scope_mismatch");
         }
         let Some(&(start, ep)) = self.pending.get(&expected_req) else {
-            return false;
+            return Err("not_pending");
         };
-        if start > t
-            || ep != self.epoch
-            || i128::from(s.pub_id) <= self.pub_high
-            || i128::from(s.seq) <= self.seq_high
-            || (s.kind == Ref42Kind::Timeout && s.age_us < INDICATOR_DEADLINE_US)
-        {
-            return false;
+        if start > t {
+            return Err("start_after_apply");
+        }
+        if ep != self.epoch {
+            return Err("stale_epoch");
+        }
+        if i128::from(s.pub_id) <= self.pub_high {
+            return Err("stale_pub");
+        }
+        if i128::from(s.seq) <= self.seq_high {
+            return Err("stale_seq");
+        }
+        if s.kind == Ref42Kind::Timeout && s.age_us < INDICATOR_DEADLINE_US {
+            return Err("timeout_too_early");
         }
         self.pending.remove(&expected_req);
         self.pub_high = i128::from(s.pub_id);
@@ -1101,7 +1159,7 @@ impl Ref42Indicator {
             ),
         };
         self.sample = Some(s);
-        true
+        Ok(())
     }
 
     pub fn read(&mut self, t: u64) -> Ref42State {
@@ -1156,6 +1214,18 @@ impl Ref42Indicator {
 
     pub const fn guard_at_us(&self) -> i128 {
         self.guard_us
+    }
+
+    pub fn quality_until_us(&self) -> u64 {
+        self.q.as_ref().map_or(0, |q| q.until_us)
+    }
+
+    /// Validates whether `req_id` currently matches an active pending request for the active epoch
+    /// before admitting an independent quality update from the same snapshot response.
+    pub fn has_pending_request(&self, req_id: u64) -> bool {
+        self.pending
+            .get(&req_id)
+            .is_some_and(|&(_, ep)| ep == self.epoch)
     }
 
     /// Returns the earliest strict future boundary (> `now_us`) across policy, TTL, guard, and quality.
@@ -1772,8 +1842,11 @@ mod tests {
         };
         let q_ok = Ref42Quality {
             scope: sc.clone(),
+            measurement_id: "m1".to_string(),
+            is_measured: true,
             rev: 1,
-            origin_us: 100,
+            started_us: 100,
+            finished_us: 150,
             until_us: 5_000_000,
             complete: true,
             delta_ms: Some(0.5),
@@ -1814,6 +1887,7 @@ mod tests {
         assert!(ind.quality(
             20_000,
             Ref42Quality {
+                measurement_id: "m2".to_string(),
                 rev: 2,
                 delta_ms: Some(2.5),
                 ..q_ok.clone()
@@ -1822,6 +1896,104 @@ mod tests {
         assert_eq!(ind.read(21_000), Ref42State::OverTarget);
         // Probe still expires at start(10_000) + 3_000_000 - 40_000 - 5_000 = 2_965_000!
         assert_eq!(ind.read(2_965_000), Ref42State::Stale);
+
+        // Lab 43 provenance controls:
+        // (a) Re-delivery of same measurement_id ("m2") with extended until_us MUST be rejected!
+        let mut ind_p = Ref42Indicator::new();
+        assert!(ind_p.bind(1_000, 1, sc.clone(), 20_000_000));
+        let q_m1 = Ref42Quality {
+            scope: sc.clone(),
+            measurement_id: "meas_gen1".to_string(),
+            is_measured: true,
+            rev: 1,
+            started_us: 1_500,
+            finished_us: 2_000,
+            until_us: 100_000,
+            complete: true,
+            delta_ms: Some(0.4),
+        };
+        assert_eq!(ind_p.quality_checked(2_500, q_m1.clone()), Ok(()));
+        assert_eq!(ind_p.quality_until_us(), 100_000);
+        assert_eq!(
+            ind_p.quality_checked(
+                3_000,
+                Ref42Quality {
+                    rev: 2,
+                    until_us: 999_999,
+                    ..q_m1.clone()
+                }
+            ),
+            Err("duplicate_measurement_id")
+        );
+        assert_eq!(ind_p.quality_until_us(), 100_000);
+        // (b) Synthetic quality (is_measured=false) MUST NOT yield WITHIN_TARGET -> INCOMPLETE!
+        assert!(ind_p.request(4_000, 1));
+        assert!(ind_p.apply(5_000, 1, s0.clone(), 5_000));
+        assert_eq!(ind_p.read(5_500), Ref42State::WithinTarget);
+        assert_eq!(
+            ind_p.quality_checked(
+                6_000,
+                Ref42Quality {
+                    measurement_id: "synth_1".to_string(),
+                    is_measured: false,
+                    rev: 3,
+                    started_us: 5_000,
+                    finished_us: 5_500,
+                    until_us: 500_000,
+                    complete: true,
+                    delta_ms: Some(0.1),
+                    scope: sc.clone(),
+                }
+            ),
+            Err("synthetic_quality_not_admitted")
+        );
+        assert_eq!(ind_p.read(6_500), Ref42State::Incomplete);
+        // (c) Old-generation quality replayed after new bind(epoch=2) has started_us < bound_since -> REJECTED!
+        let sc_gen2 = Ref42Scope {
+            generation: 2,
+            ..sc.clone()
+        };
+        assert!(ind_p.bind(10_000, 2, sc_gen2.clone(), 20_000_000));
+        assert_eq!(
+            ind_p.quality_checked(
+                11_000,
+                Ref42Quality {
+                    scope: sc_gen2.clone(),
+                    measurement_id: "renamed_old_gen1".to_string(),
+                    is_measured: true,
+                    rev: 1,
+                    started_us: 1_500, // < bound_since(10_000)!
+                    finished_us: 2_000,
+                    until_us: 500_000,
+                    complete: true,
+                    delta_ms: Some(0.4),
+                }
+            ),
+            Err("invalid_quality_provenance")
+        );
+        // (d) Cross-task old recv_us vs main-task apply_us control: using apply_us >= last_us preserves trust,
+        // while true local clock rollback (t < last_us) revokes trust until a new bind()!
+        assert!(ind_p.request(12_000, 2));
+        assert_eq!(ind_p.read(12_500), Ref42State::Unknown); // advances last_us to 12_500
+        let stale_recv_us = 12_400; // simulated fetch_task recv_us < main-task now_us
+        let main_apply_us = 12_550; // sampled on main task!
+        assert!(stale_recv_us < 12_500 && main_apply_us >= 12_500);
+        assert!(ind_p.apply(
+            main_apply_us,
+            2,
+            Ref42Snapshot {
+                scope: sc_gen2.clone(),
+                req: 2,
+                ..s0.clone()
+            },
+            5_000
+        ));
+        assert_eq!(ind_p.read(12_600), Ref42State::Incomplete); // NOT DENIED!
+        // Real clock rollback -> DENIED until fresh bind(epoch=3)!
+        assert_eq!(ind_p.read(12_599), Ref42State::Denied);
+        assert_eq!(ind_p.read(13_000), Ref42State::Denied);
+        assert!(ind_p.bind(13_100, 3, sc_gen2, 20_000_000));
+        assert_eq!(ind_p.read(13_200), Ref42State::Unknown);
 
         // 3. Stalled fetch (500ms HTTP) while policy expires at 50ms -> DENIED at exact 50ms!
         let mut ind2 = Ref42Indicator::new();
@@ -1844,7 +2016,7 @@ mod tests {
         // 5. No future plan -> AWAITING_UPDATE, negative timeout (<250ms) rejected, clock regression clears trust
         let mut ind4 = Ref42Indicator::new();
         assert!(ind4.bind(0, 1, sc.clone(), 10_000_000));
-        assert!(ind4.quality(100, q_ok.clone()));
+        assert!(ind4.quality(200, q_ok.clone()));
         assert!(ind4.request(10_000, 1));
         assert!(!ind4.apply(
             12_000,

@@ -48,16 +48,41 @@ pub struct LivePolicyConfig {
 
 struct HotPolicyHolder {
     path: PathBuf,
+    hwm_path: PathBuf,
     last_bytes: Option<Vec<u8>>,
+    hwm_version: u64,
+    hwm_digest: u64,
     snapshot: Option<Arc<RoutingPolicySnapshot>>,
     revision: u64,
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 impl HotPolicyHolder {
     fn open(path: PathBuf) -> io::Result<Self> {
+        let mut hwm_os = path.as_os_str().to_os_string();
+        hwm_os.push(".hwm");
+        let hwm_path = PathBuf::from(hwm_os);
+        let (hwm_version, hwm_digest) = fs::read_to_string(&hwm_path)
+            .ok()
+            .and_then(|s| {
+                let (v, d) = s.trim().split_once(':')?;
+                Some((v.parse::<u64>().ok()?, u64::from_str_radix(d, 16).ok()?))
+            })
+            .unwrap_or((0, 0));
         let mut holder = Self {
             path,
+            hwm_path,
             last_bytes: None,
+            hwm_version,
+            hwm_digest,
             snapshot: None,
             revision: 0,
         };
@@ -65,10 +90,26 @@ impl HotPolicyHolder {
         Ok(holder)
     }
 
+    fn persist_hwm(&self) {
+        let mut tmp_os = self.hwm_path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+        let payload = format!("{}:{:016x}\n", self.hwm_version, self.hwm_digest);
+        if fs::write(&tmp, payload).is_ok() {
+            let _ = fs::rename(&tmp, &self.hwm_path);
+        }
+    }
+
     /// Reads and validates ONE immutable byte buffer; updates `last_bytes` and publishes a new
     /// immutable `Arc<RoutingPolicySnapshot>` ONLY on valid non-expired parse, preserving the
-    /// previous valid snapshot until its absolute `expires_at` on transient read/parse failure
-    /// (and retrying cleanly on the next call even if identical bytes reappear later).
+    /// previous valid snapshot until its absolute `expires_at` on transient read/parse failure.
+    ///
+    /// Anti-rollback & equivocation contract (persisted across restarts in `<path>.hwm`):
+    /// - `snap.version < hwm_version` is ALWAYS rejected (in-process AND across restarts).
+    /// - `snap.version == hwm_version` with DIFFERENT bytes (`digest != hwm_digest`) is ALWAYS
+    ///   rejected (updates must strictly advance `version`).
+    /// - `snap.version == hwm_version` with IDENTICAL bytes (`digest == hwm_digest`) is accepted
+    ///   on cold restart when `self.snapshot.is_none()`, and is a no-op on warm reload.
     fn reload_if_changed(&mut self, now_sec: u64) -> io::Result<bool> {
         let raw = match fs::read(&self.path) {
             Ok(b) => b,
@@ -86,19 +127,36 @@ impl HotPolicyHolder {
         if now_sec >= snap.expires_at {
             return Ok(false);
         }
+        let digest = fnv1a_64(&raw);
+        if snap.version < self.hwm_version {
+            return Ok(false);
+        }
+        if snap.version == self.hwm_version && self.hwm_version > 0 && digest != self.hwm_digest {
+            return Ok(false);
+        }
         if let Some(ref cur) = self.snapshot
-            && snap.version < cur.version
+            && snap.version <= cur.version
         {
             return Ok(false);
         }
+        let new_ver = snap.version;
         self.last_bytes = Some(raw);
         self.snapshot = Some(Arc::new(snap));
         self.revision += 1;
+        if new_ver > self.hwm_version {
+            self.hwm_version = new_ver;
+            self.hwm_digest = digest;
+            self.persist_hwm();
+        }
         Ok(true)
     }
 
     fn snapshot(&self) -> Option<&RoutingPolicySnapshot> {
         self.snapshot.as_deref()
+    }
+
+    fn active_version(&self) -> u64 {
+        self.snapshot.as_deref().map_or(0, |s| s.version)
     }
 }
 
@@ -133,6 +191,7 @@ pub struct LivePolicyTxGate<T> {
 impl<T> LivePolicyTxGate<T> {
     pub fn open(cfg: &LivePolicyConfig, metrics: Arc<Metrics>) -> io::Result<Self> {
         let holder = HotPolicyHolder::open(cfg.policy_path.clone())?;
+        metrics.set_l3_policy_version(holder.active_version());
         Ok(Self {
             holder,
             exit_id: cfg.exit_id.clone(),
@@ -148,7 +207,10 @@ impl<T> LivePolicyTxGate<T> {
     /// Refreshes policy from disk if changed and actively cancels any queued packet whose grant
     /// is no longer valid under the updated snapshot.
     pub fn refresh_and_purge(&mut self, now_sec: u64, now_inst: Instant) -> usize {
-        let _ = self.holder.reload_if_changed(now_sec);
+        if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
         let mut cancelled = 0usize;
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let snap = self.holder.snapshot();
@@ -193,7 +255,10 @@ impl<T> LivePolicyTxGate<T> {
         now_sec: u64,
         now_inst: Instant,
     ) -> bool {
-        let _ = self.holder.reload_if_changed(now_sec);
+        if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_dp_queue_drop_policy();
             return false;
@@ -245,7 +310,10 @@ impl<T> LivePolicyTxGate<T> {
         now_sec: u64,
         now_inst: Instant,
     ) -> Option<(T, QueuedPacketGrant, Instant)> {
-        let _ = self.holder.reload_if_changed(now_sec);
+        if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         while let Some(user_id) = self.user_order.pop_front() {
             let Some(q) = self.user_queues.get_mut(&user_id) else {
@@ -297,7 +365,10 @@ impl<T> LivePolicyTxGate<T> {
         FInst: Fn() -> Instant,
     {
         let pre_sec = now_sec_fn();
-        let _ = self.holder.reload_if_changed(pre_sec);
+        if self.holder.reload_if_changed(pre_sec).unwrap_or(false) {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
         let now_inst = now_inst_fn();
         let now_sec = now_sec_fn();
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
@@ -352,6 +423,7 @@ pub struct LiveEgressVerifier {
 impl LiveEgressVerifier {
     pub fn open(cfg: &LivePolicyConfig, metrics: Arc<Metrics>) -> io::Result<Self> {
         let holder = HotPolicyHolder::open(cfg.policy_path.clone())?;
+        metrics.set_l3_policy_version(holder.active_version());
         Ok(Self {
             holder,
             exit_id: cfg.exit_id.clone(),
@@ -363,7 +435,10 @@ impl LiveEgressVerifier {
     /// Verifies that `client_ip` holds an active, non-expired, IP-pinned grant on `self.exit_id`
     /// right before releasing the packet onto the exit TUN interface.
     pub fn verify_inbound_release(&mut self, client_ip: Ipv4Addr, now_sec: u64) -> bool {
-        let _ = self.holder.reload_if_changed(now_sec);
+        if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
+            self.metrics
+                .set_l3_policy_version(self.holder.active_version());
+        }
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_egress_rejected();
             return false;
@@ -521,6 +596,48 @@ mod tests {
         let snap2 = metrics.to_json();
         assert!(snap2.contains("\"egressVerifiedPackets\":1"));
         assert!(snap2.contains("\"egressRejectedPackets\":2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab43_policy_restart_anti_rollback_and_same_version_different_bytes_rejected() {
+        let dir = std::env::temp_dir().join(format!("wt_l43_hwm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let ip2 = Ipv4Addr::new(203, 0, 113, 22);
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path.clone(),
+            exit_id: "nl-1a".into(),
+            expected_public_ip: Some(ip1),
+            queue_limits: PolicyQueueLimits::default(),
+        };
+
+        // Start with version 2 -> persisted into policy.txt.hwm
+        write_test_policy(&pol_path, 2, false, ip1);
+        let mut gate = LivePolicyTxGate::<u8>::open(&cfg, metrics.clone()).unwrap();
+        assert!(metrics.to_json().contains("\"l3PolicyVersion\":2"));
+
+        // Same version=2 with DIFFERENT bytes (revoked=true / ip2) -> REJECTED!
+        write_test_policy(&pol_path, 2, true, ip2);
+        let now = now_epoch_sec();
+        assert_eq!(gate.refresh_and_purge(now, Instant::now()), 0);
+        assert!(gate.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 1, now, Instant::now()));
+        drop(gate);
+
+        // Simulate process restart with older version=1 on disk -> MUST fail closed (rollback blocked by .hwm)!
+        write_test_policy(&pol_path, 1, false, ip1);
+        let mut gate_restarted = LivePolicyTxGate::<u8>::open(&cfg, metrics.clone()).unwrap();
+        assert!(!gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 2, now, Instant::now()));
+        assert!(metrics.to_json().contains("\"l3PolicyVersion\":0"));
+
+        // Advancing strictly to version=3 succeeds and updates .hwm!
+        write_test_policy(&pol_path, 3, false, ip1);
+        assert!(gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 3, now, Instant::now()));
+        assert!(metrics.to_json().contains("\"l3PolicyVersion\":3"));
 
         let _ = fs::remove_dir_all(&dir);
     }

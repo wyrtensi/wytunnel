@@ -1003,4 +1003,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn lab43_real_recv_outbound_exact_expiry_boundaries_minus1_eq_plus1() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = std::env::temp_dir().join(format!("wt_l43_recv_b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_sec = now_epoch_sec();
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(10, 240, 0, 1);
+
+        for (label, delta_from_exp, expect_delivered) in [
+            ("exp_minus_1", -1i64, true),
+            ("exp_equal", 0i64, false),
+            ("exp_plus_1", 1i64, false),
+        ] {
+            let p_file = dir.join(format!("pol_{label}.txt"));
+            let exp_at = base_sec + 60;
+            let ep = Arc::new(AtomicU64::new(base_sec));
+            write_lab41_policy(&p_file, 1, base_sec - 10, exp_at, false, 1, ip1);
+            let (mut tun, tx, _m) = make_test_tun(&p_file, 10, 500, ep.clone());
+            tx.send(make_ipv4_udp_pkt(alice, dst, 1, 200))
+                .await
+                .unwrap();
+            tx.send(make_ipv4_udp_pkt(alice, dst, 2, 200))
+                .await
+                .unwrap();
+            drop(tx);
+            let first = tun.recv_outbound().await.unwrap().expect("first pkt");
+            assert_eq!(
+                u32::from_be_bytes(first.payload[28..32].try_into().unwrap()),
+                1
+            );
+
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(20), tun.recv_outbound())
+                .await;
+            assert!(
+                tun.pending_paced.is_some(),
+                "{label}: pkt #2 must be waiting"
+            );
+
+            let target_sec = (exp_at as i64 + delta_from_exp) as u64;
+            ep.store(target_sec, Ordering::Relaxed);
+
+            let second = tun.recv_outbound().await.unwrap();
+            assert_eq!(
+                second.is_some(),
+                expect_delivered,
+                "{label}: expected delivered={expect_delivered}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -42,10 +42,13 @@ struct PlanEntry {
 #[derive(Clone, Debug)]
 struct QualityState {
     rev: u64,
-    origin_us: u64,
+    measurement_id: String,
+    is_measured: bool,
+    started_us: u64,
+    finished_us: u64,
+    until_us: u64,
     paired_complete: bool,
     delta_ms: Option<f64>,
-    valid_until_ns: u64,
 }
 
 struct PathRuntime {
@@ -69,6 +72,8 @@ struct ObserverState {
     run_id: String,
     publish_paused: bool,
     stall_http_ms: u64,
+    stall_at_us: u64,
+    stall_window_ms: u64,
     paths: Vec<PathRuntime>,
     push_drop_gen: u64,
     snapshot_requests: u64,
@@ -151,18 +156,19 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             Some(d) if d.is_finite() => format!("{d:.3}"),
             _ => "null".to_string(),
         };
-        let q_left_json = if p.quality.valid_until_ns > now_ns {
-            format!("{}", (p.quality.valid_until_ns - now_ns) / 1000)
+        let q_source = if p.quality.is_measured {
+            "measured"
         } else {
-            "0".to_string()
+            "synthetic"
         };
         items.push(format!(
             concat!(
                 "{{\"run\":\"{}\",\"observer_boot\":\"{}\",\"peer_boot\":\"{}\",",
                 "\"generation\":{},\"path\":{},\"binding_revision\":{},",
                 "\"pub\":{},\"seq\":{},\"kind\":\"{}\",\"age_us\":{},",
-                "\"until_next_tx_us\":{},\"q_rev\":{},\"q_origin_us\":{},",
-                "\"delta_ms\":{},\"paired_complete\":{},\"quality_left_us\":{}}}"
+                "\"until_next_tx_us\":{},\"q_rev\":{},\"q_id\":\"{}\",\"q_source\":\"{}\",",
+                "\"q_started_us\":{},\"q_finished_us\":{},\"q_until_us\":{},",
+                "\"delta_ms\":{},\"paired_complete\":{}}}"
             ),
             escape_json(&st.run_id),
             escape_json(&p.observer_boot),
@@ -176,10 +182,13 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             age_json,
             until_next_json,
             p.quality.rev,
-            p.quality.origin_us,
+            escape_json(&p.quality.measurement_id),
+            q_source,
+            p.quality.started_us,
+            p.quality.finished_us,
+            p.quality.until_us,
             delta_json,
             p.quality.paired_complete,
-            q_left_json,
         ));
     }
     format!(
@@ -263,6 +272,12 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         .unwrap()
         .parse()
         .unwrap_or(500);
+    let half_export_seq: Option<usize> = matches
+        .get_one::<String>("half_export_seq")
+        .and_then(|s| s.parse().ok());
+    let half_export_path: Option<PathBuf> = matches
+        .get_one::<String>("half_export_path")
+        .map(PathBuf::from);
 
     fs::create_dir_all(&out_dir)?;
     let plan = load_plan_csv(&plan_path)?;
@@ -302,10 +317,13 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             paused: false,
             quality: QualityState {
                 rev: 0,
-                origin_us: 0,
+                measurement_id: String::new(),
+                is_measured: false,
+                started_us: 0,
+                finished_us: 0,
+                until_us: 0,
                 paired_complete: false,
                 delta_ms: None,
-                valid_until_ns: 0,
             },
         });
     }
@@ -314,6 +332,8 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         run_id: run_id.clone(),
         publish_paused: false,
         stall_http_ms: 0,
+        stall_at_us: 0,
+        stall_window_ms: 0,
         paths,
         push_drop_gen: 0,
         snapshot_requests: 0,
@@ -363,7 +383,22 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
 
                         if path.starts_with("/snapshot") {
                             let req_id = parse_query_u64(path, "req_id").unwrap_or(0);
-                            let stall_ms = st.lock().unwrap().stall_http_ms;
+                            let req_now_us = monotonic_now_ns() / 1000;
+                            let stall_ms = {
+                                let g = st.lock().unwrap();
+                                if g.stall_http_ms > 0 {
+                                    g.stall_http_ms
+                                } else if g.stall_at_us > 0
+                                    && req_now_us >= g.stall_at_us
+                                    && req_now_us
+                                        < g.stall_at_us
+                                            .saturating_add(g.stall_window_ms.saturating_mul(1000))
+                                {
+                                    g.stall_window_ms
+                                } else {
+                                    0
+                                }
+                            };
                             if stall_ms > 0 {
                                 tokio::time::sleep(Duration::from_millis(stall_ms)).await;
                             }
@@ -443,6 +478,10 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                     "stall_http" => {
                                         g.stall_http_ms = parse_query_u64(path, "ms").unwrap_or(0);
                                     }
+                                    "schedule_stall" => {
+                                        g.stall_at_us = parse_query_u64(path, "at_us").unwrap_or(0);
+                                        g.stall_window_ms = parse_query_u64(path, "ms").unwrap_or(0);
+                                    }
                                     "drop_push" => g.push_drop_gen += 1,
                                     "inject_local_skip" => {
                                         skip_atom.store(p_idx as u64, Ordering::Relaxed);
@@ -450,13 +489,20 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                     "set_quality" => {
                                         let delta: Option<f64> = parse_query_str(path, "delta_ms").and_then(|v| v.parse().ok());
                                         let complete = parse_query_str(path, "complete").is_some_and(|v| v == "1" || v == "true");
-                                        let ttl_ms = parse_query_u64(path, "ttl_ms").unwrap_or(60_000);
+                                        let mid = parse_query_str(path, "measurement_id").unwrap_or("").to_string();
+                                        let is_measured = parse_query_str(path, "source").is_some_and(|v| v == "measured");
+                                        let started_us = parse_query_u64(path, "started_us").unwrap_or(0);
+                                        let finished_us = parse_query_u64(path, "finished_us").unwrap_or(0);
+                                        let until_us = parse_query_u64(path, "until_us").unwrap_or(0);
                                         if let Some(pr) = g.paths.get_mut(p_idx) {
                                             pr.quality.rev += 1;
-                                            pr.quality.origin_us = now_ns / 1000;
+                                            pr.quality.measurement_id = mid;
+                                            pr.quality.is_measured = is_measured;
+                                            pr.quality.started_us = started_us;
+                                            pr.quality.finished_us = finished_us;
+                                            pr.quality.until_us = until_us;
                                             pr.quality.paired_complete = complete;
                                             pr.quality.delta_ms = delta;
-                                            pr.quality.valid_until_ns = now_ns.saturating_add(ttl_ms * 1_000_000);
                                             let _ = ptx.send(format!(
                                                 "data: {{\"ctrl\":\"set_quality\",\"path\":{p_idx},\"q_rev\":{}}}\n\n",
                                                 pr.quality.rev
@@ -465,7 +511,11 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                     }
                                     "update_boot" => {
                                         let run_id_c = g.run_id.clone();
-                                        if let Some(pr) = g.paths.get_mut(p_idx) {
+                                        if let Some(gen_v) = parse_query_u64(path, "generation")
+                                            && gen_v > u64::from(u16::MAX)
+                                        {
+                                            msg = "{\"ok\":false,\"error\":\"generation_overflow_u16\"}".to_string();
+                                        } else if let Some(pr) = g.paths.get_mut(p_idx) {
                                             if let Some(ob) = parse_query_str(path, "observer_boot") {
                                                 pr.observer_boot = ob.to_string();
                                             }
@@ -485,11 +535,15 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                             pr.last_kind = IndicatorKind::Invalid;
                                             pr.last_tx_ns = None;
                                             pr.last_final_ns = None;
-                                            // Lab 42 fix: reset quality across generation/boot changes!
+                                            // Reset quality across generation/boot changes!
                                             pr.quality.rev += 1;
+                                            pr.quality.measurement_id.clear();
+                                            pr.quality.is_measured = false;
+                                            pr.quality.started_us = 0;
+                                            pr.quality.finished_us = 0;
+                                            pr.quality.until_us = 0;
                                             pr.quality.paired_complete = false;
                                             pr.quality.delta_ms = None;
-                                            pr.quality.valid_until_ns = 0;
                                             cancel_q.lock().unwrap().push((pr.tunnel, pr.generation));
                                             let _ = ptx.send(format!(
                                                 "data: {{\"ctrl\":\"update_boot\",\"path\":{p_idx},\"generation\":{}}}\n\n",
@@ -523,19 +577,34 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     });
 
     let mut socks = Vec::with_capacity(n_dirs);
+    let mut local_ports = Vec::with_capacity(n_dirs);
     for d in 0..n_dirs {
         let local_addr = format!("{subnet_prefix}.{d}.1:0");
         let peer_addr: SocketAddr = format!("{subnet_prefix}.{d}.2:{echo_port}")
             .parse()
             .map_err(|_| io::Error::other("bad peer addr"))?;
         let sock = Arc::new(UdpSocket::bind(&local_addr).await?);
+        local_ports.push(sock.local_addr()?.port());
         socks.push((sock, peer_addr));
     }
+    let ports_json: Vec<String> = local_ports
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("\"{i}\":{p}"))
+        .collect();
+    fs::write(
+        out_dir.join("local_ports.json"),
+        format!("{{{}}}", ports_json.join(",")),
+    )?;
 
     println!("READY listen={listen} n_dirs={n_dirs} plan={}", plan.len());
 
     let t0_inst = Instant::now() + Duration::from_millis(start_delay_ms);
     let t0_ns = monotonic_now_ns() + start_delay_ms * 1_000_000;
+    fs::write(
+        out_dir.join("observer.ready"),
+        format!("{{\"t0_mono_ns\":{t0_ns},\"n_dirs\":{n_dirs}}}\n"),
+    )?;
 
     {
         let mut g = state.lock().unwrap();
@@ -566,7 +635,8 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     // Keyed by (generation, seq) so stale-generation replies can NEVER complete a new generation!
     let mut pending_rx: HashMap<(u64, u64), (u16, u64, u64)> = HashMap::new();
     let mut last_rx_by_tun: Vec<Option<u64>> = vec![None; n_dirs];
-    let mut event_rows: Vec<(u64, u64, u16, u64, &'static str)> =
+    // (mono_ns, t_before_ns, generation, tunnel, seq, stage)
+    let mut event_rows: Vec<(u64, u64, u64, u16, u64, &'static str)> =
         Vec::with_capacity(plan.len() * 4);
 
     for e in &plan {
@@ -587,11 +657,13 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                 reordered: false,
             },
         );
-        event_rows.push((t0_ns, 1, e.tunnel, e.seq, "planned"));
+        event_rows.push((t0_ns, t0_ns, 1, e.tunnel, e.seq, "planned"));
     }
 
     let rx_chan_drops = Arc::new(AtomicU64::new(0));
     let stale_gen_rx_rejected = Arc::new(AtomicU64::new(0));
+    let path_mismatch_rx_rejected = Arc::new(AtomicU64::new(0));
+    let mut half_exported = false;
     let (rx_tx, mut rx_rx) = tokio::sync::mpsc::channel::<(u16, u64, u64, u64)>(4096);
     let mut rx_tasks = Vec::with_capacity(n_dirs);
     for (d, (sock, peer_addr)) in socks.iter().enumerate() {
@@ -711,11 +783,15 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                 return;
             }
             if let Some(rec) = recs.get_mut(&seq) {
+                if rec.tunnel != tun {
+                    path_mismatch_rx_rejected.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
                 if rec.tx_ns.is_none() || rec.generation != p_gen {
                     stale_gen_rx_rejected.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                event_rows.push((rx_ns, p_gen, tun, seq, "app_rx"));
+                event_rows.push((rx_ns, rx_ns, p_gen, tun, seq, "app_rx"));
                 if rec.rx_ns.is_some() {
                     rec.dup += 1;
                 } else if let Some(tx_ns) = rec.tx_ns {
@@ -738,7 +814,10 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                     } else {
                         last_rx_by_tun[tun as usize] = Some(seq);
                     }
-                    if pending_rx.remove(&(p_gen, seq)).is_some() {
+                    let pend_matches = pending_rx
+                        .get(&(p_gen, seq))
+                        .is_some_and(|&(pt, _, _)| pt == tun);
+                    if pend_matches && pending_rx.remove(&(p_gen, seq)).is_some() {
                         let kind = if is_late {
                             rec.status = "late";
                             IndicatorKind::Late
@@ -833,7 +912,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                     rec.final_ns = Some(now_ns);
                     rec.status = "missed_deadline";
                 }
-                event_rows.push((now_ns, cur_gen, tun, e.seq, "missed_deadline"));
+                event_rows.push((now_ns, now_ns, cur_gen, tun, e.seq, "missed_deadline"));
                 finalize_obs(
                     &state,
                     &push_tx,
@@ -857,6 +936,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             pkt.extend_from_slice(&pad);
 
             let (ref sock, peer) = socks[tun as usize];
+            let t_before_ns = monotonic_now_ns();
             match sock.send_to(&pkt, peer).await {
                 Ok(_) => {
                     let tx_ns = monotonic_now_ns();
@@ -864,7 +944,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                         rec.tx_ns = Some(tx_ns);
                         rec.status = "timeout";
                     }
-                    event_rows.push((tx_ns, cur_gen, tun, e.seq, "send_ok"));
+                    event_rows.push((tx_ns, t_before_ns, cur_gen, tun, e.seq, "send_ok"));
                     pending_rx.insert(
                         (cur_gen, e.seq),
                         (tun, tx_ns, tx_ns + INDICATOR_DEADLINE_US * 1000),
@@ -877,7 +957,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                         rec.final_ns = Some(err_ns);
                         rec.status = "send_err";
                     }
-                    event_rows.push((err_ns, cur_gen, tun, e.seq, "send_err"));
+                    event_rows.push((err_ns, t_before_ns, cur_gen, tun, e.seq, "send_err"));
                     finalize_obs(
                         &state,
                         &push_tx,
@@ -891,6 +971,52 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                     );
                 }
             }
+        }
+
+        // Non-blocking live first-half export (e.g. seq 0..3264) without interrupting measurements!
+        if !half_exported
+            && let (Some(n_half), Some(hpath)) = (half_export_seq, half_export_path.as_ref())
+            && plan_idx >= n_half
+            && (0..n_half as u64).all(|s| recs.get(&s).is_some_and(|r| r.final_ns.is_some()))
+        {
+            half_exported = true;
+            let snap_rows: Vec<ProbeRec> = (0..n_half as u64).map(|s| recs[&s].clone()).collect();
+            let dst = hpath.clone();
+            tokio::task::spawn_blocking(move || {
+                let tmp = dst.with_extension("csv.tmp");
+                if let Ok(f) = File::create(&tmp) {
+                    let mut w = BufWriter::new(f);
+                    let _ = writeln!(
+                        w,
+                        "seq,tunnel,sched_ms,is_tail,actual_tx_ms,rx_read_ms,final_ms,rtt_read_ms,status,dup,reordered"
+                    );
+                    for r in &snap_rows {
+                        let fmt_ms = |opt: Option<u64>| match opt {
+                            Some(ns) => format!("{:.3}", ns.saturating_sub(t0_ns) as f64 / 1e6),
+                            None => String::new(),
+                        };
+                        let rtt_s = r.rtt_ms.map_or_else(String::new, |v| format!("{v:.3}"));
+                        let _ = writeln!(
+                            w,
+                            "{},{},{},{},{},{},{},{},{},{},{}",
+                            r.seq,
+                            r.tunnel,
+                            r.sched_ms,
+                            u8::from(r.is_tail),
+                            fmt_ms(r.tx_ns),
+                            fmt_ms(r.rx_ns),
+                            fmt_ms(r.final_ns),
+                            rtt_s,
+                            r.status,
+                            r.dup,
+                            r.reordered
+                        );
+                    }
+                    if w.flush().is_ok() {
+                        let _ = fs::rename(&tmp, &dst);
+                    }
+                }
+            });
         }
     }
 
@@ -931,9 +1057,9 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     pw.flush()?;
 
     let mut ew = BufWriter::new(File::create(out_dir.join("observer-events.csv"))?);
-    writeln!(ew, "mono_ns,generation,tunnel,seq,stage")?;
-    for (ns, g, t, s, stg) in &event_rows {
-        writeln!(ew, "{ns},{g},{t},{s},{stg}")?;
+    writeln!(ew, "mono_ns,t_before_ns,generation,tunnel,seq,stage")?;
+    for (ns, tb, g, t, s, stg) in &event_rows {
+        writeln!(ew, "{ns},{tb},{g},{t},{s},{stg}")?;
     }
     ew.flush()?;
 
@@ -955,7 +1081,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             "{{\"run_id\":\"{}\",\"t0_mono_ns\":{},\"snapshot_requests\":{},\"snapshot_bytes\":{},",
             "\"push_events_sent\":{},\"push_events_bytes\":{},\"push_lagged\":{},",
             "\"push_no_receivers\":{},\"rx_chan_drops\":{},\"stale_gen_rx_rejected\":{},",
-            "\"monitor_record_rejected\":{},\"cpu_ms\":{:.3}}}"
+            "\"path_mismatch_rx_rejected\":{},\"monitor_record_rejected\":{},\"cpu_ms\":{:.3}}}"
         ),
         escape_json(&st_g.run_id),
         t0_ns,
@@ -967,6 +1093,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         st_g.push_no_receivers,
         rx_chan_drops.load(Ordering::Relaxed),
         stale_gen_rx_rejected.load(Ordering::Relaxed),
+        path_mismatch_rx_rejected.load(Ordering::Relaxed),
         st_g.monitor_record_rejected,
         cpu_ms,
     );
@@ -999,9 +1126,6 @@ fn parse_snapshot_response(
     body: &str,
     expected_req_id: u64,
     expected_n_dirs: usize,
-    apply_us: u64,
-    recv_us: u64,
-    error_us: u64,
 ) -> Option<Vec<ParsedPathSnap>> {
     let req_id: u64 = extract_json_token(body, "req_id")?.parse().ok()?;
     if req_id != expected_req_id {
@@ -1030,7 +1154,15 @@ fn parse_snapshot_response(
         let q_rev: u64 = extract_json_token(obj, "q_rev")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let q_left: u64 = extract_json_token(obj, "quality_left_us")
+        let q_id = extract_json_str(obj, "q_id").unwrap_or("").to_string();
+        let q_source_is_measured = extract_json_str(obj, "q_source") == Some("measured");
+        let q_started_us: u64 = extract_json_token(obj, "q_started_us")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let q_finished_us: u64 = extract_json_token(obj, "q_finished_us")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let q_until_us: u64 = extract_json_token(obj, "q_until_us")
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let paired_complete = extract_json_token(obj, "paired_complete")? == "true";
@@ -1049,9 +1181,12 @@ fn parse_snapshot_response(
         let quality = if q_rev > 0 {
             Some(Ref42Quality {
                 scope: scope.clone(),
+                measurement_id: q_id,
+                is_measured: q_source_is_measured,
                 rev: q_rev,
-                origin_us: apply_us,
-                until_us: recv_us.saturating_add(q_left).saturating_sub(error_us),
+                started_us: q_started_us,
+                finished_us: q_finished_us,
+                until_us: q_until_us,
                 complete: paired_complete,
                 delta_ms,
             })
@@ -1127,11 +1262,15 @@ async fn fetch_snapshot(
     Ok((req_us, recv_us, res.len(), body.to_string()))
 }
 
-/// Trusted local binding line format (CSV):
-/// `epoch,path,run,observer_boot,peer_boot,generation,binding_rev,policy_until_us`
-fn load_trusted_bind_file(path: &PathBuf) -> Option<Vec<(u64, Ref42Scope, u64)>> {
-    let txt = fs::read_to_string(path).ok()?;
+/// Parses trusted local binding from ONE single byte buffer (never reads file twice!).
+/// Format (CSV): `epoch,path,run,observer_boot,peer_boot,generation,binding_rev,policy_until_us`
+fn parse_trusted_bind_bytes(
+    raw: &[u8],
+    expected_n_dirs: usize,
+) -> Option<Vec<(u64, Ref42Scope, u64)>> {
+    let txt = std::str::from_utf8(raw).ok()?;
     let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
     for (idx, line) in txt.lines().enumerate() {
         let l = line.trim();
         if l.is_empty() || (idx == 0 && l.starts_with("epoch,")) {
@@ -1139,10 +1278,13 @@ fn load_trusted_bind_file(path: &PathBuf) -> Option<Vec<(u64, Ref42Scope, u64)>>
         }
         let p: Vec<&str> = l.split(',').collect();
         if p.len() < 8 {
-            continue;
+            return None;
         }
         let epoch: u64 = p[0].parse().ok()?;
         let path_id: u16 = p[1].parse().ok()?;
+        if usize::from(path_id) >= expected_n_dirs || !seen_paths.insert(path_id) {
+            return None;
+        }
         let generation: u64 = p[5].parse().ok()?;
         let binding: u64 = p[6].parse().ok()?;
         let policy_until_us: u64 = p[7].parse().ok()?;
@@ -1158,6 +1300,9 @@ fn load_trusted_bind_file(path: &PathBuf) -> Option<Vec<(u64, Ref42Scope, u64)>>
             },
             policy_until_us,
         ));
+    }
+    if out.is_empty() {
+        return None;
     }
     Some(out)
 }
@@ -1232,17 +1377,17 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let mut last_bind_bytes: Option<Vec<u8>> = None;
 
     if let Some(ref bf) = bind_file {
-        if let Ok(raw) = fs::read(bf) {
-            last_bind_bytes = Some(raw);
-            if let Some(entries) = load_trusted_bind_file(bf) {
-                for (ep, sc, p_until) in entries {
-                    let d = sc.path as usize;
-                    if d < n_dirs {
-                        ind_guard[d].bind(t_start_us, ep, sc.clone(), p_until);
-                        ind_ttl[d].bind(t_start_us, ep, sc, p_until);
-                    }
+        if let Ok(raw) = fs::read(bf)
+            && let Some(entries) = parse_trusted_bind_bytes(&raw, n_dirs)
+        {
+            for (ep, sc, p_until) in entries {
+                let d = sc.path as usize;
+                if d < n_dirs {
+                    ind_guard[d].bind(t_start_us, ep, sc.clone(), p_until);
+                    ind_ttl[d].bind(t_start_us, ep, sc, p_until);
                 }
             }
+            last_bind_bytes = Some(raw);
         }
     } else {
         for d in 0..n_dirs {
@@ -1278,14 +1423,27 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         from_state: &'static str,
         to_state: &'static str,
         policy_until_us: u64,
+        quality_until_us: u64,
         ttl_at_us: i128,
         guard_at_us: i128,
+    }
+    struct ReqRow {
+        req_id: u64,
+        req_us: u64,
+        recv_us: u64,
+        apply_us: u64,
+        dur_us: u64,
+        bytes: usize,
+        ok: bool,
+        trigger: &'static str,
+        reject_reason: String,
     }
     let mut last_state_guard: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
     let mut last_state_ttl: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
     let mut decision_seq = 0u64;
-    let mut req_rows: Vec<(u64, u64, u64, u64, usize, bool, &'static str)> = Vec::new();
+    let mut req_rows: Vec<ReqRow> = Vec::new();
     let mut trans_rows: Vec<TransRow> = Vec::new();
+    let mut reject_counts: HashMap<&'static str, u64> = HashMap::new();
 
     let mut req_seq = 0u64;
     let mut bytes_rx = 0usize;
@@ -1319,13 +1477,22 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let bg_push_bytes = Arc::new(AtomicU64::new(0));
     let bg_reconn = Arc::new(AtomicU64::new(0));
     let bg_ev_drops = Arc::new(AtomicU64::new(0));
+    let ready_path = PathBuf::from(format!("{}.ready", out_prefix.display()));
+    if mode != "event" {
+        let _ = fs::write(
+            &ready_path,
+            format!("{{\"ready_mono_us\":{t_start_us},\"mode\":\"poll\"}}\n"),
+        );
+    }
     let sub_task = if mode == "event" {
         let stop_bg = stop_all.clone();
         let bg_pb = bg_push_bytes.clone();
         let bg_rc = bg_reconn.clone();
         let bg_ed = bg_ev_drops.clone();
+        let rp = ready_path.clone();
         Some(tokio::spawn(async move {
             let mut first = true;
+            let mut wrote_ready = false;
             while !stop_bg.load(Ordering::Relaxed) {
                 if !first {
                     bg_rc.fetch_add(1, Ordering::Relaxed);
@@ -1338,6 +1505,14 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                     if stream.write_all(req.as_bytes()).await.is_err() {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
+                    }
+                    if !wrote_ready {
+                        wrote_ready = true;
+                        let r_us = monotonic_now_ns() / 1000;
+                        let _ = fs::write(
+                            &rp,
+                            format!("{{\"ready_mono_us\":{r_us},\"mode\":\"event\"}}\n"),
+                        );
                     }
                     if ev_tx.try_send("resync").is_err() {
                         bg_ed.fetch_add(1, Ordering::Relaxed);
@@ -1394,6 +1569,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                     from_state: lg[d].as_str(),
                     to_state: sg.as_str(),
                     policy_until_us: ig[d].policy_until_us(),
+                    quality_until_us: ig[d].quality_until_us(),
                     ttl_at_us: ig[d].ttl_at_us(),
                     guard_at_us: ig[d].guard_at_us(),
                 });
@@ -1409,6 +1585,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                     from_state: lt[d].as_str(),
                     to_state: st.as_str(),
                     policy_until_us: it[d].policy_until_us(),
+                    quality_until_us: it[d].quality_until_us(),
                     ttl_at_us: it[d].ttl_at_us(),
                     guard_at_us: it[d].guard_at_us(),
                 });
@@ -1418,22 +1595,22 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     };
 
     while Instant::now() < end_inst {
-        // Reload trusted local binding file if present and modified
+        // Reload trusted local binding file from ONE single validated buffer (only advance
+        // last_bind_bytes AFTER valid parse so transient corruption retries cleanly!).
         if let Some(ref bf) = bind_file
             && let Ok(raw) = fs::read(bf)
             && last_bind_bytes.as_deref() != Some(raw.as_slice())
+            && let Some(entries) = parse_trusted_bind_bytes(&raw, n_dirs)
         {
-            last_bind_bytes = Some(raw);
             let now_us = monotonic_now_ns() / 1000;
-            if let Some(entries) = load_trusted_bind_file(bf) {
-                for (ep, sc, p_until) in entries {
-                    let d = sc.path as usize;
-                    if d < n_dirs {
-                        ind_guard[d].bind(now_us, ep, sc.clone(), p_until);
-                        ind_ttl[d].bind(now_us, ep, sc, p_until);
-                    }
+            for (ep, sc, p_until) in entries {
+                let d = sc.path as usize;
+                if d < n_dirs {
+                    ind_guard[d].bind(now_us, ep, sc.clone(), p_until);
+                    ind_ttl[d].bind(now_us, ep, sc, p_until);
                 }
             }
+            last_bind_bytes = Some(raw);
         }
 
         let now_us = monotonic_now_ns() / 1000;
@@ -1530,30 +1707,67 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                 match res {
                     Ok((req_us, recv_us, nbytes, body)) => {
                         bytes_rx += nbytes;
-                        let parsed = parse_snapshot_response(&body, rid, n_dirs, apply_us, recv_us, error_us);
+                        let parsed = parse_snapshot_response(&body, rid, n_dirs);
                         let ok = parsed.is_some();
+                        let mut first_rej = String::new();
                         if let Some(items) = parsed {
                             for item in items {
                                 let d = usize::from(item.path);
                                 if d >= n_dirs { continue; }
-                                if let Some(q) = item.quality {
-                                    ind_guard[d].quality(apply_us, q.clone());
-                                    ind_ttl[d].quality(apply_us, q);
+                                // Validate request binding BEFORE applying independent quality update!
+                                if let Some(q) = item.quality
+                                    && ind_guard[d].has_pending_request(rid)
+                                {
+                                    if let Err(qr) = ind_guard[d].quality_checked(apply_us, q.clone()) {
+                                        *reject_counts.entry(qr).or_insert(0) += 1;
+                                    }
+                                    let _ = ind_ttl[d].quality_checked(apply_us, q);
                                 }
                                 if let Some(sn) = item.snap {
-                                    let acc_g = ind_guard[d].apply(apply_us, rid, sn.clone(), error_us);
-                                    let _ = ind_ttl[d].apply(apply_us, rid, sn, error_us);
-                                    if acc_g { apply_accepted += 1; } else { apply_rejected += 1; }
+                                    match ind_guard[d].apply_checked(apply_us, rid, sn.clone(), error_us) {
+                                        Ok(()) => apply_accepted += 1,
+                                        Err(reason) => {
+                                            apply_rejected += 1;
+                                            *reject_counts.entry(reason).or_insert(0) += 1;
+                                            if first_rej.is_empty() {
+                                                first_rej = reason.to_string();
+                                            }
+                                        }
+                                    }
+                                    let _ = ind_ttl[d].apply_checked(apply_us, rid, sn, error_us);
                                 }
                             }
                         } else {
                             apply_rejected += 1;
+                            *reject_counts.entry("malformed_or_req_mismatch").or_insert(0) += 1;
+                            first_rej = "malformed_or_req_mismatch".to_string();
                         }
-                        req_rows.push((rid, req_us, recv_us, recv_us.saturating_sub(req_us), nbytes, ok, trig));
+                        req_rows.push(ReqRow {
+                            req_id: rid,
+                            req_us,
+                            recv_us,
+                            apply_us,
+                            dur_us: recv_us.saturating_sub(req_us),
+                            bytes: nbytes,
+                            ok,
+                            trigger: trig,
+                            reject_reason: first_rej,
+                        });
                     }
                     Err(_) => {
                         snapshot_errors += 1;
-                        req_rows.push((rid, apply_us, apply_us, 0, 0, false, "fetch_err"));
+                        *reject_counts.entry("fetch_err").or_insert(0) += 1;
+                        req_rows.push(ReqRow {
+                            req_id: rid,
+                            req_us: apply_us,
+                            recv_us: apply_us,
+                            apply_us,
+                            dur_us: 0,
+                            bytes: 0,
+                            ok: false,
+                            trigger: "fetch_err",
+                            reject_reason: "fetch_err".to_string(),
+                        });
                     }
                 }
                 if let Some(qt) = queued_trigger.take() {
@@ -1581,9 +1795,24 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
 
     let req_csv = format!("{}-requests.csv", out_prefix.display());
     let mut rw = BufWriter::new(File::create(&req_csv)?);
-    writeln!(rw, "req_id,req_us,recv_us,dur_us,bytes,ok,trigger")?;
-    for (id, ru, rcu, du, b, ok, tr) in &req_rows {
-        writeln!(rw, "{id},{ru},{rcu},{du},{b},{ok},{tr}")?;
+    writeln!(
+        rw,
+        "req_id,req_us,recv_us,apply_us,dur_us,bytes,ok,trigger,reject_reason"
+    )?;
+    for r in &req_rows {
+        writeln!(
+            rw,
+            "{},{},{},{},{},{},{},{},{}",
+            r.req_id,
+            r.req_us,
+            r.recv_us,
+            r.apply_us,
+            r.dur_us,
+            r.bytes,
+            r.ok,
+            r.trigger,
+            r.reject_reason
+        )?;
     }
     rw.flush()?;
 
@@ -1591,12 +1820,12 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let mut tw = BufWriter::new(File::create(&tr_csv)?);
     writeln!(
         tw,
-        "decision_id,mono_us,path,policy_mode,from_state,to_state,policy_until_us,ttl_at_us,guard_at_us"
+        "decision_id,mono_us,path,policy_mode,from_state,to_state,policy_until_us,quality_until_us,ttl_at_us,guard_at_us"
     )?;
     for r in &trans_rows {
         writeln!(
             tw,
-            "{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{}",
             r.decision_id,
             r.mono_us,
             r.path,
@@ -1604,24 +1833,30 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
             r.from_state,
             r.to_state,
             r.policy_until_us,
+            r.quality_until_us,
             r.ttl_at_us,
             r.guard_at_us
         )?;
     }
     tw.flush()?;
 
+    let rej_json: Vec<String> = reject_counts
+        .iter()
+        .map(|(k, v)| format!("\"{k}\":{v}"))
+        .collect();
     let cpu_ms = read_proc_cpu_ms();
     let sum_json = format!(
         concat!(
             "{{\"mode\":\"{}\",\"requests\":{},\"snapshot_errors\":{},\"apply_accepted\":{},",
-            "\"apply_rejected\":{},\"bytes_rx\":{},\"push_msgs\":{},\"push_reconnects\":{},",
-            "\"ev_chan_drops\":{},\"missed_polls\":{},\"transitions\":{},\"cpu_ms\":{:.3}}}"
+            "\"apply_rejected\":{},\"reject_counts\":{{{}}},\"bytes_rx\":{},\"push_msgs\":{},",
+            "\"push_reconnects\":{},\"ev_chan_drops\":{},\"missed_polls\":{},\"transitions\":{},\"cpu_ms\":{:.3}}}"
         ),
         escape_json(&mode),
         req_rows.len(),
         snapshot_errors,
         apply_accepted,
         apply_rejected,
+        rej_json.join(","),
         bytes_rx,
         push_msgs,
         push_reconnects,
@@ -1668,7 +1903,9 @@ async fn main() -> io::Result<()> {
                     Arg::new("start_delay_ms")
                         .long("start-delay-ms")
                         .default_value("1000"),
-                ),
+                )
+                .arg(Arg::new("half_export_seq").long("half-export-seq"))
+                .arg(Arg::new("half_export_path").long("half-export-path")),
         )
         .subcommand(
             Command::new("consume")
@@ -1704,5 +1941,43 @@ async fn main() -> io::Result<()> {
         Some(("serve", m)) => run_serve(m).await,
         Some(("consume", m)) => run_consume(m).await,
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lab43_single_buffer_bind_parse_and_snapshot_provenance() {
+        // Valid 2-path bind buffer
+        let ok_csv =
+            b"epoch,path,run,observer_boot,peer_boot,generation,binding_rev,policy_until_us\n\
+                       1,0,r1,ob0,pb0,1,1,999999\n\
+                       1,1,r1,ob1,pb1,1,1,999999\n";
+        let parsed = parse_trusted_bind_bytes(ok_csv, 2).unwrap();
+        assert_eq!(parsed.len(), 2);
+        // Corrupt truncated line -> None (never advances last_bind_bytes!)
+        assert!(parse_trusted_bind_bytes(b"epoch,path\n1,0,r1\n", 2).is_none());
+        // Duplicate path -> None
+        let dup_csv =
+            b"epoch,path,run,observer_boot,peer_boot,generation,binding_rev,policy_until_us\n\
+                        1,0,r1,ob0,pb0,1,1,999999\n\
+                        1,0,r1,ob0,pb0,1,1,999999\n";
+        assert!(parse_trusted_bind_bytes(dup_csv, 2).is_none());
+        // Out-of-range path -> None
+        let oor_csv = b"1,2,r1,ob2,pb2,1,1,999999\n";
+        assert!(parse_trusted_bind_bytes(oor_csv, 2).is_none());
+
+        // Snapshot provenance preserves exact q_started_us, q_finished_us, q_until_us without shifting!
+        let body = r#"{"req_id":7,"created_mono_ns":5000000,"paths":[{"run":"r1","observer_boot":"ob0","peer_boot":"pb0","generation":1,"path":0,"binding_revision":1,"pub":1,"seq":0,"kind":"REPLIED","age_us":40000,"until_next_tx_us":2400000,"q_rev":1,"q_id":"m43","q_source":"measured","q_started_us":1000,"q_finished_us":2000,"q_until_us":888888,"delta_ms":0.450,"paired_complete":true}]}"#;
+        let items = parse_snapshot_response(body, 7, 1).unwrap();
+        let q = items[0].quality.as_ref().unwrap();
+        assert_eq!(q.measurement_id, "m43");
+        assert!(q.is_measured);
+        assert_eq!(q.started_us, 1000);
+        assert_eq!(q.finished_us, 2000);
+        assert_eq!(q.until_us, 888_888);
+        assert!(parse_snapshot_response(body, 8, 1).is_none()); // req_id mismatch!
     }
 }
