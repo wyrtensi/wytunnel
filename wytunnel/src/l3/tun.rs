@@ -847,6 +847,8 @@ mod tests {
         let gate = LivePolicyTxGate::open(
             &LivePolicyConfig {
                 policy_path: pol_path.to_path_buf(),
+                state_dir: None,
+                init_state: true,
                 exit_id: "nl-1a".to_string(),
                 expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
@@ -1034,6 +1036,8 @@ mod tests {
         let mut gate = LivePolicyTxGate::<Vec<u8>>::open(
             &LivePolicyConfig {
                 policy_path: pol_path.clone(),
+                state_dir: None,
+                init_state: true,
                 exit_id: "nl-1a".to_string(),
                 expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
@@ -1275,6 +1279,8 @@ mod tests {
         let metrics = Metrics::new("server", "l3", false, None, 1);
         let cfg = LivePolicyConfig {
             policy_path: pol_path,
+            state_dir: None,
+            init_state: true,
             exit_id: "nl-1a".to_string(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),

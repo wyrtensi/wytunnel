@@ -13,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -151,6 +151,9 @@ pub struct Metrics {
     l3_oversized_drops: AtomicU64,
     l3_policy_drops: AtomicU64,
     l3_policy_version: AtomicU64,
+    l3_policy_hwm_version: AtomicU64,
+    l3_policy_state_errors: AtomicU64,
+    l3_policy_state_ok: AtomicBool,
     l3_tun_write_drops: AtomicU64,
     wire_data_tx_packets: AtomicU64,
     wire_data_tx_bytes: AtomicU64,
@@ -249,6 +252,9 @@ impl Metrics {
             l3_oversized_drops: AtomicU64::new(0),
             l3_policy_drops: AtomicU64::new(0),
             l3_policy_version: AtomicU64::new(0),
+            l3_policy_hwm_version: AtomicU64::new(0),
+            l3_policy_state_errors: AtomicU64::new(0),
+            l3_policy_state_ok: AtomicBool::new(true),
             l3_tun_write_drops: AtomicU64::new(0),
             wire_data_tx_packets: AtomicU64::new(0),
             wire_data_tx_bytes: AtomicU64::new(0),
@@ -506,6 +512,18 @@ impl Metrics {
 
     pub fn set_l3_policy_version(&self, version: u64) {
         self.l3_policy_version.store(version, Ordering::Relaxed);
+    }
+
+    pub fn set_l3_policy_hwm_version(&self, version: u64) {
+        self.l3_policy_hwm_version.store(version, Ordering::Relaxed);
+    }
+
+    pub fn inc_l3_policy_state_errors(&self) {
+        self.l3_policy_state_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_l3_policy_state_ok(&self, ok: bool) {
+        self.l3_policy_state_ok.store(ok, Ordering::Relaxed);
     }
 
     pub fn inc_l3_tun_write_drops(&self) {
@@ -784,6 +802,9 @@ impl Metrics {
         let l3_oversized_drops = self.l3_oversized_drops.load(Ordering::Relaxed);
         let l3_policy_drops = self.l3_policy_drops.load(Ordering::Relaxed);
         let l3_policy_version = self.l3_policy_version.load(Ordering::Relaxed);
+        let l3_policy_hwm_version = self.l3_policy_hwm_version.load(Ordering::Relaxed);
+        let l3_policy_state_errors = self.l3_policy_state_errors.load(Ordering::Relaxed);
+        let l3_policy_state_ok = self.l3_policy_state_ok.load(Ordering::Relaxed);
         let l3_tun_write_drops = self.l3_tun_write_drops.load(Ordering::Relaxed);
         let wire_data_tx_packets = self.wire_data_tx_packets.load(Ordering::Relaxed);
         let wire_data_tx_bytes = self.wire_data_tx_bytes.load(Ordering::Relaxed);
@@ -874,6 +895,9 @@ impl Metrics {
                 "\"l3OversizedDrops\":{l3_oversized_drops},",
                 "\"l3PolicyDrops\":{l3_policy_drops},",
                 "\"l3PolicyVersion\":{l3_policy_version},",
+                "\"l3PolicyHwmVersion\":{l3_policy_hwm_version},",
+                "\"l3PolicyStateErrors\":{l3_policy_state_errors},",
+                "\"l3PolicyStateOk\":{l3_policy_state_ok},",
                 "\"l3TunWriteDrops\":{l3_tun_write_drops},",
                 "\"wireDataTxPackets\":{wire_data_tx_packets},\"wireDataTxBytes\":{wire_data_tx_bytes},",
                 "\"wireDataRxPackets\":{wire_data_rx_packets},\"wireDataRxBytes\":{wire_data_rx_bytes},",
@@ -952,6 +976,9 @@ impl Metrics {
             l3_oversized_drops = l3_oversized_drops,
             l3_policy_drops = l3_policy_drops,
             l3_policy_version = l3_policy_version,
+            l3_policy_hwm_version = l3_policy_hwm_version,
+            l3_policy_state_errors = l3_policy_state_errors,
+            l3_policy_state_ok = l3_policy_state_ok,
             l3_tun_write_drops = l3_tun_write_drops,
             wire_data_tx_packets = wire_data_tx_packets,
             wire_data_tx_bytes = wire_data_tx_bytes,

@@ -15,11 +15,14 @@ use crate::l3::policy::{
 };
 use crate::l3::validate::{L3CidrPolicy, L3DropReason, L3PacketInfo, validate_ipv4_packet};
 use crate::metrics::Metrics;
+use blake2::{Blake2s256, Digest};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::net::Ipv4Addr;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -304,6 +307,13 @@ impl Default for PolicyQueueLimits {
 #[derive(Clone, Debug)]
 pub struct LivePolicyConfig {
     pub policy_path: PathBuf,
+    /// Optional dedicated persistent directory for `.hwm`, `.hwm.init`, and `.hwm.lock`.
+    /// When `None`, defaults to `<policy_path>.state`.
+    pub state_dir: Option<PathBuf>,
+    /// Explicitly authorizes clean initialization of an empty/new state directory.
+    /// When `false` and no initialized state exists on disk, the gate starts fail-closed
+    /// (version 0 never proves a clean first boot).
+    pub init_state: bool,
     pub exit_id: String,
     pub expected_action: ExpectedRouteAction,
     pub expected_public_ip: Option<Ipv4Addr>,
@@ -311,76 +321,338 @@ pub struct LivePolicyConfig {
     pub audit: Option<PolicyAuditConfig>,
 }
 
-struct HotPolicyHolder {
-    path: PathBuf,
-    hwm_path: PathBuf,
-    last_bytes: Option<Vec<u8>>,
-    hwm_version: u64,
-    hwm_digest: u64,
-    snapshot: Option<Arc<RoutingPolicySnapshot>>,
-    revision: u64,
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistHookStage {
+    AfterLockRead,
+    BeforeRename,
+    AfterRename,
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
+#[cfg(test)]
+type PersistHook = Arc<dyn Fn(PersistHookStage) -> io::Result<()> + Send + Sync>;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn default_state_dir(policy_path: &Path) -> PathBuf {
+    let mut os = policy_path.as_os_str().to_os_string();
+    os.push(".state");
+    PathBuf::from(os)
+}
+
+fn blake2s_256_hex(bytes: &[u8]) -> String {
+    let mut h = Blake2s256::new();
+    h.update(bytes);
+    let out = h.finalize();
+    let mut s = String::with_capacity(64);
+    for b in out {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
     }
-    h
+    s
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HwmRecord {
+    version: u64,
+    byte_len: usize,
+    digest_hex: String,
+}
+
+impl HwmRecord {
+    fn parse(text: &str) -> Result<Self, &'static str> {
+        let trimmed = text.trim();
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if parts.len() != 4 || parts[0] != "v1" {
+            return Err("corrupt_hwm_format");
+        }
+        let version: u64 = parts[1].parse().map_err(|_| "corrupt_hwm_version")?;
+        if version == 0 {
+            return Err("corrupt_hwm_zero_version");
+        }
+        let byte_len: usize = parts[2].parse().map_err(|_| "corrupt_hwm_len")?;
+        if byte_len == 0 {
+            return Err("corrupt_hwm_zero_len");
+        }
+        let digest = parts[3];
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("corrupt_hwm_digest");
+        }
+        Ok(Self {
+            version,
+            byte_len,
+            digest_hex: digest.to_ascii_lowercase(),
+        })
+    }
+
+    fn format_line(&self) -> String {
+        format!(
+            "v1:{}:{}:{}\n",
+            self.version, self.byte_len, self.digest_hex
+        )
+    }
+}
+
+struct FlockGuard {
+    file: File,
+}
+
+impl FlockGuard {
+    fn lock_exclusive(lock_path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let f = File::open(dir)?;
+    f.sync_all()
+}
+
+fn atomic_write_durable(
+    state_dir: &Path,
+    dest: &Path,
+    contents: &[u8],
+    #[cfg(test)] hook: Option<&PersistHook>,
+) -> io::Result<()> {
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest.file_name().and_then(|s| s.to_str()).unwrap_or("state");
+    let tmp = state_dir.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(test)]
+    if let Some(h) = hook
+        && let Err(e) = h(PersistHookStage::BeforeRename)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    #[cfg(test)]
+    if let Some(h) = hook {
+        h(PersistHookStage::AfterRename)?;
+    }
+    sync_dir(state_dir)?;
+    Ok(())
+}
+
+/// Durable, cross-process locked, fail-closed policy snapshot holder (Lab 44 A2).
+///
+/// State-origin contract:
+/// - Clean creation requires `init_state = true` on a fresh directory without an existing
+///   `policy.hwm.init` marker or `policy.hwm` file; it writes `policy.hwm.init` (`pending`).
+/// - Once the first valid policy is durably persisted to `policy.hwm`, `policy.hwm.init` is
+///   atomically updated to `committed`.
+/// - Missing `policy.hwm` when `policy.hwm.init` says `committed` is ALWAYS treated as state
+///   loss -> fail closed (even if `init_state = true`).
+/// - Unknown origin (neither `policy.hwm.init` nor `policy.hwm` exists and `init_state = false`)
+///   starts fail-closed without permission to transmit.
+/// - Corrupt/unreadable `policy.hwm` or any persistence error fails closed and NEVER activates
+///   an unpersisted snapshot in memory.
+/// - Updating `policy.hwm` updates the durable minimum floor for subsequent loads/restarts; it
+///   does not synchronously push to already-active sibling processes until they reload or expire.
+struct HotPolicyHolder {
+    path: PathBuf,
+    state_dir: PathBuf,
+    init_marker_path: PathBuf,
+    hwm_path: PathBuf,
+    lock_path: PathBuf,
+    init_state: bool,
+    last_bytes: Option<Vec<u8>>,
+    hwm: Option<HwmRecord>,
+    snapshot: Option<Arc<RoutingPolicySnapshot>>,
+    revision: u64,
+    state_ok: bool,
+    last_state_error: Option<&'static str>,
+    metrics: Arc<Metrics>,
+    #[cfg(test)]
+    persist_hook: Option<PersistHook>,
 }
 
 impl HotPolicyHolder {
-    fn open(path: PathBuf) -> io::Result<Self> {
-        let mut hwm_os = path.as_os_str().to_os_string();
-        hwm_os.push(".hwm");
-        let hwm_path = PathBuf::from(hwm_os);
-        let (hwm_version, hwm_digest) = fs::read_to_string(&hwm_path)
-            .ok()
-            .and_then(|s| {
-                let (v, d) = s.trim().split_once(':')?;
-                Some((v.parse::<u64>().ok()?, u64::from_str_radix(d, 16).ok()?))
-            })
-            .unwrap_or((0, 0));
+    fn open(
+        path: PathBuf,
+        state_dir: Option<PathBuf>,
+        init_state: bool,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
+        let sdir = state_dir.unwrap_or_else(|| default_state_dir(&path));
+        let init_marker_path = sdir.join("policy.hwm.init");
+        let hwm_path = sdir.join("policy.hwm");
+        let lock_path = sdir.join("policy.hwm.lock");
         let mut holder = Self {
             path,
+            state_dir: sdir,
+            init_marker_path,
             hwm_path,
+            lock_path,
+            init_state,
             last_bytes: None,
-            hwm_version,
-            hwm_digest,
+            hwm: None,
             snapshot: None,
             revision: 0,
+            state_ok: false,
+            last_state_error: None,
+            metrics,
+            #[cfg(test)]
+            persist_hook: None,
         };
-        holder.reload_if_changed(now_epoch_sec())?;
+        holder.bootstrap_state();
+        let _ = holder.reload_if_changed(now_epoch_sec());
         Ok(holder)
     }
 
-    fn persist_hwm(&self) {
-        let mut tmp_os = self.hwm_path.as_os_str().to_os_string();
-        tmp_os.push(".tmp");
-        let tmp = PathBuf::from(tmp_os);
-        let payload = format!("{}:{:016x}\n", self.hwm_version, self.hwm_digest);
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, &self.hwm_path);
+    fn record_state_error(&mut self, reason: &'static str) {
+        self.state_ok = false;
+        self.last_state_error = Some(reason);
+        self.metrics.inc_l3_policy_state_errors();
+        self.metrics.set_l3_policy_state_ok(false);
+    }
+
+    fn clear_state_error(&mut self) {
+        self.state_ok = true;
+        self.last_state_error = None;
+        self.metrics.set_l3_policy_state_ok(true);
+    }
+
+    /// Verifies or explicitly initializes the state directory under cross-process `LOCK_EX`.
+    /// Never falls back to version 0 on missing/corrupt/uninitialized state!
+    fn bootstrap_state(&mut self) {
+        if !self.state_dir.exists() {
+            if !self.init_state {
+                self.record_state_error("uninitialized_state");
+                return;
+            }
+            if fs::create_dir_all(&self.state_dir).is_err() {
+                self.record_state_error("state_dir_create_failed");
+                return;
+            }
+            if let Some(parent) = self.state_dir.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = sync_dir(parent);
+            }
+        }
+        let Ok(_lock) = FlockGuard::lock_exclusive(&self.lock_path) else {
+            self.record_state_error("state_lock_failed");
+            return;
+        };
+        match self.read_locked_hwm_state(true) {
+            Ok(rec) => {
+                self.hwm = rec;
+                self.metrics
+                    .set_l3_policy_hwm_version(self.hwm.as_ref().map_or(0, |r| r.version));
+                self.clear_state_error();
+            }
+            Err(reason) => {
+                self.record_state_error(reason);
+            }
         }
     }
 
-    /// Reads and validates ONE immutable byte buffer; updates `last_bytes` and publishes a new
-    /// immutable `Arc<RoutingPolicySnapshot>` ONLY on valid non-expired parse, preserving the
-    /// previous valid snapshot until its absolute `expires_at` on transient read/parse failure.
-    ///
-    /// Anti-rollback & equivocation contract (persisted across restarts in `<path>.hwm`):
-    /// - `snap.version < hwm_version` is ALWAYS rejected (in-process AND across restarts).
-    /// - `snap.version == hwm_version` with DIFFERENT bytes (`digest != hwm_digest`) is ALWAYS
-    ///   rejected (updates must strictly advance `version`).
-    /// - `snap.version == hwm_version` with IDENTICAL bytes (`digest == hwm_digest`) is accepted
-    ///   on cold restart when `self.snapshot.is_none()`, and is a no-op on warm reload.
+    /// Reads and validates `policy.hwm` and `policy.hwm.init` while holding `LOCK_EX`.
+    fn read_locked_hwm_state(
+        &self,
+        allow_init_create: bool,
+    ) -> Result<Option<HwmRecord>, &'static str> {
+        let hwm_exists = self.hwm_path.exists();
+        let init_exists = self.init_marker_path.exists();
+
+        if hwm_exists {
+            let text = fs::read_to_string(&self.hwm_path).map_err(|_| "hwm_read_failed")?;
+            let rec = HwmRecord::parse(&text)?;
+            return Ok(Some(rec));
+        }
+
+        if init_exists {
+            let marker = fs::read_to_string(&self.init_marker_path)
+                .map_err(|_| "init_marker_read_failed")?;
+            match marker.trim() {
+                "v1:pending" => return Ok(None),
+                "v1:committed" => return Err("missing_hwm_state"),
+                _ => return Err("corrupt_init_marker"),
+            }
+        }
+
+        if allow_init_create && self.init_state {
+            atomic_write_durable(
+                &self.state_dir,
+                &self.init_marker_path,
+                b"v1:pending\n",
+                #[cfg(test)]
+                None,
+            )
+            .map_err(|_| "init_marker_write_failed")?;
+            return Ok(None);
+        }
+
+        Err("uninitialized_state")
+    }
+
+    /// Reads confirmed disk HWM under lock so sibling processes observe new persisted minimums
+    /// in `/status` without modifying their active snapshot until a newer policy is loaded.
+    fn sync_hwm_floor(&mut self) {
+        if !self.state_dir.exists() {
+            return;
+        }
+        let Ok(_lock) = FlockGuard::lock_exclusive(&self.lock_path) else {
+            self.record_state_error("state_lock_failed");
+            return;
+        };
+        match self.read_locked_hwm_state(false) {
+            Ok(Some(rec)) => {
+                self.hwm = Some(rec.clone());
+                self.metrics.set_l3_policy_hwm_version(rec.version);
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                self.record_state_error(reason);
+            }
+        }
+    }
+
+    /// Reads and validates ONE immutable byte buffer; under cross-process `LOCK_EX`, re-reads the
+    /// confirmed `.hwm`, enforces strict anti-rollback and byte-identity rules, durably persists
+    /// the new `.hwm` (write + sync + unique tmp + rename + dir fsync) BEFORE activating the
+    /// snapshot in memory. On any persistence or state-integrity failure, NEVER activates the
+    /// unpersisted snapshot and exposes the error to operators via `/status`.
     fn reload_if_changed(&mut self, now_sec: u64) -> io::Result<bool> {
         let raw = match fs::read(&self.path) {
             Ok(b) => b,
             Err(_) => return Ok(false),
         };
-        if self.last_bytes.as_deref() == Some(raw.as_slice()) {
+        if self.snapshot.is_some()
+            && self.state_ok
+            && self.last_bytes.as_deref() == Some(raw.as_slice())
+        {
             return Ok(false);
         }
         let Ok(text) = std::str::from_utf8(&raw) else {
@@ -389,30 +661,107 @@ impl HotPolicyHolder {
         let Ok(snap) = RoutingPolicySnapshot::parse_str(text) else {
             return Ok(false);
         };
+        if snap.validate_for_publish().is_err() {
+            return Ok(false);
+        }
         if now_sec >= snap.expires_at {
             return Ok(false);
         }
-        let digest = fnv1a_64(&raw);
-        if snap.version < self.hwm_version {
+        if !self.state_dir.exists() {
+            self.record_state_error("uninitialized_state");
             return Ok(false);
         }
-        if snap.version == self.hwm_version && self.hwm_version > 0 && digest != self.hwm_digest {
+
+        let Ok(_lock) = FlockGuard::lock_exclusive(&self.lock_path) else {
+            self.record_state_error("state_lock_failed");
+            return Ok(false);
+        };
+
+        // Re-read confirmed HWM strictly under lock (never trust stale in-memory HWM!).
+        let disk_hwm = match self.read_locked_hwm_state(false) {
+            Ok(r) => r,
+            Err(reason) => {
+                self.record_state_error(reason);
+                return Ok(false);
+            }
+        };
+        self.hwm = disk_hwm.clone();
+        self.metrics
+            .set_l3_policy_hwm_version(disk_hwm.as_ref().map_or(0, |r| r.version));
+
+        #[cfg(test)]
+        if let Some(ref h) = self.persist_hook
+            && h(PersistHookStage::AfterLockRead).is_err()
+        {
+            self.record_state_error("persist_hook_aborted");
             return Ok(false);
         }
-        if let Some(ref cur) = self.snapshot
-            && snap.version <= cur.version
+
+        let digest_hex = blake2s_256_hex(&raw);
+        let new_ver = snap.version;
+        if new_ver == 0 {
+            self.record_state_error("zero_policy_version");
+            return Ok(false);
+        }
+
+        if let Some(ref cur_hwm) = disk_hwm {
+            if new_ver < cur_hwm.version {
+                return Ok(false);
+            }
+            if new_ver == cur_hwm.version
+                && (raw.len() != cur_hwm.byte_len || digest_hex != cur_hwm.digest_hex)
+            {
+                return Ok(false);
+            }
+        }
+        if let Some(ref cur_snap) = self.snapshot
+            && new_ver <= cur_snap.version
         {
             return Ok(false);
         }
-        let new_ver = snap.version;
+
+        let needs_persist = disk_hwm.as_ref().is_none_or(|r| new_ver > r.version);
+        if needs_persist {
+            let next_rec = HwmRecord {
+                version: new_ver,
+                byte_len: raw.len(),
+                digest_hex,
+            };
+            if atomic_write_durable(
+                &self.state_dir,
+                &self.hwm_path,
+                next_rec.format_line().as_bytes(),
+                #[cfg(test)]
+                self.persist_hook.as_ref(),
+            )
+            .is_err()
+            {
+                self.record_state_error("hwm_persist_failed");
+                return Ok(false);
+            }
+            // Mark init marker as committed so deleting policy.hwm later is detected as loss!
+            if disk_hwm.is_none()
+                && atomic_write_durable(
+                    &self.state_dir,
+                    &self.init_marker_path,
+                    b"v1:committed\n",
+                    #[cfg(test)]
+                    None,
+                )
+                .is_err()
+            {
+                self.record_state_error("init_commit_failed");
+                return Ok(false);
+            }
+            self.hwm = Some(next_rec);
+            self.metrics.set_l3_policy_hwm_version(new_ver);
+        }
+
+        // Publish in-memory snapshot ONLY AFTER durable persistence is confirmed!
+        self.clear_state_error();
         self.last_bytes = Some(raw);
         self.snapshot = Some(Arc::new(snap));
         self.revision += 1;
-        if new_ver > self.hwm_version {
-            self.hwm_version = new_ver;
-            self.hwm_digest = digest;
-            self.persist_hwm();
-        }
         Ok(true)
     }
 
@@ -422,6 +771,16 @@ impl HotPolicyHolder {
 
     fn active_version(&self) -> u64 {
         self.snapshot.as_deref().map_or(0, |s| s.version)
+    }
+
+    #[cfg(test)]
+    fn hwm_version(&self) -> u64 {
+        self.hwm.as_ref().map_or(0, |r| r.version)
+    }
+
+    #[cfg(test)]
+    fn last_state_error(&self) -> Option<&'static str> {
+        self.last_state_error
     }
 }
 
@@ -459,7 +818,12 @@ pub struct LivePolicyTxGate<T> {
 
 impl<T> LivePolicyTxGate<T> {
     pub fn open(cfg: &LivePolicyConfig, metrics: Arc<Metrics>) -> io::Result<Self> {
-        let holder = HotPolicyHolder::open(cfg.policy_path.clone())?;
+        let holder = HotPolicyHolder::open(
+            cfg.policy_path.clone(),
+            cfg.state_dir.clone(),
+            cfg.init_state,
+            metrics.clone(),
+        )?;
         metrics.set_l3_policy_version(holder.active_version());
         Ok(Self {
             holder,
@@ -494,6 +858,8 @@ impl<T> LivePolicyTxGate<T> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         let mut cancelled = Vec::new();
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
@@ -897,7 +1263,12 @@ pub struct LiveEgressVerifier {
 
 impl LiveEgressVerifier {
     pub fn open(cfg: &LivePolicyConfig, metrics: Arc<Metrics>) -> io::Result<Self> {
-        let holder = HotPolicyHolder::open(cfg.policy_path.clone())?;
+        let holder = HotPolicyHolder::open(
+            cfg.policy_path.clone(),
+            cfg.state_dir.clone(),
+            cfg.init_state,
+            metrics.clone(),
+        )?;
         metrics.set_l3_policy_version(holder.active_version());
         Ok(Self {
             holder,
@@ -912,12 +1283,15 @@ impl LiveEgressVerifier {
         self.holder.active_version()
     }
 
-    /// Forces a policy refresh check on periodic reap ticks so lazy-loaded policies stay current.
+    /// Forces a policy refresh check on periodic reap ticks so lazy-loaded policies stay current
+    /// and sibling processes observe updated HWM floors on `/status`.
     pub fn refresh(&mut self, now_sec: u64) -> bool {
         let changed = self.holder.reload_if_changed(now_sec).unwrap_or(false);
         if changed {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         changed
     }
@@ -1244,6 +1618,8 @@ mod tests {
         let metrics = Metrics::new("client", "l3", false, None, 1);
         let cfg = LivePolicyConfig {
             policy_path: pol_path.clone(),
+            state_dir: None,
+            init_state: true,
             exit_id: "nl-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
@@ -1367,6 +1743,8 @@ mod tests {
         let metrics = Metrics::new("client", "l3", false, None, 1);
         let cfg = LivePolicyConfig {
             policy_path: pol_path.clone(),
+            state_dir: None,
+            init_state: true,
             exit_id: "nl-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
@@ -1495,6 +1873,8 @@ mod tests {
         let make_cfg =
             |exit_id: &str, action: ExpectedRouteAction, ip: Ipv4Addr| LivePolicyConfig {
                 policy_path: pol_path.clone(),
+                state_dir: None,
+                init_state: true,
                 exit_id: exit_id.into(),
                 expected_action: action,
                 expected_public_ip: Some(ip),
@@ -1752,6 +2132,241 @@ mod tests {
                 .enqueue(ctx_tcp(alice, same_ip, 443), 100, 101, now, t0)
                 .is_ok()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab44_a2_durable_locked_hwm_init_loss_corrupt_hooks_and_barrier_concurrent_writers() {
+        use std::sync::Barrier;
+        let dir = std::env::temp_dir().join(format!("wt_l44_a2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let state_dir = dir.join("state");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let ip2 = Ipv4Addr::new(203, 0, 113, 22);
+        let now = now_epoch_sec();
+
+        write_test_policy(&pol_path, 1, false, ip1);
+
+        // 1) Unknown state origin (init_state=false on empty dir) -> MUST start fail-closed!
+        let m_uninit = Metrics::new("client", "l3", false, None, 1);
+        let h_uninit = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            false,
+            m_uninit.clone(),
+        )
+        .unwrap();
+        assert_eq!(h_uninit.active_version(), 0);
+        assert_eq!(h_uninit.last_state_error(), Some("uninitialized_state"));
+        assert!(m_uninit.to_json().contains("\"l3PolicyStateOk\":false"));
+        assert!(m_uninit.to_json().contains("\"l3PolicyStateErrors\":2"));
+
+        // 2) Clean initialization (init_state=true) -> commits v1 durably!
+        let m_init = Metrics::new("client", "l3", false, None, 1);
+        let mut h = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            true,
+            m_init.clone(),
+        )
+        .unwrap();
+        assert_eq!(h.active_version(), 1);
+        assert_eq!(h.hwm_version(), 1);
+        assert!(m_init.to_json().contains("\"l3PolicyStateOk\":true"));
+        assert!(m_init.to_json().contains("\"l3PolicyHwmVersion\":1"));
+
+        // 3) Normal restart with init_state=false and SAME bytes -> accepted!
+        let h_same = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            false,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h_same.active_version(), 1);
+
+        // 4) Two versions of EQUAL byte length (v1 vs v2 with same length) -> accepted cleanly!
+        let len_v1 = fs::read(&pol_path).unwrap().len();
+        write_test_policy(&pol_path, 2, false, ip1);
+        assert_eq!(fs::read(&pol_path).unwrap().len(), len_v1);
+        assert!(h.reload_if_changed(now).unwrap());
+        assert_eq!(h.active_version(), 2);
+        assert_eq!(h.hwm_version(), 2);
+
+        // 5) Same version (v2) with DIFFERENT bytes -> rejected on restart!
+        write_test_policy(&pol_path, 2, false, ip2);
+        let h_diff_bytes = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            false,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h_diff_bytes.active_version(), 0);
+
+        // 6) Failure BEFORE rename -> .hwm untouched (v2), snapshot v3 NOT activated, error visible!
+        write_test_policy(&pol_path, 3, false, ip1);
+        h.persist_hook = Some(Arc::new(|stage| {
+            if stage == PersistHookStage::BeforeRename {
+                Err(io::Error::other("injected_crash_before_rename"))
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(!h.reload_if_changed(now).unwrap());
+        assert_eq!(h.active_version(), 2);
+        assert_eq!(h.hwm_version(), 2);
+        assert_eq!(h.last_state_error(), Some("hwm_persist_failed"));
+        assert!(m_init.to_json().contains("\"l3PolicyStateOk\":false"));
+
+        // 7) Failure AFTER rename (before dir fsync completes) -> .hwm on disk has v3,
+        //    failed holder does NOT activate v3, while restarted holder sees confirmed v3!
+        h.persist_hook = Some(Arc::new(|stage| {
+            if stage == PersistHookStage::AfterRename {
+                Err(io::Error::other("injected_crash_after_rename"))
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(!h.reload_if_changed(now).unwrap());
+        assert_eq!(h.active_version(), 2);
+        let h_post_crash = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            false,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h_post_crash.active_version(), 3);
+        assert_eq!(h_post_crash.hwm_version(), 3);
+
+        // 8) Corrupt .hwm file -> fail closed (NEVER falls back to version 0)!
+        let corrupt_dir = dir.join("corrupt_state");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("policy.hwm.init"), "v1:committed\n").unwrap();
+        fs::write(corrupt_dir.join("policy.hwm"), "CORRUPT_GARBAGE\n").unwrap();
+        let m_cor = Metrics::new("client", "l3", false, None, 1);
+        let h_cor = HotPolicyHolder::open(pol_path.clone(), Some(corrupt_dir), true, m_cor.clone())
+            .unwrap();
+        assert_eq!(h_cor.active_version(), 0);
+        assert_eq!(h_cor.last_state_error(), Some("corrupt_hwm_format"));
+        assert!(m_cor.to_json().contains("\"l3PolicyStateOk\":false"));
+
+        // 9) Missing previously committed .hwm file -> detected as loss -> fail closed even with init_state=true!
+        let loss_dir = dir.join("loss_state");
+        fs::create_dir_all(&loss_dir).unwrap();
+        fs::write(loss_dir.join("policy.hwm.init"), "v1:committed\n").unwrap();
+        let h_loss = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(loss_dir),
+            true,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h_loss.active_version(), 0);
+        assert_eq!(h_loss.last_state_error(), Some("missing_hwm_state"));
+
+        // 10) Unwritable state path (regular file blocking directory creation) -> fails closed!
+        let blocked_path = dir.join("not_a_dir");
+        fs::write(&blocked_path, b"blocker").unwrap();
+        let m_blk = Metrics::new("client", "l3", false, None, 1);
+        let h_blk = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(blocked_path.join("sub")),
+            true,
+            m_blk.clone(),
+        )
+        .unwrap();
+        assert_eq!(h_blk.active_version(), 0);
+        assert!(m_blk.to_json().contains("\"l3PolicyStateOk\":false"));
+
+        // 11) Barrier-synchronized concurrent writers v7 and v8 in BOTH orders:
+        //     order 0: v7 enters lock first, v8 waits and commits second -> final HWM = 8, rollback to v7 rejected!
+        //     order 1: v8 enters lock first, v7 waits and sees v8 under lock -> v7 rejected, final HWM = 8!
+        for order in [0u8, 1u8] {
+            let pol_init = dir.join(format!("pol_init_{order}.txt"));
+            let pol_v7 = dir.join(format!("pol_v7_{order}.txt"));
+            let pol_v8 = dir.join(format!("pol_v8_{order}.txt"));
+            write_test_policy(&pol_init, 6, false, ip1);
+            write_test_policy(&pol_v7, 7, false, ip1);
+            write_test_policy(&pol_v8, 8, false, ip2);
+
+            let conc_run = dir.join(format!("conc_run_{order}"));
+            let seed = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(conc_run.clone()),
+                true,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            assert_eq!(seed.hwm_version(), 6);
+
+            let mut h_first = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(conc_run.clone()),
+                false,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            let mut h_second = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(conc_run.clone()),
+                false,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            let (p_first, p_second) = if order == 0 {
+                (pol_v7.clone(), pol_v8.clone())
+            } else {
+                (pol_v8.clone(), pol_v7.clone())
+            };
+            h_first.path = p_first;
+            h_second.path = p_second;
+
+            let entered_lock = Arc::new(Barrier::new(2));
+            let b_hook = entered_lock.clone();
+            h_first.persist_hook = Some(Arc::new(move |stage| {
+                if stage == PersistHookStage::AfterLockRead {
+                    b_hook.wait();
+                }
+                Ok(())
+            }));
+
+            let t1 = std::thread::spawn(move || {
+                let changed = h_first.reload_if_changed(now).unwrap();
+                (changed, h_first.active_version(), h_first.hwm_version())
+            });
+            // Wait until thread 1 holds LOCK_EX inside reload_if_changed, then launch thread 2!
+            entered_lock.wait();
+            let t2 = std::thread::spawn(move || {
+                let changed = h_second.reload_if_changed(now).unwrap();
+                (changed, h_second.active_version(), h_second.hwm_version())
+            });
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+
+            if order == 0 {
+                assert_eq!(r1, (true, 7, 7));
+                assert_eq!(r2, (true, 8, 8));
+            } else {
+                assert_eq!(r1, (true, 8, 8));
+                assert_eq!(r2, (false, 6, 8));
+            }
+
+            // Final disk HWM MUST be 8, and rollback attempt to v7 MUST fail closed!
+            let check_v7 = HotPolicyHolder::open(
+                pol_v7.clone(),
+                Some(conc_run.clone()),
+                false,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            assert_eq!(check_v7.hwm_version(), 8);
+            assert_eq!(check_v7.active_version(), 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

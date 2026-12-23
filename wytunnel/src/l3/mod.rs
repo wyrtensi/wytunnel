@@ -57,7 +57,7 @@ pub struct L3Config {
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 27] {
+pub fn args() -> [Arg; 29] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -96,7 +96,17 @@ pub fn args() -> [Arg; 27] {
             .long("l3-policy-file")
             .required(false)
             .value_name("PATH")
-            .help("Enable live dataplane personal policy enforcement (GrantQueueGate / verify_egress_release) from JSON snapshot"),
+            .help("Enable live dataplane personal policy enforcement (GrantQueueGate / verify_egress_release) from policy snapshot"),
+        Arg::new("l3_policy_state_dir")
+            .long("l3-policy-state-dir")
+            .required(false)
+            .value_name("DIR")
+            .help("Persistent directory storing locked policy HWM state (.hwm, .hwm.init, .hwm.lock)"),
+        Arg::new("l3_policy_init_state")
+            .long("l3-policy-init-state")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Explicitly authorize clean first-time initialization of the policy HWM state directory"),
         Arg::new("l3_policy_exit")
             .long("l3-policy-exit")
             .required(false)
@@ -384,6 +394,10 @@ impl L3Config {
             };
             Some(LivePolicyConfig {
                 policy_path: path,
+                state_dir: matches
+                    .get_one::<String>("l3_policy_state_dir")
+                    .map(PathBuf::from),
+                init_state: matches.get_flag("l3_policy_init_state"),
                 exit_id,
                 expected_action,
                 expected_public_ip,
