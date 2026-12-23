@@ -8,7 +8,9 @@
 //!
 //! Never logs packet payloads, PSK material, or user IP addresses.
 
-use crate::l3::policy::{ClientKey, ExitEndpoint, QueuedPacketGrant, RoutingPolicySnapshot};
+use crate::l3::policy::{
+    ClientKey, ExitEndpoint, QueuedPacketGrant, RouteDecision, RouteQuery, RoutingPolicySnapshot,
+};
 use crate::metrics::Metrics;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -227,6 +229,8 @@ impl<T> LivePolicyTxGate<T> {
                 let ok = snap.is_some_and(|s| {
                     now_sec < item.grant.expires_at
                         && now_sec < s.expires_at
+                        && resolve_client_and_exit(s, item.grant.client_ip, &self.exit_id, now_sec)
+                            .is_some()
                         && s.verify_queued_grant(&item.grant, now_sec).is_ok()
                 });
                 if ok {
@@ -263,7 +267,8 @@ impl<T> LivePolicyTxGate<T> {
             self.metrics.inc_dp_queue_drop_policy();
             return false;
         };
-        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id) else {
+        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id, now_sec)
+        else {
             self.metrics.inc_dp_queue_drop_policy();
             return false;
         };
@@ -330,6 +335,8 @@ impl<T> LivePolicyTxGate<T> {
                 let valid = self.holder.snapshot().is_some_and(|s| {
                     now_sec < item.grant.expires_at
                         && now_sec < s.expires_at
+                        && resolve_client_and_exit(s, item.grant.client_ip, &self.exit_id, now_sec)
+                            .is_some()
                         && s.verify_queued_grant(&item.grant, now_sec).is_ok()
                 });
                 if !valid {
@@ -387,7 +394,9 @@ impl<T> LivePolicyTxGate<T> {
             self.metrics.inc_l3_policy_drops();
             return Err(PendingReleaseDenied::PolicyExpiredAtBoundary);
         }
-        if snap.verify_queued_grant(grant, now_sec).is_err() {
+        if resolve_client_and_exit(snap, grant.client_ip, &self.exit_id, now_sec).is_none()
+            || snap.verify_queued_grant(grant, now_sec).is_err()
+        {
             self.metrics.inc_dp_queue_cancelled();
             self.metrics.inc_l3_policy_drops();
             return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
@@ -443,7 +452,8 @@ impl LiveEgressVerifier {
             self.metrics.inc_egress_rejected();
             return false;
         };
-        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id) else {
+        let Some((key, ep)) = resolve_client_and_exit(snap, client_ip, &self.exit_id, now_sec)
+        else {
             self.metrics.inc_egress_rejected();
             return false;
         };
@@ -466,10 +476,33 @@ fn resolve_client_and_exit<'a>(
     snap: &'a RoutingPolicySnapshot,
     client_ip: Ipv4Addr,
     exit_id: &str,
+    now_sec: u64,
 ) -> Option<(&'a ClientKey, &'a ExitEndpoint)> {
+    if now_sec >= snap.expires_at {
+        return None;
+    }
     let ep = snap.exits.get(exit_id)?;
     let key = snap.keys.values().find(|k| k.client_ip == client_ip)?;
-    Some((key, ep))
+    let decision = snap.resolve(&RouteQuery {
+        key_id: &key.key_id,
+        dst_ip: None,
+        dst_country: None,
+        proto: 17,
+        dport: 0,
+        is_ipv6: false,
+        now_epoch_sec: now_sec,
+    });
+    match decision {
+        RouteDecision::ForwardL3 {
+            exit_id: ref resolved_exit,
+            ..
+        }
+        | RouteDecision::LocalBridge {
+            exit_id: ref resolved_exit,
+            ..
+        } if resolved_exit == exit_id => Some((key, ep)),
+        _ => None,
+    }
 }
 
 fn build_grant(
@@ -638,6 +671,21 @@ mod tests {
         write_test_policy(&pol_path, 3, false, ip1);
         assert!(gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 3, now, Instant::now()));
         assert!(metrics.to_json().contains("\"l3PolicyVersion\":3"));
+
+        // Mismatched pinned exit (alice pinned to nl-1b while gate handles nl-1a) -> REJECTED!
+        let exp = now + 3600;
+        let mismatch_pol = format!(
+            "meta version=4 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip1} if=wl3c0 status=healthy geo=verified\n\
+             exit id=nl-1b bridge=br-1 node=nl-2 country=NL ip={ip2} if=wl3c1 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:nl-1b\n"
+        );
+        fs::write(&pol_path, mismatch_pol).unwrap();
+        assert!(!gate_restarted.enqueue(Ipv4Addr::new(10, 240, 0, 2), 100, 4, now, Instant::now()));
+        let mut ver = LiveEgressVerifier::open(&cfg, metrics.clone()).unwrap();
+        assert!(!ver.verify_inbound_release(Ipv4Addr::new(10, 240, 0, 2), now));
 
         let _ = fs::remove_dir_all(&dir);
     }
