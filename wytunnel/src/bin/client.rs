@@ -273,7 +273,7 @@ async fn main() -> io::Result<()> {
             Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
             None => None,
         };
-        let l3_io = L3TunIo::open_with_policy(
+        let l3_io = L3TunIo::open_with_options(
             &l3_cfg.tun_name,
             l3_cfg.local_ip,
             l3_cfg.peer_ip,
@@ -281,6 +281,7 @@ async fn main() -> io::Result<()> {
             L3Role::Client,
             l3_cfg.cidr_policy,
             l3_cfg.live_policy.as_ref(),
+            l3_cfg.rust_pacer,
             metrics.clone(),
         )?;
         let coord_cfg = CoordinatorConfig {

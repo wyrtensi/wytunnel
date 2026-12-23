@@ -91,6 +91,8 @@ impl StreamDirection {
 /// Shared atomic runtime metrics updated across direct or pool data paths.
 pub struct Metrics {
     started_at: Instant,
+    pid: u32,
+    boot_id: u64,
     role: &'static str,
     mode: &'static str,
     ebpf_enabled: bool,
@@ -168,6 +170,9 @@ pub struct Metrics {
     dp_queue_drop_policy: AtomicU64,
     egress_verified_packets: AtomicU64,
     egress_rejected_packets: AtomicU64,
+    rust_pacer_packets: AtomicU64,
+    rust_pacer_bytes: AtomicU64,
+    rust_pacer_delayed: AtomicU64,
     budget_observer: OnceLock<Arc<BudgetObserver>>,
     stack: OnceLock<Arc<StackStats>>,
 }
@@ -182,6 +187,8 @@ impl Metrics {
     ) -> Arc<Self> {
         Arc::new(Self {
             started_at: Instant::now(),
+            pid: std::process::id(),
+            boot_id: rand::random::<u64>(),
             role,
             mode,
             ebpf_enabled,
@@ -256,6 +263,9 @@ impl Metrics {
             dp_queue_drop_policy: AtomicU64::new(0),
             egress_verified_packets: AtomicU64::new(0),
             egress_rejected_packets: AtomicU64::new(0),
+            rust_pacer_packets: AtomicU64::new(0),
+            rust_pacer_bytes: AtomicU64::new(0),
+            rust_pacer_delayed: AtomicU64::new(0),
             budget_observer: OnceLock::new(),
             stack: OnceLock::new(),
         })
@@ -558,6 +568,15 @@ impl Metrics {
         self.egress_rejected_packets.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_rust_pacer_dispatch(&self, bytes: usize, was_delayed: bool) {
+        self.rust_pacer_packets.fetch_add(1, Ordering::Relaxed);
+        self.rust_pacer_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if was_delayed {
+            self.rust_pacer_delayed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn set_budget_observer(&self, observer: Arc<BudgetObserver>) {
         let _ = self.budget_observer.set(observer);
     }
@@ -735,6 +754,11 @@ impl Metrics {
         let dp_queue_drop_policy = self.dp_queue_drop_policy.load(Ordering::Relaxed);
         let egress_verified_packets = self.egress_verified_packets.load(Ordering::Relaxed);
         let egress_rejected_packets = self.egress_rejected_packets.load(Ordering::Relaxed);
+        let rust_pacer_packets = self.rust_pacer_packets.load(Ordering::Relaxed);
+        let rust_pacer_bytes = self.rust_pacer_bytes.load(Ordering::Relaxed);
+        let rust_pacer_delayed = self.rust_pacer_delayed.load(Ordering::Relaxed);
+        let pid = self.pid;
+        let boot_id = format!("{:016x}", self.boot_id);
         let budget_observer_json = self
             .budget_observer
             .get()
@@ -743,7 +767,7 @@ impl Metrics {
 
         format!(
             concat!(
-                "{{\"version\":\"{version}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
+                "{{\"version\":\"{version}\",\"pid\":{pid},\"bootId\":\"{boot_id}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
                 "\"connectMode\":\"{connect_mode}\",\"activeDirection\":\"{active_direction}\",",
                 "\"txTransport\":\"{tx_transport}\",\"rxTransport\":\"{rx_transport}\",",
                 "\"activeTxTransport\":\"{active_tx_transport}\",\"activeRxTransport\":\"{active_rx_transport}\",",
@@ -800,9 +824,12 @@ impl Metrics {
                 "\"dpQueueDispatched\":{dp_queue_dispatched},\"dpQueueDropCapacity\":{dp_queue_drop_capacity},",
                 "\"dpQueueDropAge\":{dp_queue_drop_age},\"dpQueueDropPolicy\":{dp_queue_drop_policy},",
                 "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
+                "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
                 "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
+            pid = pid,
+            boot_id = boot_id,
             role = self.role,
             mode = self.mode,
             connect_mode = connect_mode,
@@ -882,6 +909,9 @@ impl Metrics {
             dp_queue_drop_policy = dp_queue_drop_policy,
             egress_verified_packets = egress_verified_packets,
             egress_rejected_packets = egress_rejected_packets,
+            rust_pacer_packets = rust_pacer_packets,
+            rust_pacer_bytes = rust_pacer_bytes,
+            rust_pacer_delayed = rust_pacer_delayed,
             budget_observer_json = budget_observer_json,
         )
     }

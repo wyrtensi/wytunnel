@@ -655,6 +655,8 @@ struct ObserverInner {
     total_bytes: u64,
     // Ring of recent arrival timestamps (ms since start) and lengths (capped to 4096 entries).
     recent: VecDeque<ObservedArrival>,
+    recent_max_len: usize,
+    recent_evictions: u64,
     // Simulated save8r4 shadow credit state (observation-only, never delays live traffic).
     shadow_tick: u64,
     shadow_credit_pkts: u64,
@@ -693,6 +695,8 @@ impl BudgetObserver {
                 total_packets: 0,
                 total_bytes: 0,
                 recent: VecDeque::with_capacity(512),
+                recent_max_len: 4096,
+                recent_evictions: 0,
                 shadow_tick: 0,
                 shadow_credit_pkts: 0,
                 shadow_credit_bytes: 0,
@@ -718,8 +722,9 @@ impl BudgetObserver {
         let bytes_u64 = packet_bytes as u64;
         st.total_packets += 1;
         st.total_bytes += bytes_u64;
-        if st.recent.len() >= 4096 {
+        if st.recent.len() >= st.recent_max_len {
             st.recent.pop_front();
+            st.recent_evictions += 1;
         }
         st.recent.push_back(ObservedArrival {
             elapsed_ms: now_ms,
@@ -799,6 +804,9 @@ impl BudgetObserver {
             let sum: u64 = st.recent.iter().map(|r| u64::from(r.bytes)).sum();
             sum / st.recent.len() as u64
         };
+        let recent_len = st.recent.len();
+        let recent_cap = st.recent.capacity();
+        let recent_alloc_bytes = recent_cap * std::mem::size_of::<ObservedArrival>();
         format!(
             concat!(
                 "{{\"mode\":\"observation\",\"dirCount\":{},\"budgetPps\":{},\"budgetBps\":{},",
@@ -806,6 +814,8 @@ impl BudgetObserver {
                 "\"observedPackets\":{},\"observedBytes\":{},",
                 "\"observedPps\":{:.1},\"observedBps\":{:.1},",
                 "\"recentWindowSpanMs\":{},\"recentAvgBytes\":{},",
+                "\"recentLen\":{},\"recentCapacity\":{},\"recentMaxLen\":{},",
+                "\"recentEvictions\":{},\"recentAllocBytes\":{},",
                 "\"shadowSave8r4CreditPkts\":{},\"shadowSave8r4CreditBytes\":{},",
                 "\"shadowCreditEarned\":{},\"shadowCreditSpent\":{},",
                 "\"shadowSuppressedSignals\":{},\"shadowEmittedSignals\":{},",
@@ -823,6 +833,11 @@ impl BudgetObserver {
             st.observed_bps,
             recent_span_ms,
             recent_avg_bytes,
+            recent_len,
+            recent_cap,
+            st.recent_max_len,
+            st.recent_evictions,
+            recent_alloc_bytes,
             st.shadow_credit_pkts,
             st.shadow_credit_bytes,
             st.shadow_credit_earned,

@@ -3,9 +3,11 @@
 //! Intentionally separate from `wytunnel_faketcp::tun::Tun` so L3 pilot traffic never shares
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
+use crate::l3::RustPacerConfig;
 use crate::l3::policy_gate::{
     LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, now_epoch_sec,
 };
+use crate::l3::scheduler::DualTokenPacer;
 use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
@@ -152,6 +154,7 @@ pub struct L3TunIo {
     prev_drops: (u64, u64, u64, u64, u64),
     tx_gate: Option<LivePolicyTxGate<OutboundPacket>>,
     egress_verifier: Option<LiveEgressVerifier>,
+    rust_pacer: Option<DualTokenPacer>,
 }
 
 impl L3TunIo {
@@ -187,6 +190,31 @@ impl L3TunIo {
         live_policy: Option<&LivePolicyConfig>,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
+        Self::open_with_options(
+            tun_name,
+            local_ip,
+            peer_ip,
+            mtu,
+            role,
+            cidr_policy,
+            live_policy,
+            None,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_options(
+        tun_name: &str,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        mtu: usize,
+        role: L3Role,
+        cidr_policy: L3CidrPolicy,
+        live_policy: Option<&LivePolicyConfig>,
+        rust_pacer_cfg: Option<RustPacerConfig>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
         let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
         assign_address_checked(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip))?;
         // SAFETY: `fd` is an exclusively owned `/dev/net/tun` file descriptor.
@@ -200,15 +228,18 @@ impl L3TunIo {
             }
             _ => (None, None),
         };
+        let rust_pacer =
+            rust_pacer_cfg.map(|c| DualTokenPacer::new(c.rate_pps, c.rate_bps, c.burst_pkts));
         info!(
-            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?}, live_policy={})",
+            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?}, live_policy={}, rust_pacer={})",
             actual_name,
             local_ip,
             peer_ip,
             mtu,
             role,
             cidr_policy,
-            live_policy.is_some()
+            live_policy.is_some(),
+            rust_pacer.is_some()
         );
         let prev_drops = metrics.l3_drop_counters();
         Ok(Self {
@@ -222,6 +253,7 @@ impl L3TunIo {
             prev_drops,
             tx_gate,
             egress_verifier,
+            rust_pacer,
         })
     }
 
@@ -299,19 +331,32 @@ impl PacketIo for L3TunIo {
                         session_id: info.session_id,
                         payload: self.buf[..info.total_len].to_vec(),
                     };
-                    if let Some(ref mut gate) = self.tx_gate {
+                    let ready_pkt = if let Some(ref mut gate) = self.tx_gate {
                         let now_sec = now_epoch_sec();
                         let now_inst = Instant::now();
                         if !gate.enqueue(info.src, info.total_len, pkt, now_sec, now_inst) {
                             self.metrics.inc_l3_policy_drops();
                             continue;
                         }
-                        if let Some(ready) = gate.dequeue_next(now_sec, now_inst) {
-                            return Ok(Some(ready));
+                        match gate.dequeue_next(now_sec, now_inst) {
+                            Some(ready) => ready,
+                            None => continue,
                         }
-                        continue;
+                    } else {
+                        pkt
+                    };
+                    if let Some(ref mut pacer) = self.rust_pacer {
+                        let mut delayed = false;
+                        while let Some(wait) =
+                            pacer.check_and_debit(ready_pkt.payload.len(), Instant::now())
+                        {
+                            delayed = true;
+                            tokio::time::sleep(wait).await;
+                        }
+                        self.metrics
+                            .record_rust_pacer_dispatch(ready_pkt.payload.len(), delayed);
                     }
-                    return Ok(Some(pkt));
+                    return Ok(Some(ready_pkt));
                 }
                 Err(reason) => {
                     self.record_drop(reason);

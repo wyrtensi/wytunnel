@@ -8,6 +8,7 @@
 pub mod budget;
 pub mod policy;
 pub mod policy_gate;
+pub mod scheduler;
 pub mod tun;
 pub mod validate;
 
@@ -28,6 +29,14 @@ pub struct BudgetObserveConfig {
     pub budget_bps: u64,
 }
 
+/// Opt-in active Rust dataplane dual (packets + bytes) TX pacer configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RustPacerConfig {
+    pub rate_pps: u64,
+    pub rate_bps: u64,
+    pub burst_pkts: u64,
+}
+
 /// Validated L3 pilot configuration.
 #[derive(Clone, Debug)]
 pub struct L3Config {
@@ -38,10 +47,11 @@ pub struct L3Config {
     pub cidr_policy: L3CidrPolicy,
     pub live_policy: Option<LivePolicyConfig>,
     pub budget_observe: Option<BudgetObserveConfig>,
+    pub rust_pacer: Option<RustPacerConfig>,
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 15] {
+pub fn args() -> [Arg; 18] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -131,6 +141,27 @@ pub fn args() -> [Arg; 15] {
             .default_value("4942")
             .value_parser(value_parser!(u64))
             .help("Reference aggregate data budget in pps for observation-mode shadow metrics"),
+        Arg::new("l3_tx_pace_pps")
+            .long("l3-tx-pace-pps")
+            .required(false)
+            .value_name("PPS")
+            .default_value("0")
+            .value_parser(value_parser!(u64))
+            .help("Experimental active Rust dataplane TX pacer limit in packets/s (0 = disabled)"),
+        Arg::new("l3_tx_pace_bps")
+            .long("l3-tx-pace-bps")
+            .required(false)
+            .value_name("BPS")
+            .default_value("0")
+            .value_parser(value_parser!(u64))
+            .help("Experimental active Rust dataplane TX pacer limit in bytes/s (0 = disabled)"),
+        Arg::new("l3_tx_burst_pkts")
+            .long("l3-tx-burst-pkts")
+            .required(false)
+            .value_name("N")
+            .default_value("8")
+            .value_parser(value_parser!(u64))
+            .help("Experimental active Rust dataplane TX pacer burst allowance in packets"),
     ]
 }
 
@@ -278,6 +309,19 @@ impl L3Config {
             None
         };
 
+        let pace_pps = *matches.get_one::<u64>("l3_tx_pace_pps").unwrap_or(&0);
+        let pace_bps = *matches.get_one::<u64>("l3_tx_pace_bps").unwrap_or(&0);
+        let burst_pkts = *matches.get_one::<u64>("l3_tx_burst_pkts").unwrap_or(&8);
+        let rust_pacer = if pace_pps > 0 || pace_bps > 0 {
+            Some(RustPacerConfig {
+                rate_pps: pace_pps,
+                rate_bps: pace_bps,
+                burst_pkts: burst_pkts.max(1),
+            })
+        } else {
+            None
+        };
+
         Ok(Some(Self {
             tun_name: tun_name.clone(),
             local_ip,
@@ -286,6 +330,7 @@ impl L3Config {
             cidr_policy,
             live_policy,
             budget_observe,
+            rust_pacer,
         }))
     }
 }
