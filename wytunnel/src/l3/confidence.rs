@@ -516,11 +516,13 @@ pub fn monotonic_now_ns() -> u64 {
 }
 
 /// Bounded opt-in CSV logger recording per-ID stages (`tun_read`, `pacer_in`, `pacer_out`,
-/// `wire_tx`, `wire_rx`) for synthetic Lab 40 test probes with overflow accounting.
+/// `wire_tx`, `wire_rx`) for synthetic Lab 40/41 test probes with overflow and I/O error accounting.
 pub struct DiagEventLogger {
     writer: Mutex<BufWriter<File>>,
     written: AtomicU64,
     dropped: AtomicU64,
+    write_errors: AtomicU64,
+    flush_errors: AtomicU64,
     max_events: u64,
 }
 
@@ -541,6 +543,8 @@ impl DiagEventLogger {
             writer: Mutex::new(writer),
             written: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            flush_errors: AtomicU64::new(0),
             max_events: MAX_DIAG_EVENTS,
         })
     }
@@ -556,6 +560,7 @@ impl DiagEventLogger {
         }
         let mono_ns = monotonic_now_ns();
         let Ok(mut w) = self.writer.lock() else {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -576,21 +581,301 @@ impl DiagEventLogger {
         {
             self.written.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn flush(&self) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.flush();
+        match self.writer.lock() {
+            Ok(mut w) => {
+                if w.flush().is_err() {
+                    self.flush_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(_) => {
+                self.flush_errors.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
-    pub fn counts(&self) -> (u64, u64) {
+    pub fn counts(&self) -> (u64, u64, u64, u64) {
         (
             self.written.load(Ordering::Relaxed),
             self.dropped.load(Ordering::Relaxed),
+            self.write_errors.load(Ordering::Relaxed),
+            self.flush_errors.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// Lab 41 dual-horizon read-only indicator (1:1 Rust port of `reference41.py`).
+/// All durations are integer microseconds (`u64` / `i64`); remote clocks never enter this interface.
+pub const INDICATOR_TTL_US: u64 = 3_000_000;
+pub const INDICATOR_DEADLINE_US: u64 = 250_000;
+
+/// Full identity binding for one logical path observation.
+/// Changing any field creates a distinct empty indicator state.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct IndicatorScope {
+    pub run: String,
+    pub observer_boot: String,
+    pub peer_boot: String,
+    pub generation: u64,
+    pub path: u16,
+    pub binding_revision: u64,
+}
+
+/// Finalized observation kind inside [`IndicatorSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndicatorKind {
+    Replied,
+    NoReply,
+    Late,
+    MissedDeadline,
+    SendErr,
+    Invalid,
+}
+
+impl IndicatorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replied => "REPLIED",
+            Self::NoReply => "NO_REPLY",
+            Self::Late => "LATE",
+            Self::MissedDeadline => "MISSED_DEADLINE",
+            Self::SendErr => "SEND_ERR",
+            Self::Invalid => "INVALID",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s {
+            "REPLIED" => Some(Self::Replied),
+            "NO_REPLY" => Some(Self::NoReply),
+            "LATE" => Some(Self::Late),
+            "MISSED_DEADLINE" => Some(Self::MissedDeadline),
+            "SEND_ERR" => Some(Self::SendErr),
+            "INVALID" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+/// Request-bound observation snapshot produced by a source and validated by a local adapter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndicatorSnapshot {
+    pub scope: IndicatorScope,
+    pub pub_id: u64,
+    pub seq: u64,
+    pub kind: IndicatorKind,
+    /// Upper bound on age since TX at snapshot creation (`None` = unknown/cached -> clears green).
+    pub age_us: Option<u64>,
+    /// Signed lower bound: next scheduled TX minus creation time (`None` -> immediate `AWAITING_UPDATE`).
+    pub until_next_tx_us: Option<i64>,
+    pub delta_ms: Option<f64>,
+    pub paired_complete: bool,
+    /// Lower bound of remaining quality-window validity at snapshot creation.
+    pub quality_left_us: Option<u64>,
+    /// Set exclusively by the local adapter after matching request nonce; never trusted from wire.
+    pub bound_to_request: bool,
+}
+
+/// Decision state emitted by [`DualHorizonIndicator::read`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndicatorState {
+    Unknown,
+    PolicyUnverifiedOrDenied,
+    Stale,
+    NoReply,
+    Late,
+    AwaitingUpdate,
+    Incomplete,
+    WithinTarget,
+    OverTarget,
+}
+
+impl IndicatorState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "UNKNOWN",
+            Self::PolicyUnverifiedOrDenied => "POLICY_UNVERIFIED_OR_DENIED",
+            Self::Stale => "STALE",
+            Self::NoReply => "NO_REPLY",
+            Self::Late => "LATE",
+            Self::AwaitingUpdate => "AWAITING_UPDATE",
+            Self::Incomplete => "INCOMPLETE",
+            Self::WithinTarget => "WITHIN_TARGET",
+            Self::OverTarget => "OVER_TARGET",
+        }
+    }
+}
+
+/// Stateful read-only indicator implementing both early `AWAITING_UPDATE` guard and `3s` `STALE` TTL.
+#[derive(Clone, Debug)]
+pub struct DualHorizonIndicator {
+    scope: IndicatorScope,
+    sample: Option<IndicatorSnapshot>,
+    pub_id: Option<u64>,
+    seq: Option<u64>,
+    ttl_at_us: i128,
+    guard_at_us: i128,
+    quality_at_us: i128,
+    last_time_us: u64,
+    unusable: bool,
+}
+
+impl DualHorizonIndicator {
+    pub fn new(scope: IndicatorScope) -> Self {
+        Self {
+            scope,
+            sample: None,
+            pub_id: None,
+            seq: None,
+            ttl_at_us: 0,
+            guard_at_us: 0,
+            quality_at_us: 0,
+            last_time_us: 0,
+            unusable: false,
+        }
+    }
+
+    pub fn scope(&self) -> &IndicatorScope {
+        &self.scope
+    }
+
+    fn check_clock(&mut self, t_us: u64) -> bool {
+        if t_us < self.last_time_us {
+            self.unusable = true;
+            return false;
+        }
+        self.last_time_us = t_us;
+        !self.unusable
+    }
+
+    /// Ingests one finalized, locally request-bound snapshot.
+    /// Rejects scope mismatch, non-increasing `pub_id` or `seq`, unbound snapshots, or clock regression.
+    pub fn observe(
+        &mut self,
+        s: IndicatorSnapshot,
+        request_us: u64,
+        receive_us: u64,
+        error_us: u64,
+    ) -> bool {
+        if !self.check_clock(receive_us) {
+            return false;
+        }
+        if s.scope != self.scope {
+            return false;
+        }
+        if let Some(prev_pub) = self.pub_id
+            && s.pub_id <= prev_pub
+        {
+            return false;
+        }
+        if let Some(prev_seq) = self.seq
+            && s.seq <= prev_seq
+        {
+            return false;
+        }
+        if !s.bound_to_request || request_us > receive_us {
+            return false;
+        }
+        self.pub_id = Some(s.pub_id);
+        self.seq = Some(s.seq);
+        self.sample = None;
+
+        let Some(age_us) = s.age_us else {
+            return true; // Unknown/cached age explicitly clears green.
+        };
+        match s.kind {
+            IndicatorKind::Replied | IndicatorKind::NoReply | IndicatorKind::Late => {}
+            _ => return true, // Local skip / invalid explicitly clears green.
+        }
+        if s.kind == IndicatorKind::NoReply && age_us < INDICATOR_DEADLINE_US {
+            return true;
+        }
+        if s.kind == IndicatorKind::Late && age_us <= INDICATOR_DEADLINE_US {
+            return true;
+        }
+        let req = i128::from(request_us);
+        let err = i128::from(error_us);
+        let ttl_at = req + i128::from(INDICATOR_TTL_US) - i128::from(age_us) - err;
+        let guard_at = match s.until_next_tx_us {
+            Some(until_next) => {
+                let next_due =
+                    req + i128::from(until_next) + i128::from(INDICATOR_DEADLINE_US) - err;
+                ttl_at.min(next_due)
+            }
+            None => 0,
+        };
+        let quality_at = match s.quality_left_us {
+            Some(q_left) => req + i128::from(q_left) - err,
+            None => 0,
+        };
+        self.ttl_at_us = ttl_at;
+        self.guard_at_us = guard_at;
+        self.quality_at_us = quality_at;
+        self.sample = Some(s);
+        true
+    }
+
+    /// Evaluates current state at local monotonic `now_us` using BOTH early guard and 3s TTL.
+    pub fn read(
+        &mut self,
+        now_us: u64,
+        active_scope: &IndicatorScope,
+        allowed: bool,
+        policy_valid_until_us: u64,
+    ) -> IndicatorState {
+        self.read_with_mode(now_us, active_scope, allowed, policy_valid_until_us, true)
+    }
+
+    /// Evaluates current state with configurable `use_early_guard` (for shadow comparison of
+    /// `ttl_only` vs `next_due_or_ttl`).
+    pub fn read_with_mode(
+        &mut self,
+        now_us: u64,
+        active_scope: &IndicatorScope,
+        allowed: bool,
+        policy_valid_until_us: u64,
+        use_early_guard: bool,
+    ) -> IndicatorState {
+        if !self.check_clock(now_us) {
+            return IndicatorState::Unknown;
+        }
+        if active_scope != &self.scope || !allowed || now_us >= policy_valid_until_us {
+            return IndicatorState::PolicyUnverifiedOrDenied;
+        }
+        let Some(ref s) = self.sample else {
+            return IndicatorState::Unknown;
+        };
+        let now = i128::from(now_us);
+        if now >= self.ttl_at_us {
+            return IndicatorState::Stale;
+        }
+        match s.kind {
+            IndicatorKind::NoReply => return IndicatorState::NoReply,
+            IndicatorKind::Late => return IndicatorState::Late,
+            IndicatorKind::Replied => {}
+            _ => return IndicatorState::Unknown,
+        }
+        if use_early_guard && now >= self.guard_at_us {
+            return IndicatorState::AwaitingUpdate;
+        }
+        if !s.paired_complete || now >= self.quality_at_us {
+            return IndicatorState::Incomplete;
+        }
+        match s.delta_ms {
+            Some(d) if d.is_finite() => {
+                if d <= 2.0 {
+                    IndicatorState::WithinTarget
+                } else {
+                    IndicatorState::OverTarget
+                }
+            }
+            _ => IndicatorState::Incomplete,
+        }
     }
 }
 
@@ -831,5 +1116,269 @@ mod tests {
         // Non-matching magic (normal user traffic) must return None.
         pkt[28] = b'X';
         assert!(parse_diag_probe_tag(&pkt).is_none());
+    }
+
+    fn base_ind_scope() -> IndicatorScope {
+        IndicatorScope {
+            run: "a".to_string(),
+            observer_boot: "clientA".to_string(),
+            peer_boot: "serverA".to_string(),
+            generation: 1,
+            path: 0,
+            binding_revision: 32,
+        }
+    }
+
+    fn base_ind_snap(scope: IndicatorScope) -> IndicatorSnapshot {
+        IndicatorSnapshot {
+            scope,
+            pub_id: 1,
+            seq: 1,
+            kind: IndicatorKind::Replied,
+            age_us: Some(50_000),
+            until_next_tx_us: Some(2_450_000),
+            delta_ms: Some(0.4),
+            paired_complete: true,
+            quality_left_us: Some(4_000_000),
+            bound_to_request: true,
+        }
+    }
+
+    #[test]
+    fn lab41_contract_all_14_cases_match_reference41_py() {
+        let key = base_ind_scope();
+        let s = base_ind_snap(key.clone());
+
+        // 1. test_expiry_on_read
+        let mut v = DualHorizonIndicator::new(key.clone());
+        assert!(v.observe(s.clone(), 50_000, 100_000, 0));
+        assert_eq!(
+            v.read(2_749_999, &key, true, 6_000_000),
+            IndicatorState::WithinTarget
+        );
+        assert_eq!(
+            v.read(2_750_000, &key, true, 6_000_000),
+            IndicatorState::AwaitingUpdate
+        );
+        assert_eq!(
+            v.read(3_000_000, &key, true, 6_000_000),
+            IndicatorState::Stale
+        );
+
+        // 2. test_lag
+        let mut x = DualHorizonIndicator::new(key.clone());
+        assert!(x.observe(s.clone(), 50_000, 260_000, 20_000));
+        assert_eq!(
+            x.read(2_730_000, &key, true, 6_000_000),
+            IndicatorState::AwaitingUpdate
+        );
+
+        // 3. test_boot (every scope field change rejects & prevents green)
+        let mut v_boot = DualHorizonIndicator::new(key.clone());
+        assert!(v_boot.observe(s.clone(), 50_000, 100_000, 0));
+        let mut variants = Vec::new();
+        let mut k1 = key.clone();
+        k1.run = "b".to_string();
+        variants.push(k1);
+        let mut k2 = key.clone();
+        k2.generation = 2;
+        variants.push(k2);
+        let mut k3 = key.clone();
+        k3.path = 2;
+        variants.push(k3);
+        let mut k4 = key.clone();
+        k4.observer_boot = "clientB".to_string();
+        variants.push(k4);
+        let mut k5 = key.clone();
+        k5.peer_boot = "serverB".to_string();
+        variants.push(k5);
+        let mut k6 = key.clone();
+        k6.binding_revision = 33;
+        variants.push(k6);
+        for new_k in variants {
+            let mut s2 = s.clone();
+            s2.scope = new_k.clone();
+            s2.pub_id = 2;
+            s2.seq = 2;
+            assert!(!v_boot.observe(s2, 100_000, 150_000, 0));
+            assert_ne!(
+                v_boot.read(150_000, &new_k, true, 6_000_000),
+                IndicatorState::WithinTarget
+            );
+        }
+
+        // 4. test_cache (age_us = None -> UNKNOWN)
+        let mut v_cache = DualHorizonIndicator::new(key.clone());
+        assert!(v_cache.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_cache = s.clone();
+        s_cache.pub_id = 2;
+        s_cache.seq = 2;
+        s_cache.age_us = None;
+        assert!(v_cache.observe(s_cache, 110_000, 160_000, 0));
+        assert_eq!(
+            v_cache.read(160_000, &key, true, 6_000_000),
+            IndicatorState::Unknown
+        );
+
+        // 5. test_unbound
+        let mut v_unb = DualHorizonIndicator::new(key.clone());
+        assert!(v_unb.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_unb = s.clone();
+        s_unb.pub_id = 2;
+        s_unb.seq = 2;
+        s_unb.bound_to_request = false;
+        assert!(!v_unb.observe(s_unb, 100_000, 2_500_000, 0));
+        assert_eq!(
+            v_unb.read(3_000_000, &key, true, 6_000_000),
+            IndicatorState::Stale
+        );
+
+        // 6. test_reordered
+        let mut v_reord = DualHorizonIndicator::new(key.clone());
+        assert!(v_reord.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_p = s.clone();
+        s_p.pub_id = 2;
+        assert!(!v_reord.observe(s_p, 2_500_000, 2_600_000, 0));
+        let mut s_q = s.clone();
+        s_q.seq = 2;
+        assert!(!v_reord.observe(s_q, 2_500_000, 2_600_000, 0));
+        assert_eq!(
+            v_reord.read(2_750_000, &key, true, 6_000_000),
+            IndicatorState::AwaitingUpdate
+        );
+
+        // 7. test_timeout
+        let mut v_to = DualHorizonIndicator::new(key.clone());
+        assert!(v_to.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_to = s.clone();
+        s_to.pub_id = 2;
+        s_to.seq = 2;
+        s_to.kind = IndicatorKind::NoReply;
+        s_to.age_us = Some(250_000);
+        assert!(v_to.observe(s_to, 2_750_000, 2_770_000, 0));
+        let mut s_dup = s.clone();
+        s_dup.pub_id = 3;
+        s_dup.seq = 2;
+        assert!(!v_to.observe(s_dup, 2_770_000, 2_800_000, 0));
+        assert_eq!(
+            v_to.read(2_800_000, &key, true, 6_000_000),
+            IndicatorState::NoReply
+        );
+
+        // 8. test_local_skip
+        let mut v_skip = DualHorizonIndicator::new(key.clone());
+        assert!(v_skip.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_skip = s.clone();
+        s_skip.pub_id = 2;
+        s_skip.seq = 2;
+        s_skip.kind = IndicatorKind::MissedDeadline;
+        assert!(v_skip.observe(s_skip, 2_500_000, 2_510_000, 0));
+        assert_eq!(
+            v_skip.read(2_510_000, &key, true, 6_000_000),
+            IndicatorState::Unknown
+        );
+
+        // 9. test_policy
+        let mut v_pol = DualHorizonIndicator::new(key.clone());
+        assert!(v_pol.observe(s.clone(), 50_000, 100_000, 0));
+        assert_eq!(
+            v_pol.read(100_000, &key, false, 6_000_000),
+            IndicatorState::PolicyUnverifiedOrDenied
+        );
+        assert_eq!(
+            v_pol.read(150_000, &key, true, 150_000),
+            IndicatorState::PolicyUnverifiedOrDenied
+        );
+
+        // 10. test_quality
+        let mut v_q = DualHorizonIndicator::new(key.clone());
+        assert!(v_q.observe(s.clone(), 50_000, 100_000, 0));
+        let cases = [
+            {
+                let mut t = s.clone();
+                t.paired_complete = false;
+                t
+            },
+            {
+                let mut t = s.clone();
+                t.delta_ms = Some(f64::INFINITY);
+                t
+            },
+            {
+                let mut t = s.clone();
+                t.delta_ms = None;
+                t
+            },
+            {
+                let mut t = s.clone();
+                t.quality_left_us = Some(25_000);
+                t
+            },
+        ];
+        for (j, mut cs) in cases.into_iter().enumerate() {
+            cs.pub_id = 2 + j as u64;
+            cs.seq = 2 + j as u64;
+            assert!(v_q.observe(cs, 150_000, 200_000, 0));
+            assert_eq!(
+                v_q.read(200_000, &key, true, 6_000_000),
+                IndicatorState::Incomplete
+            );
+        }
+
+        // 11. test_missing_next
+        let mut v_mn = DualHorizonIndicator::new(key.clone());
+        assert!(v_mn.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_mn = s.clone();
+        s_mn.pub_id = 2;
+        s_mn.seq = 2;
+        s_mn.until_next_tx_us = None;
+        assert!(v_mn.observe(s_mn, 100_000, 125_000, 0));
+        assert_eq!(
+            v_mn.read(125_000, &key, true, 6_000_000),
+            IndicatorState::AwaitingUpdate
+        );
+
+        // 12. test_clock_rollback
+        let mut v_rb = DualHorizonIndicator::new(key.clone());
+        assert!(v_rb.observe(s.clone(), 50_000, 100_000, 0));
+        assert_eq!(
+            v_rb.read(200_000, &key, true, 6_000_000),
+            IndicatorState::WithinTarget
+        );
+        assert_eq!(
+            v_rb.read(120_000, &key, true, 6_000_000),
+            IndicatorState::Unknown
+        );
+        assert_eq!(
+            v_rb.read(250_000, &key, true, 6_000_000),
+            IndicatorState::Unknown
+        );
+
+        // 13. test_bad_quality
+        let mut v_bq = DualHorizonIndicator::new(key.clone());
+        assert!(v_bq.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_bq = s.clone();
+        s_bq.pub_id = 2;
+        s_bq.seq = 2;
+        s_bq.delta_ms = Some(2.1);
+        assert!(v_bq.observe(s_bq, 100_000, 125_000, 0));
+        assert_eq!(
+            v_bq.read(125_000, &key, true, 6_000_000),
+            IndicatorState::OverTarget
+        );
+
+        // 14. test_unexpected_deadline
+        let mut v_ud = DualHorizonIndicator::new(key.clone());
+        assert!(v_ud.observe(s.clone(), 50_000, 100_000, 0));
+        let mut s_ud = s.clone();
+        s_ud.pub_id = 2;
+        s_ud.seq = 2;
+        s_ud.kind = IndicatorKind::NoReply;
+        s_ud.age_us = Some(5_000);
+        assert!(v_ud.observe(s_ud, 100_000, 125_000, 0));
+        assert_eq!(
+            v_ud.read(125_000, &key, true, 6_000_000),
+            IndicatorState::Unknown
+        );
     }
 }

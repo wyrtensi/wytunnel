@@ -13,7 +13,14 @@
 
 use crate::l3::budget::DualBudget;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// Error returned when a packet cannot ever satisfy a configured byte burst cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacerError {
+    UnreachableByteBurst { pkt_bytes: usize, burst_bytes: u64 },
+}
 
 /// Experimental Lab 38 coordination mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -486,9 +493,20 @@ impl DualTokenPacer {
         }
     }
 
-    /// Returns `None` if the packet can be dispatched immediately (and debits tokens),
-    /// or `Some(wait_duration)` indicating how long the caller must wait before re-checking.
-    pub fn check_and_debit(&mut self, pkt_bytes: usize, now: Instant) -> Option<Duration> {
+    /// Checks whether `pkt_bytes` can be dispatched at `now` WITHOUT debiting tokens yet.
+    /// Returns `Err(PacerError::UnreachableByteBurst)` if `rate_bps > 0` and `pkt_bytes > burst_bytes`
+    /// so callers never enter an infinite wait loop.
+    pub fn peek_wait(
+        &mut self,
+        pkt_bytes: usize,
+        now: Instant,
+    ) -> Result<Option<Duration>, PacerError> {
+        if self.rate_bps > 0.0 && (pkt_bytes as f64) > self.burst_bytes {
+            return Err(PacerError::UnreachableByteBurst {
+                pkt_bytes,
+                burst_bytes: self.burst_bytes as u64,
+            });
+        }
         self.refill(now);
         let b = pkt_bytes as f64;
         let need_p = if self.rate_pps > 0.0 && self.tokens_pkts < 1.0 {
@@ -503,15 +521,41 @@ impl DualTokenPacer {
         };
         let wait_s = need_p.max(need_b);
         if wait_s > 0.0 {
-            return Some(Duration::from_secs_f64(wait_s));
+            Ok(Some(Duration::from_secs_f64(wait_s)))
+        } else {
+            Ok(None)
         }
+    }
+
+    /// Debits packet and byte tokens exactly once after authorization succeeds.
+    pub fn debit_now(&mut self, pkt_bytes: usize, now: Instant) -> Result<(), PacerError> {
+        if self.rate_bps > 0.0 && (pkt_bytes as f64) > self.burst_bytes {
+            return Err(PacerError::UnreachableByteBurst {
+                pkt_bytes,
+                burst_bytes: self.burst_bytes as u64,
+            });
+        }
+        self.refill(now);
         if self.rate_pps > 0.0 {
-            self.tokens_pkts -= 1.0;
+            self.tokens_pkts = (self.tokens_pkts - 1.0).max(0.0);
         }
         if self.rate_bps > 0.0 {
-            self.tokens_bytes -= b;
+            self.tokens_bytes = (self.tokens_bytes - pkt_bytes as f64).max(0.0);
         }
-        None
+        Ok(())
+    }
+
+    /// Returns `None` if the packet can be dispatched immediately (and debits tokens),
+    /// or `Some(wait_duration)` indicating how long the caller must wait before re-checking.
+    pub fn check_and_debit(&mut self, pkt_bytes: usize, now: Instant) -> Option<Duration> {
+        match self.peek_wait(pkt_bytes, now) {
+            Ok(Some(wait)) => Some(wait),
+            Ok(None) => {
+                let _ = self.debit_now(pkt_bytes, now);
+                None
+            }
+            Err(_) => None,
+        }
     }
 }
 
@@ -696,5 +740,24 @@ mod tests {
         // Immediate second 1200B packet must wait ~9ms due to byte limit (not just 1ms packet limit!).
         let wait = pacer.check_and_debit(1200, t0).expect("must wait");
         assert!(wait >= Duration::from_millis(8), "wait was {wait:?}");
+    }
+
+    #[test]
+    fn dual_token_pacer_rejects_unreachable_byte_burst_without_infinite_wait() {
+        let t0 = Instant::now();
+        for bb in [1u64, 1279u64] {
+            let mut pacer = DualTokenPacer::new_with_burst_bytes(5000, 600_000, 8, bb);
+            assert_eq!(
+                pacer.peek_wait(1280, t0),
+                Err(PacerError::UnreachableByteBurst {
+                    pkt_bytes: 1280,
+                    burst_bytes: bb,
+                })
+            );
+        }
+        for bb in [0u64, 1280u64, 9600u64] {
+            let mut pacer = DualTokenPacer::new_with_burst_bytes(5000, 600_000, 8, bb);
+            assert_eq!(pacer.peek_wait(1280, t0), Ok(None));
+        }
     }
 }

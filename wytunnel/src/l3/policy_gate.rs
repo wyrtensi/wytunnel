@@ -18,7 +18,8 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::Instant;
 
 /// Hard bounds for the managed per-direction policy TX queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,7 @@ pub struct LivePolicyConfig {
 struct HotPolicyHolder {
     path: PathBuf,
     cache_path: PathBuf,
-    last_stamp: Option<(SystemTime, u64)>,
+    last_bytes: Option<Vec<u8>>,
     snapshot: Option<RoutingPolicySnapshot>,
 }
 
@@ -60,7 +61,7 @@ impl HotPolicyHolder {
         let mut holder = Self {
             path,
             cache_path,
-            last_stamp: None,
+            last_bytes: None,
             snapshot: None,
         };
         holder.reload_if_changed(now_epoch_sec())?;
@@ -68,19 +69,18 @@ impl HotPolicyHolder {
     }
 
     fn reload_if_changed(&mut self, now_sec: u64) -> io::Result<bool> {
-        let meta = match fs::metadata(&self.path) {
-            Ok(m) => m,
+        let raw = match fs::read(&self.path) {
+            Ok(b) => b,
             Err(_) => {
                 // Policy file vanished -> panel offline survival: keep last valid snapshot until
                 // its absolute expires_at lapses; verify_queued_grant enforces expires_at!
                 return Ok(false);
             }
         };
-        let stamp = (meta.modified().unwrap_or(UNIX_EPOCH), meta.len());
-        if self.last_stamp == Some(stamp) {
+        if self.last_bytes.as_deref() == Some(raw.as_slice()) {
             return Ok(false);
         }
-        self.last_stamp = Some(stamp);
+        self.last_bytes = Some(raw);
         if let Ok(loaded) = load_policy_checked(Some(&self.path), Some(&self.cache_path), now_sec) {
             self.snapshot = Some(loaded.snapshot);
             return Ok(true);
@@ -92,6 +92,14 @@ impl HotPolicyHolder {
     fn snapshot(&self) -> Option<&RoutingPolicySnapshot> {
         self.snapshot.as_ref()
     }
+}
+
+/// Explicit denial reason when re-authorizing a pending paced packet immediately prior to release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingReleaseDenied {
+    AgeExceeded,
+    PolicyExpiredAtBoundary,
+    PolicyRevokedOrChanged,
 }
 
 struct QueuedItem<T> {
@@ -216,6 +224,18 @@ impl<T> LivePolicyTxGate<T> {
     /// Dequeues the next fair-share per-user packet after re-checking both queue wait bound
     /// and `verify_queued_grant` against the latest policy snapshot.
     pub fn dequeue_next(&mut self, now_sec: u64, now_inst: Instant) -> Option<T> {
+        self.dequeue_next_with_grant(now_sec, now_inst)
+            .map(|(payload, _, _)| payload)
+    }
+
+    /// Same as [`dequeue_next`], also returning the verified [`QueuedPacketGrant`] and enqueue
+    /// timestamp so downstream waiters (e.g. `pending_paced`) can re-authorize immediately before
+    /// final release without ever re-granting an expired, revoked, or IP-drifted packet.
+    pub fn dequeue_next_with_grant(
+        &mut self,
+        now_sec: u64,
+        now_inst: Instant,
+    ) -> Option<(T, QueuedPacketGrant, Instant)> {
         let _ = self.holder.reload_if_changed(now_sec);
         let max_wait = self.limits.max_wait_ms;
         while let Some(user_id) = self.user_order.pop_front() {
@@ -247,11 +267,46 @@ impl<T> LivePolicyTxGate<T> {
                     self.user_queues.remove(&user_id);
                 }
                 self.metrics.inc_dp_queue_dequeued();
-                return Some(item.payload);
+                return Some((item.payload, item.grant, item.enqueued_at));
             }
             self.user_queues.remove(&user_id);
         }
         None
+    }
+
+    /// Final pre-release re-authorization after any post-dequeue wait (such as `pending_paced`).
+    /// Enforces `max_wait_ms`, strict fail-closed expiry at `now_sec >= expires_at`, current policy,
+    /// country/exit/public-IP pinning (including same-country IP drift), and grant generation.
+    pub fn reauthorize_pending_release(
+        &mut self,
+        grant: &QueuedPacketGrant,
+        enqueued_at: Instant,
+        now_sec: u64,
+        now_inst: Instant,
+    ) -> Result<(), PendingReleaseDenied> {
+        let age_ms = now_inst.saturating_duration_since(enqueued_at).as_millis() as u64;
+        if age_ms > self.limits.max_wait_ms {
+            self.metrics.inc_dp_queue_drop_age();
+            return Err(PendingReleaseDenied::AgeExceeded);
+        }
+        let _ = self.holder.reload_if_changed(now_sec);
+        self.metrics.inc_dp_queue_policy_rechecked();
+        let Some(snap) = self.holder.snapshot() else {
+            self.metrics.inc_dp_queue_cancelled();
+            self.metrics.inc_l3_policy_drops();
+            return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
+        };
+        if now_sec >= grant.expires_at || now_sec >= snap.expires_at {
+            self.metrics.inc_dp_queue_cancelled();
+            self.metrics.inc_l3_policy_drops();
+            return Err(PendingReleaseDenied::PolicyExpiredAtBoundary);
+        }
+        if snap.verify_queued_grant(grant, now_sec).is_err() {
+            self.metrics.inc_dp_queue_cancelled();
+            self.metrics.inc_l3_policy_drops();
+            return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {

@@ -24,6 +24,10 @@ path = "src/bin/server.rs"
 name = "wytunnel_policy"
 path = "src/bin/policy.rs"
 
+[[bin]]
+name = "wytunnel_observer"
+path = "src/bin/observer.rs"
+
 [features]
 default = ["simd-accel"]
 simd-accel = ["reed-solomon-erasure/simd-accel"]

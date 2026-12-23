@@ -315,10 +315,16 @@ impl L3Config {
             let budget_pps = *matches
                 .get_one::<u64>("budget_observe_pps")
                 .unwrap_or(&4942);
+            let budget_bps = budget_pps.checked_mul(mtu as u64).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("--budget-observe-pps ({budget_pps}) * --l3-mtu ({mtu}) overflows u64"),
+                )
+            })?;
             Some(BudgetObserveConfig {
                 dir_count,
                 budget_pps,
-                budget_bps: budget_pps.saturating_mul(mtu as u64),
+                budget_bps,
             })
         } else {
             None
@@ -329,11 +335,33 @@ impl L3Config {
         let burst_pkts = *matches.get_one::<u64>("l3_tx_burst_pkts").unwrap_or(&8);
         let burst_bytes = *matches.get_one::<u64>("l3_tx_burst_bytes").unwrap_or(&0);
         let rust_pacer = if pace_pps > 0 || pace_bps > 0 {
+            let eff_burst_pkts = burst_pkts.max(1);
+            let eff_burst_bytes = if pace_bps > 0 {
+                if burst_bytes == 0 {
+                    eff_burst_pkts.checked_mul(1500).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("--l3-tx-burst-pkts ({eff_burst_pkts}) * 1500 overflows u64"),
+                        )
+                    })?
+                } else if burst_bytes < mtu as u64 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "--l3-tx-burst-bytes ({burst_bytes}) must be 0 or >= --l3-mtu ({mtu}) when --l3-tx-pace-bps > 0"
+                        ),
+                    ));
+                } else {
+                    burst_bytes
+                }
+            } else {
+                burst_bytes
+            };
             Some(RustPacerConfig {
                 rate_pps: pace_pps,
                 rate_bps: pace_bps,
-                burst_pkts: burst_pkts.max(1),
-                burst_bytes,
+                burst_pkts: eff_burst_pkts,
+                burst_bytes: eff_burst_bytes,
             })
         } else {
             None
@@ -524,5 +552,93 @@ mod tests {
             ])
             .unwrap();
         assert!(L3Config::from_matches(&m_both, &esp, false).is_err());
+    }
+
+    #[test]
+    fn cli_pacer_burst_bytes_and_overflow_validation() {
+        let make_cmd = || clap::Command::new("test").args(args());
+        let esp = valid_esp_cfg();
+        let base = [
+            "test",
+            "--l3-tun",
+            "wl3t",
+            "--l3-local",
+            "10.240.0.1",
+            "--l3-peer",
+            "10.240.0.2",
+            "--l3-mtu",
+            "1280",
+            "--l3-allow-all",
+            "--l3-tx-pace-pps",
+            "5000",
+            "--l3-tx-pace-bps",
+            "600000",
+            "--l3-tx-burst-pkts",
+            "8",
+        ];
+
+        // 0 -> default calculation (8 * 1500 = 12000)
+        let m0 = make_cmd()
+            .try_get_matches_from(base.iter().copied().chain(["--l3-tx-burst-bytes", "0"]))
+            .unwrap();
+        let c0 = L3Config::from_matches(&m0, &esp, false).unwrap().unwrap();
+        assert_eq!(c0.rust_pacer.unwrap().burst_bytes, 12_000);
+
+        // 1 and 1279 (< MTU 1280) -> rejected explicitly
+        for bad in ["1", "1279"] {
+            let m = make_cmd()
+                .try_get_matches_from(base.iter().copied().chain(["--l3-tx-burst-bytes", bad]))
+                .unwrap();
+            assert!(
+                L3Config::from_matches(&m, &esp, false).is_err(),
+                "burst_bytes={bad} must fail for mtu=1280"
+            );
+        }
+
+        // 1280 and 9600 (>= MTU 1280) -> accepted
+        for (good, expect) in [("1280", 1280u64), ("9600", 9600u64)] {
+            let m = make_cmd()
+                .try_get_matches_from(base.iter().copied().chain(["--l3-tx-burst-bytes", good]))
+                .unwrap();
+            let c = L3Config::from_matches(&m, &esp, false).unwrap().unwrap();
+            assert_eq!(c.rust_pacer.unwrap().burst_bytes, expect);
+        }
+
+        // Arithmetic overflow in burst_pkts * 1500 and budget_pps * mtu -> rejected explicitly
+        let huge = u64::MAX.to_string();
+        let m_ov1 = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-tx-pace-bps",
+                "600000",
+                "--l3-tx-burst-pkts",
+                &huge,
+            ])
+            .unwrap();
+        assert!(L3Config::from_matches(&m_ov1, &esp, false).is_err());
+
+        let m_ov2 = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--budget-observe",
+                "--budget-observe-pps",
+                &huge,
+            ])
+            .unwrap();
+        assert!(L3Config::from_matches(&m_ov2, &esp, false).is_err());
     }
 }

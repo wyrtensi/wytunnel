@@ -4,10 +4,11 @@
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
 use crate::l3::RustPacerConfig;
+use crate::l3::policy::QueuedPacketGrant;
 use crate::l3::policy_gate::{
     LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, now_epoch_sec,
 };
-use crate::l3::scheduler::DualTokenPacer;
+use crate::l3::scheduler::{DualTokenPacer, PacerError};
 use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
@@ -15,13 +16,14 @@ use crate::utils::assign_address_checked;
 use log::{debug, info, warn};
 use std::ffi::CString;
 use std::fs::OpenOptions;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::io::unix::AsyncFd;
+use tokio::time::Instant;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
@@ -142,10 +144,53 @@ fn configure_tun_mtu_and_up(ifname: &str, mtu: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Dedicated L3 TUN [`PacketIo`] adapter.
-pub struct L3TunIo {
-    name: String,
+/// Internal packet I/O source for [`L3TunIo`] so production uses `/dev/net/tun` while tests
+/// exercise the real [`L3TunIo::recv_outbound`] implementation with controlled synthetic sources.
+pub trait L3RawSource: Send {
+    fn read_packet(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize>;
+}
+
+/// Real Linux `/dev/net/tun` async file descriptor source.
+pub struct TunFdSource {
     inner: AsyncFd<OwnedFd>,
+}
+
+impl L3RawSource for TunFdSource {
+    async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let mut guard = self.inner.readable().await?;
+            let fd = self.inner.as_raw_fd();
+            match guard.try_io(|_| {
+                let n =
+                    unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len() as libc::size_t) };
+                if n < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(n as usize)
+                }
+            }) {
+                Ok(res) => return res,
+                Err(_would_block) => continue,
+            }
+        }
+    }
+
+    fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+        try_write_nonblocking_fd(self.inner.as_raw_fd(), pkt)
+    }
+}
+
+struct PendingPacedPacket {
+    pkt: OutboundPacket,
+    grant: Option<(QueuedPacketGrant, Instant)>,
+    delayed: bool,
+}
+
+/// Dedicated L3 TUN [`PacketIo`] adapter.
+pub struct L3TunIo<S: L3RawSource = TunFdSource> {
+    name: String,
+    source: S,
     role: L3Role,
     mtu: usize,
     cidr_policy: L3CidrPolicy,
@@ -156,11 +201,13 @@ pub struct L3TunIo {
     egress_verifier: Option<LiveEgressVerifier>,
     rust_pacer: Option<DualTokenPacer>,
     /// Holds a dequeued packet across `tokio::select!` cancellations while `rust_pacer` sleeps,
-    /// guaranteeing `recv_outbound` is cancellation-safe and never drops a packet read from TUN.
-    pending_paced: Option<(OutboundPacket, bool)>,
+    /// along with its verified policy grant + enqueue timestamp so pre-release re-authorization
+    /// runs immediately before final debit and dispatch.
+    pending_paced: Option<PendingPacedPacket>,
+    epoch_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-impl L3TunIo {
+impl L3TunIo<TunFdSource> {
     pub fn open(
         tun_name: &str,
         local_ip: Ipv4Addr,
@@ -253,7 +300,7 @@ impl L3TunIo {
         let prev_drops = metrics.l3_drop_counters();
         Ok(Self {
             name: actual_name,
-            inner,
+            source: TunFdSource { inner },
             role,
             mtu,
             cidr_policy,
@@ -264,9 +311,12 @@ impl L3TunIo {
             egress_verifier,
             rust_pacer,
             pending_paced: None,
+            epoch_clock: Arc::new(now_epoch_sec),
         })
     }
+}
 
+impl<S: L3RawSource> L3TunIo<S> {
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -283,33 +333,13 @@ impl L3TunIo {
     }
 
     async fn read_raw_packet(&mut self) -> io::Result<usize> {
-        loop {
-            let mut guard = self.inner.readable().await?;
-            let fd = self.inner.as_raw_fd();
-            match guard.try_io(|_| {
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        self.buf.as_mut_ptr().cast(),
-                        self.buf.len() as libc::size_t,
-                    )
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(res) => return res,
-                Err(_would_block) => continue,
-            }
-        }
+        self.source.read_packet(&mut self.buf).await
     }
 
     /// Performs a single non-blocking write to a file descriptor so inbound L3 delivery
     /// never stalls the shared coordinator event loop when the local TUN queue is congested.
     fn try_write_raw_packet(&self, pkt: &[u8]) -> io::Result<usize> {
-        try_write_nonblocking_fd(self.inner.as_raw_fd(), pkt)
+        self.source.try_write_packet(pkt)
     }
 }
 
@@ -322,45 +352,92 @@ fn try_write_nonblocking_fd(fd: libc::c_int, pkt: &[u8]) -> io::Result<usize> {
     }
 }
 
-impl PacketIo for L3TunIo {
+impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
-            if let Some(ref mut pacer) = self.rust_pacer
-                && self.pending_paced.is_some()
+            if self.pending_paced.is_some()
+                && let Some(ref mut pacer) = self.rust_pacer
             {
                 let pkt_len = self
                     .pending_paced
                     .as_ref()
                     .expect("pending_paced checked Some")
-                    .0
+                    .pkt
                     .payload
                     .len();
-                while let Some(wait) = pacer.check_and_debit(pkt_len, Instant::now()) {
-                    if let Some((_, ref mut delayed)) = self.pending_paced {
-                        *delayed = true;
+                let mut unreachable = false;
+                loop {
+                    let now_inst = Instant::now();
+                    match pacer.peek_wait(pkt_len, now_inst) {
+                        Ok(Some(wait)) => {
+                            if let Some(ref mut pending) = self.pending_paced {
+                                pending.delayed = true;
+                            }
+                            tokio::time::sleep(wait).await;
+                        }
+                        Ok(None) => break,
+                        Err(PacerError::UnreachableByteBurst {
+                            pkt_bytes,
+                            burst_bytes,
+                        }) => {
+                            warn!(
+                                "L3 TUN '{}' dropped packet ({pkt_bytes}B) exceeding pacer byte burst ({burst_bytes}B)",
+                                self.name
+                            );
+                            self.metrics.inc_l3_oversized_drops();
+                            self.pending_paced = None;
+                            unreachable = true;
+                            break;
+                        }
                     }
-                    tokio::time::sleep(wait).await;
                 }
-                let (ready_pkt, delayed) = self
-                    .pending_paced
-                    .take()
-                    .expect("pending_paced present after pace loop");
-                self.metrics
-                    .log_diag_stage(&ready_pkt.payload, "pacer_out", 0);
-                self.metrics
-                    .record_rust_pacer_dispatch(ready_pkt.payload.len(), delayed);
-                return Ok(Some(ready_pkt));
-            }
-            if let Some(ref mut gate) = self.tx_gate
-                && let Some(pkt) = gate.dequeue_next(now_epoch_sec(), Instant::now())
-            {
-                if self.rust_pacer.is_some() {
-                    self.metrics.log_diag_stage(&pkt.payload, "pacer_in", 0);
-                    self.pending_paced = Some((pkt, false));
+                if unreachable {
                     continue;
                 }
-                return Ok(Some(pkt));
+                let now_sec = (self.epoch_clock)();
+                let now_inst = Instant::now();
+                if let (Some(gate), Some(pending)) =
+                    (self.tx_gate.as_mut(), self.pending_paced.as_ref())
+                    && let Some((ref grant, enqueued_at)) = pending.grant
+                    && let Err(reason) =
+                        gate.reauthorize_pending_release(grant, enqueued_at, now_sec, now_inst)
+                {
+                    debug!(
+                        "L3 TUN '{}' dropped pending paced packet on pre-release re-authorization: {:?}",
+                        self.name, reason
+                    );
+                    self.pending_paced = None;
+                    continue;
+                }
+                let pending = self
+                    .pending_paced
+                    .take()
+                    .expect("pending_paced present after re-authorization");
+                let _ = pacer.debit_now(pending.pkt.payload.len(), now_inst);
+                self.metrics
+                    .log_diag_stage(&pending.pkt.payload, "pacer_out", 0);
+                self.metrics
+                    .record_rust_pacer_dispatch(pending.pkt.payload.len(), pending.delayed);
+                return Ok(Some(pending.pkt));
+            }
+            let now_sec = (self.epoch_clock)();
+            if let Some(ref mut gate) = self.tx_gate {
+                let now_inst = Instant::now();
+                if let Some((pkt, grant, enqueued_at)) =
+                    gate.dequeue_next_with_grant(now_sec, now_inst)
+                {
+                    if self.rust_pacer.is_some() {
+                        self.metrics.log_diag_stage(&pkt.payload, "pacer_in", 0);
+                        self.pending_paced = Some(PendingPacedPacket {
+                            pkt,
+                            grant: Some((grant, enqueued_at)),
+                            delayed: false,
+                        });
+                        continue;
+                    }
+                    return Ok(Some(pkt));
+                }
             }
             let n = self.read_raw_packet().await?;
             if n == 0 {
@@ -374,24 +451,30 @@ impl PacketIo for L3TunIo {
                         payload: self.buf[..info.total_len].to_vec(),
                     };
                     self.metrics.log_diag_stage(&pkt.payload, "tun_read", 0);
-                    let ready_pkt = if let Some(ref mut gate) = self.tx_gate {
-                        let now_sec = now_epoch_sec();
+                    let now_sec = (self.epoch_clock)();
+                    let (ready_pkt, ready_grant) = if let Some(ref mut gate) = self.tx_gate {
                         let now_inst = Instant::now();
                         if !gate.enqueue(info.src, info.total_len, pkt, now_sec, now_inst) {
                             self.metrics.inc_l3_policy_drops();
                             continue;
                         }
-                        match gate.dequeue_next(now_sec, now_inst) {
-                            Some(ready) => ready,
+                        match gate.dequeue_next_with_grant(now_sec, now_inst) {
+                            Some((ready, grant, enqueued_at)) => {
+                                (ready, Some((grant, enqueued_at)))
+                            }
                             None => continue,
                         }
                     } else {
-                        pkt
+                        (pkt, None)
                     };
                     if self.rust_pacer.is_some() {
                         self.metrics
                             .log_diag_stage(&ready_pkt.payload, "pacer_in", 0);
-                        self.pending_paced = Some((ready_pkt, false));
+                        self.pending_paced = Some(PendingPacedPacket {
+                            pkt: ready_pkt,
+                            grant: ready_grant,
+                            delayed: false,
+                        });
                         continue;
                     }
                     return Ok(Some(ready_pkt));
@@ -474,7 +557,6 @@ impl PacketIo for L3TunIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn nonblocking_write_returns_wouldblock_instead_of_stalling_when_full() {
@@ -548,5 +630,242 @@ mod tests {
         }
         assert!(ticks > 0, "expected select interruptions while pacing");
         assert_eq!(delivered, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    struct ChannelSource {
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    }
+
+    impl L3RawSource for ChannelSource {
+        async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self.rx.recv().await {
+                Some(pkt) => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok(n)
+                }
+                None => Ok(0),
+            }
+        }
+
+        fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+            Ok(pkt.len())
+        }
+    }
+
+    fn make_ipv4_udp_pkt(src: Ipv4Addr, dst: Ipv4Addr, seq: u32, total_len: usize) -> Vec<u8> {
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        pkt[20..22].copy_from_slice(&12345u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&49999u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&((total_len - 20) as u16).to_be_bytes());
+        pkt[28..32].copy_from_slice(&seq.to_be_bytes());
+        pkt
+    }
+
+    fn write_lab41_policy(
+        path: &std::path::Path,
+        version: u64,
+        issued_at: u64,
+        expires_at: u64,
+        alice_revoked: bool,
+        alice_gen: u64,
+        exit_ip: Ipv4Addr,
+    ) {
+        let rev = if alice_revoked { "true" } else { "false" };
+        let text = format!(
+            "meta version={version} min_grant_gen=1 issued_at={issued_at} expires_at={expires_at}\n\
+             exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={exit_ip} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked={rev} grant_gen={alice_gen}\n\
+             rule key=alice-k match=default action=pin_ip:nl-1a\n"
+        );
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn make_test_tun(
+        pol_path: &std::path::Path,
+        pace_pps: u64,
+        max_wait_ms: u64,
+        epoch_sec: Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        L3TunIo<ChannelSource>,
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        Arc<Metrics>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let gate = LivePolicyTxGate::open(
+            &LivePolicyConfig {
+                policy_path: pol_path.to_path_buf(),
+                exit_id: "nl-1a".to_string(),
+                expected_public_ip: None,
+                queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
+                    max_packets: 64,
+                    max_bytes: 128 * 1024,
+                    max_wait_ms,
+                },
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        let pacer = DualTokenPacer::new_with_burst_bytes(pace_pps, 0, 1, 0);
+        let clock_ref = epoch_sec.clone();
+        let tun = L3TunIo {
+            name: "wl41_test".to_string(),
+            source: ChannelSource { rx },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: Some(gate),
+            egress_verifier: None,
+            rust_pacer: Some(pacer),
+            pending_paced: None,
+            epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
+        };
+        (tun, tx, metrics)
+    }
+
+    #[tokio::test]
+    async fn real_recv_outbound_cancel_safe_delivers_once_and_reauthorizes_after_pacer_wait() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = std::env::temp_dir().join(format!("wt_l41_real_tun_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let base_sec = now_epoch_sec();
+        let epoch = Arc::new(AtomicU64::new(base_sec));
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let ip2_same_country = Ipv4Addr::new(203, 0, 113, 22);
+        write_lab41_policy(&pol_path, 1, base_sec - 10, base_sec + 100, false, 1, ip1);
+
+        // 1) Valid policy + repeated select! cancellations during 100ms pacer wait -> exact 1 delivery each, zero double debit!
+        let (mut tun, tx, metrics) = make_test_tun(&pol_path, 10, 500, epoch.clone()); // 10 pps = 100ms spacing
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(10, 240, 0, 1);
+        tx.send(make_ipv4_udp_pkt(alice, dst, 1, 200))
+            .await
+            .unwrap();
+        tx.send(make_ipv4_udp_pkt(alice, dst, 2, 200))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(15));
+        let mut received_seqs = Vec::new();
+        let mut cancellations = 0usize;
+        loop {
+            tokio::select! {
+                res = tun.recv_outbound() => match res.unwrap() {
+                    Some(pkt) => {
+                        let seq = u32::from_be_bytes(pkt.payload[28..32].try_into().unwrap());
+                        received_seqs.push(seq);
+                    }
+                    None => break,
+                },
+                _ = ticker.tick() => {
+                    cancellations += 1;
+                }
+            }
+        }
+        assert!(
+            cancellations >= 4,
+            "expected repeated select! cancellations"
+        );
+        assert_eq!(received_seqs, vec![1, 2]);
+        // Exact 2 pacer dispatches (zero double debit!)
+        assert!(metrics.to_json().contains("\"rustPacerPackets\":2"));
+
+        // 2) Policy mutations while packet #2 sleeps in pending_paced (100ms wait):
+        //    (a) revocation, (b) exact expiry boundary now == expires_at,
+        //    (c) exit public IP change in SAME country NL, (d) grant generation bump, (e) max_wait exceeded.
+        #[derive(Clone, Copy)]
+        enum Mutation {
+            Revoke,
+            ExpireExactBoundary,
+            SameCountryIpChange,
+            GenBump,
+            MaxWaitExceeded,
+        }
+        for (idx, mut_kind) in [
+            Mutation::Revoke,
+            Mutation::ExpireExactBoundary,
+            Mutation::SameCountryIpChange,
+            Mutation::GenBump,
+            Mutation::MaxWaitExceeded,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p_file = dir.join(format!("pol_{idx}.txt"));
+            let t_now = base_sec + 1000 * (idx as u64 + 1);
+            let exp_at = t_now + 60;
+            let ep = Arc::new(AtomicU64::new(t_now));
+            write_lab41_policy(&p_file, 1, t_now - 10, exp_at, false, 1, ip1);
+            let max_wait = if matches!(mut_kind, Mutation::MaxWaitExceeded) {
+                50 // 50ms < 100ms pacer wait!
+            } else {
+                500
+            };
+            let (mut tun2, tx2, _) = make_test_tun(&p_file, 10, max_wait, ep.clone());
+            tx2.send(make_ipv4_udp_pkt(alice, dst, 10, 200))
+                .await
+                .unwrap();
+            tx2.send(make_ipv4_udp_pkt(alice, dst, 11, 200))
+                .await
+                .unwrap();
+            drop(tx2);
+
+            // First packet consumes burst immediately -> delivered.
+            let first = tun2.recv_outbound().await.unwrap().expect("first pkt");
+            assert_eq!(
+                u32::from_be_bytes(first.payload[28..32].try_into().unwrap()),
+                10
+            );
+
+            // Poll recv_outbound() for 20ms so packet #11 enters pending_paced and sleeps on pacer,
+            // then cancel via select! and mutate policy before waking!
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(20), tun2.recv_outbound())
+                    .await;
+            assert!(
+                tun2.pending_paced.is_some(),
+                "packet #11 must be in pending_paced"
+            );
+
+            match mut_kind {
+                Mutation::Revoke => {
+                    write_lab41_policy(&p_file, 2, t_now - 10, exp_at, true, 1, ip1);
+                }
+                Mutation::ExpireExactBoundary => {
+                    ep.store(exp_at, Ordering::Relaxed);
+                }
+                Mutation::SameCountryIpChange => {
+                    write_lab41_policy(&p_file, 2, t_now - 10, exp_at, false, 1, ip2_same_country);
+                }
+                Mutation::GenBump => {
+                    write_lab41_policy(&p_file, 2, t_now - 10, exp_at, false, 2, ip1);
+                }
+                Mutation::MaxWaitExceeded => {}
+            }
+
+            // Now resume real recv_outbound(): packet #11 MUST be dropped (0 deliveries -> None on EOF)!
+            let next = tun2.recv_outbound().await.unwrap();
+            assert!(
+                next.is_none(),
+                "packet #11 must NOT be released after mutation #{idx}"
+            );
+            assert!(tun2.pending_paced.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

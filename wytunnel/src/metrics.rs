@@ -804,8 +804,12 @@ impl Metrics {
         let l3_tx_ipv4_udp_packets = self.l3_tx_ipv4_udp_packets.load(Ordering::Relaxed);
         let l3_tx_ipv4_icmp_packets = self.l3_tx_ipv4_icmp_packets.load(Ordering::Relaxed);
         let l3_tx_ipv4_other_packets = self.l3_tx_ipv4_other_packets.load(Ordering::Relaxed);
-        let (diag_events_written, diag_events_dropped) =
-            self.diag_logger.get().map_or((0, 0), |l| l.counts());
+        let (
+            diag_events_written,
+            diag_events_dropped,
+            diag_events_write_errors,
+            diag_events_flush_errors,
+        ) = self.diag_logger.get().map_or((0, 0, 0, 0), |l| l.counts());
         let pid = self.pid;
         let boot_id = format!("{:016x}", self.boot_id);
         let budget_observer_json = self
@@ -875,7 +879,7 @@ impl Metrics {
                 "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
                 "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
                 "\"l3TxIpv4UdpPackets\":{l3_tx_ipv4_udp_packets},\"l3TxIpv4IcmpPackets\":{l3_tx_ipv4_icmp_packets},\"l3TxIpv4OtherPackets\":{l3_tx_ipv4_other_packets},",
-                "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},",
+                "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},\"diagEventsWriteErrors\":{diag_events_write_errors},\"diagEventsFlushErrors\":{diag_events_flush_errors},",
                 "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
@@ -968,6 +972,8 @@ impl Metrics {
             l3_tx_ipv4_other_packets = l3_tx_ipv4_other_packets,
             diag_events_written = diag_events_written,
             diag_events_dropped = diag_events_dropped,
+            diag_events_write_errors = diag_events_write_errors,
+            diag_events_flush_errors = diag_events_flush_errors,
             budget_observer_json = budget_observer_json,
         )
     }
