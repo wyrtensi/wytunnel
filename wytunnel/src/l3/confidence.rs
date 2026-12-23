@@ -461,9 +461,10 @@ pub struct DiagProbeTag {
 }
 
 const DIAG_MAGIC: &[u8; 4] = b"W40T";
+const DIAG_MAGIC_W41P: &[u8; 4] = b"W41P";
 const MAX_DIAG_EVENTS: u64 = 250_000;
 
-/// Extracts a synthetic Lab 40 probe tag from an IPv4 packet. Returns `None` for any normal
+/// Extracts a synthetic Lab 40/41/42 probe tag from an IPv4 packet. Returns `None` for any normal
 /// user traffic or non-matching packet (never logs payload contents).
 pub fn parse_diag_probe_tag(ipv4_pkt: &[u8]) -> Option<DiagProbeTag> {
     if ipv4_pkt.len() < 20 || (ipv4_pkt[0] >> 4) != 4 {
@@ -482,7 +483,7 @@ pub fn parse_diag_probe_tag(ipv4_pkt: &[u8]) -> Option<DiagProbeTag> {
         return None;
     }
     let payload = &ipv4_pkt[ihl + 8..ihl + udp_len];
-    if &payload[..4] != DIAG_MAGIC {
+    if &payload[..4] != DIAG_MAGIC && &payload[..4] != DIAG_MAGIC_W41P {
         return None;
     }
     let run_hash = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
@@ -883,6 +884,379 @@ impl Drop for DiagEventLogger {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+/// Trusted local scope for Lab 42 (`reference42.py` contract).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ref42Scope {
+    pub run: String,
+    pub observer: String,
+    pub peer: String,
+    pub generation: u64,
+    pub binding: u64,
+    pub path: u16,
+}
+
+/// Independent quality measurement with its own origin, expiry, and revision.
+#[derive(Clone, Debug)]
+pub struct Ref42Quality {
+    pub scope: Ref42Scope,
+    pub rev: u64,
+    pub origin_us: u64,
+    pub until_us: u64,
+    pub complete: bool,
+    pub delta_ms: Option<f64>,
+}
+
+/// Probe outcome kind for `Ref42Indicator`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ref42Kind {
+    Ok,
+    Timeout,
+    Invalid,
+}
+
+/// Request-bound probe snapshot emitted by the observer.
+#[derive(Clone, Debug)]
+pub struct Ref42Snapshot {
+    pub scope: Ref42Scope,
+    pub req: u64,
+    pub pub_id: u64,
+    pub seq: u64,
+    pub age_us: u64,
+    pub until_next_us: Option<i64>,
+    pub kind: Ref42Kind,
+}
+
+/// Indicator output states (`reference42.py` contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ref42State {
+    Denied,
+    Unknown,
+    Stale,
+    NoReply,
+    AwaitingUpdate,
+    Incomplete,
+    WithinTarget,
+    OverTarget,
+}
+
+impl Ref42State {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Denied => "DENIED",
+            Self::Unknown => "UNKNOWN",
+            Self::Stale => "STALE",
+            Self::NoReply => "NO_REPLY",
+            Self::AwaitingUpdate => "AWAITING_UPDATE",
+            Self::Incomplete => "INCOMPLETE",
+            Self::WithinTarget => "WITHIN_TARGET",
+            Self::OverTarget => "OVER_TARGET",
+        }
+    }
+}
+
+/// Time-bounded indicator matching `reference42.py` in a single local monotonic clock domain.
+#[derive(Clone, Debug)]
+pub struct Ref42Indicator {
+    epoch: i128,
+    scope: Option<Ref42Scope>,
+    last_us: i128,
+    req_high: i128,
+    policy_until: u64,
+    bound_since: u64,
+    pending: std::collections::HashMap<u64, (u64, i128)>,
+    sample: Option<Ref42Snapshot>,
+    q: Option<Ref42Quality>,
+    qrev: i128,
+    pub_high: i128,
+    seq_high: i128,
+    ttl_us: i128,
+    guard_us: i128,
+}
+
+impl Default for Ref42Indicator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ref42Indicator {
+    pub fn new() -> Self {
+        Self {
+            epoch: -1,
+            scope: None,
+            last_us: -1,
+            req_high: -1,
+            policy_until: 0,
+            bound_since: 0,
+            pending: std::collections::HashMap::new(),
+            sample: None,
+            q: None,
+            qrev: -1,
+            pub_high: -1,
+            seq_high: -1,
+            ttl_us: 0,
+            guard_us: 0,
+        }
+    }
+
+    fn clock(&mut self, t: u64) -> bool {
+        let ti = i128::from(t);
+        if ti < self.last_us {
+            self.scope = None;
+            self.pending.clear();
+            return false;
+        }
+        self.last_us = ti;
+        true
+    }
+
+    /// Only the trusted local binding source may advance the authority epoch.
+    pub fn bind(&mut self, t: u64, epoch: u64, scope: Ref42Scope, policy_until: u64) -> bool {
+        if !self.clock(t) || i128::from(epoch) <= self.epoch {
+            return false;
+        }
+        self.scope = Some(scope);
+        self.epoch = i128::from(epoch);
+        self.policy_until = policy_until;
+        self.bound_since = t;
+        self.pending.clear();
+        self.sample = None;
+        self.q = None;
+        self.qrev = -1;
+        self.pub_high = -1;
+        self.seq_high = -1;
+        self.ttl_us = 0;
+        self.guard_us = 0;
+        true
+    }
+
+    pub fn quality(&mut self, t: u64, q: Ref42Quality) -> bool {
+        if !self.clock(t) {
+            return false;
+        }
+        let Some(ref sc) = self.scope else {
+            return false;
+        };
+        if &q.scope != sc || i128::from(q.rev) <= self.qrev {
+            return false;
+        }
+        self.qrev = i128::from(q.rev);
+        let valid = q.complete
+            && self.bound_since <= q.origin_us
+            && q.origin_us <= t
+            && t < q.until_us
+            && q.delta_ms.is_some_and(f64::is_finite);
+        self.q = if valid { Some(q) } else { None };
+        true
+    }
+
+    pub fn request(&mut self, t: u64, rid: u64) -> bool {
+        if !self.clock(t)
+            || self.scope.is_none()
+            || i128::from(rid) <= self.req_high
+            || t >= self.policy_until
+        {
+            return false;
+        }
+        self.req_high = i128::from(rid);
+        self.pending.clear();
+        self.pending.insert(rid, (t, self.epoch));
+        true
+    }
+
+    pub fn apply(&mut self, t: u64, expected_req: u64, s: Ref42Snapshot, err_us: u64) -> bool {
+        if !self.clock(t) || t >= self.policy_until {
+            return false;
+        }
+        let Some(ref sc) = self.scope else {
+            return false;
+        };
+        if s.req != expected_req || &s.scope != sc {
+            return false;
+        }
+        let Some(&(start, ep)) = self.pending.get(&expected_req) else {
+            return false;
+        };
+        if start > t
+            || ep != self.epoch
+            || i128::from(s.pub_id) <= self.pub_high
+            || i128::from(s.seq) <= self.seq_high
+            || (s.kind == Ref42Kind::Timeout && s.age_us < INDICATOR_DEADLINE_US)
+        {
+            return false;
+        }
+        self.pending.remove(&expected_req);
+        self.pub_high = i128::from(s.pub_id);
+        self.seq_high = i128::from(s.seq);
+        self.ttl_us = i128::from(start) + i128::from(INDICATOR_TTL_US)
+            - i128::from(s.age_us)
+            - i128::from(err_us);
+        self.guard_us = match s.until_next_us {
+            None => 0,
+            Some(u) => self.ttl_us.min(
+                i128::from(start) + i128::from(u) + i128::from(INDICATOR_DEADLINE_US)
+                    - i128::from(err_us),
+            ),
+        };
+        self.sample = Some(s);
+        true
+    }
+
+    pub fn read(&mut self, t: u64) -> Ref42State {
+        self.read_with_mode(t, true)
+    }
+
+    pub fn read_with_mode(&mut self, t: u64, use_early_guard: bool) -> Ref42State {
+        if !self.clock(t) || self.scope.is_none() || t >= self.policy_until {
+            return Ref42State::Denied;
+        }
+        let Some(ref s) = self.sample else {
+            return Ref42State::Unknown;
+        };
+        if s.kind == Ref42Kind::Invalid {
+            return Ref42State::Unknown;
+        }
+        let now = i128::from(t);
+        if now >= self.ttl_us {
+            return Ref42State::Stale;
+        }
+        if s.kind == Ref42Kind::Timeout {
+            return Ref42State::NoReply;
+        }
+        if use_early_guard && now >= self.guard_us {
+            return Ref42State::AwaitingUpdate;
+        }
+        let Some(ref q) = self.q else {
+            return Ref42State::Incomplete;
+        };
+        if t >= q.until_us {
+            return Ref42State::Incomplete;
+        }
+        match q.delta_ms {
+            Some(d) if d.is_finite() => {
+                if d <= 2.0 {
+                    Ref42State::WithinTarget
+                } else {
+                    Ref42State::OverTarget
+                }
+            }
+            _ => Ref42State::Incomplete,
+        }
+    }
+
+    pub const fn policy_until_us(&self) -> u64 {
+        self.policy_until
+    }
+
+    pub const fn ttl_at_us(&self) -> i128 {
+        self.ttl_us
+    }
+
+    pub const fn guard_at_us(&self) -> i128 {
+        self.guard_us
+    }
+
+    /// Returns the earliest strict future boundary (> `now_us`) across policy, TTL, guard, and quality.
+    pub fn next_deadline_us(&self, now_us: u64) -> Option<u64> {
+        let mut best: Option<u64> = None;
+        let mut consider = |v: i128| {
+            if v > i128::from(now_us)
+                && let Ok(vu) = u64::try_from(v)
+            {
+                best = Some(best.map_or(vu, |b| b.min(vu)));
+            }
+        };
+        consider(i128::from(self.policy_until));
+        if self.sample.is_some() {
+            consider(self.ttl_us);
+            consider(self.guard_us);
+        }
+        if let Some(ref q) = self.q {
+            consider(i128::from(q.until_us));
+        }
+        best
+    }
+}
+
+/// Integrates stale displayed green over `[start, end)` using the union of truth and shown boundaries.
+pub fn overlap_us(
+    start: u64,
+    end: u64,
+    truth: &[(u64, bool)],
+    shown: &[(u64, bool)],
+) -> Result<u64, &'static str> {
+    if end < start {
+        return Err("interval");
+    }
+    let validate = |rows: &[(u64, bool)]| -> Result<(), &'static str> {
+        if rows.is_empty() || rows[0].0 > start {
+            return Err("incomplete or ambiguous evidence");
+        }
+        for w in rows.windows(2) {
+            if w[0].0 >= w[1].0 {
+                return Err("incomplete or ambiguous evidence");
+            }
+        }
+        Ok(())
+    };
+    validate(truth)?;
+    validate(shown)?;
+
+    let mut bounds = Vec::with_capacity(2 + truth.len() + shown.len());
+    bounds.push(start);
+    bounds.push(end);
+    for &(t, _) in truth.iter().chain(shown.iter()) {
+        if t > start && t < end {
+            bounds.push(t);
+        }
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+
+    let val_at = |rows: &[(u64, bool)], t: u64| -> bool {
+        let idx = rows.partition_point(|&(rt, _)| rt <= t);
+        rows[idx - 1].1
+    };
+
+    let mut acc = 0u64;
+    for w in bounds.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if val_at(shown, a) && !val_at(truth, a) {
+            acc += b - a;
+        }
+    }
+    Ok(acc)
+}
+
+/// Counts path substitutions across `(decision_id, expected_path, observed_path)`.
+/// Returns `None` if evidence is missing, incomplete, or has duplicate/mismatched IDs.
+pub fn substitutions(
+    rows: &[(u64, Option<u16>, Option<u16>)],
+    expected_ids: &[u64],
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    let mut subs = 0usize;
+    for &(id, exp, obs) in rows {
+        if !seen.insert(id) {
+            return None;
+        }
+        let (Some(p), Some(q)) = (exp, obs) else {
+            return None;
+        };
+        if p != q {
+            subs += 1;
+        }
+    }
+    let exp_set: std::collections::HashSet<u64> = expected_ids.iter().copied().collect();
+    if seen != exp_set {
+        return None;
+    }
+    Some(subs)
 }
 
 #[cfg(test)]
@@ -1380,5 +1754,154 @@ mod tests {
             v_ud.read(125_000, &key, true, 6_000_000),
             IndicatorState::Unknown
         );
+    }
+
+    #[test]
+    fn lab42_reference42_contract_overlap_substitutions_and_diag_overflow() {
+        let sc = Ref42Scope {
+            run: "r1".to_string(),
+            observer: "obs1".to_string(),
+            peer: "peer1".to_string(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let sc_other = Ref42Scope {
+            path: 1,
+            ..sc.clone()
+        };
+        let q_ok = Ref42Quality {
+            scope: sc.clone(),
+            rev: 1,
+            origin_us: 100,
+            until_us: 5_000_000,
+            complete: true,
+            delta_ms: Some(0.5),
+        };
+        let s0 = Ref42Snapshot {
+            scope: sc.clone(),
+            req: 1,
+            pub_id: 1,
+            seq: 0, // seq=0 MUST be valid on first probe!
+            age_us: 40_000,
+            until_next_us: Some(2_460_000),
+            kind: Ref42Kind::Ok,
+        };
+
+        // 1. Foreign/unbound snapshot cannot reset valid state; seq=0 accepted!
+        let mut ind = Ref42Indicator::new();
+        assert!(ind.bind(0, 1, sc.clone(), 10_000_000));
+        assert!(ind.quality(200, q_ok.clone()));
+        assert!(ind.request(10_000, 1));
+        assert!(ind.apply(11_000, 1, s0.clone(), 5_000));
+        assert_eq!(ind.read(12_000), Ref42State::WithinTarget);
+        assert!(ind.request(12_500, 2));
+        assert!(!ind.apply(
+            13_000,
+            2,
+            Ref42Snapshot {
+                scope: sc_other.clone(),
+                req: 2,
+                pub_id: 2,
+                seq: 1,
+                ..s0.clone()
+            },
+            5_000
+        ));
+        assert_eq!(ind.read(14_000), Ref42State::WithinTarget);
+
+        // 2. Quality separate: updating quality NEVER extends old probe TTL!
+        assert!(ind.quality(
+            20_000,
+            Ref42Quality {
+                rev: 2,
+                delta_ms: Some(2.5),
+                ..q_ok.clone()
+            }
+        ));
+        assert_eq!(ind.read(21_000), Ref42State::OverTarget);
+        // Probe still expires at start(10_000) + 3_000_000 - 40_000 - 5_000 = 2_965_000!
+        assert_eq!(ind.read(2_965_000), Ref42State::Stale);
+
+        // 3. Stalled fetch (500ms HTTP) while policy expires at 50ms -> DENIED at exact 50ms!
+        let mut ind2 = Ref42Indicator::new();
+        assert!(ind2.bind(0, 1, sc.clone(), 50_000));
+        assert!(ind2.quality(1_000, q_ok.clone()));
+        assert!(ind2.request(10_000, 1));
+        assert_eq!(ind2.read(49_999), Ref42State::Unknown);
+        assert_eq!(ind2.read(50_000), Ref42State::Denied);
+        assert!(!ind2.apply(510_000, 1, s0.clone(), 5_000));
+        assert_eq!(ind2.read(510_000), Ref42State::Denied);
+
+        // 4. Policy equality & no resurrection after rebind
+        let mut ind3 = Ref42Indicator::new();
+        assert!(ind3.bind(0, 1, sc.clone(), 100_000));
+        assert!(ind3.request(10_000, 1));
+        assert!(ind3.bind(20_000, 2, sc.clone(), 200_000)); // clears pending req=1 & quality!
+        assert!(!ind3.apply(25_000, 1, s0.clone(), 5_000));
+        assert_eq!(ind3.read(25_000), Ref42State::Unknown);
+
+        // 5. No future plan -> AWAITING_UPDATE, negative timeout (<250ms) rejected, clock regression clears trust
+        let mut ind4 = Ref42Indicator::new();
+        assert!(ind4.bind(0, 1, sc.clone(), 10_000_000));
+        assert!(ind4.quality(100, q_ok.clone()));
+        assert!(ind4.request(10_000, 1));
+        assert!(!ind4.apply(
+            12_000,
+            1,
+            Ref42Snapshot {
+                kind: Ref42Kind::Timeout,
+                age_us: 249_999,
+                ..s0.clone()
+            },
+            5_000
+        ));
+        assert!(ind4.apply(
+            13_000,
+            1,
+            Ref42Snapshot {
+                until_next_us: None,
+                ..s0.clone()
+            },
+            5_000
+        ));
+        assert_eq!(ind4.read(14_000), Ref42State::AwaitingUpdate);
+        assert_eq!(ind4.read(13_999), Ref42State::Denied); // clock rollback clears scope!
+        assert_eq!(ind4.read(20_000), Ref42State::Denied);
+
+        // 6. overlap_us & substitutions (including positive control catching deliberate d0->d1!)
+        let ov = overlap_us(
+            0,
+            1000,
+            &[(0, true), (400, false), (700, true)],
+            &[(0, true), (550, false), (700, true)],
+        )
+        .unwrap();
+        assert_eq!(ov, 150);
+        assert_eq!(
+            substitutions(&[(1, Some(0), Some(0)), (2, Some(0), Some(0))], &[1, 2]),
+            Some(0)
+        );
+        assert_eq!(
+            substitutions(&[(1, Some(0), Some(1)), (2, Some(0), Some(0))], &[1, 2]),
+            Some(1)
+        );
+        assert_eq!(substitutions(&[(1, Some(0), None)], &[1]), None);
+
+        // 7. DiagEventLogger overflow & W41P parsing
+        let tmp_p = std::env::temp_dir().join(format!("wt_diag_ov_{}.csv", std::process::id()));
+        let mut logger = DiagEventLogger::open(&tmp_p).unwrap();
+        logger.max_events = 2;
+        let mut pkt = vec![0u8; 44];
+        pkt[0] = 0x45;
+        pkt[9] = 17;
+        pkt[24..26].copy_from_slice(&24u16.to_be_bytes());
+        pkt[28..32].copy_from_slice(b"W41P");
+        logger.record_if_tagged(&pkt, "tun_read", 0);
+        logger.record_if_tagged(&pkt, "wire_tx", 80);
+        logger.record_if_tagged(&pkt, "wire_rx", 80); // exceeds max_events=2 -> dropped!
+        logger.flush();
+        assert_eq!(logger.counts(), (2, 1, 0, 0));
+        let _ = std::fs::remove_file(&tmp_p);
     }
 }

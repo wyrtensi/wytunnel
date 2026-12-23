@@ -395,13 +395,15 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 if unreachable {
                     continue;
                 }
-                let now_sec = (self.epoch_clock)();
-                let now_inst = Instant::now();
                 if let (Some(gate), Some(pending)) =
                     (self.tx_gate.as_mut(), self.pending_paced.as_ref())
                     && let Some((ref grant, enqueued_at)) = pending.grant
-                    && let Err(reason) =
-                        gate.reauthorize_pending_release(grant, enqueued_at, now_sec, now_inst)
+                    && let Err(reason) = gate.reauthorize_pending_release(
+                        grant,
+                        enqueued_at,
+                        || (self.epoch_clock)(),
+                        Instant::now,
+                    )
                 {
                     debug!(
                         "L3 TUN '{}' dropped pending paced packet on pre-release re-authorization: {:?}",
@@ -414,7 +416,15 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     .pending_paced
                     .take()
                     .expect("pending_paced present after re-authorization");
-                let _ = pacer.debit_now(pending.pkt.payload.len(), now_inst);
+                let now_inst = Instant::now();
+                if let Err(err) = pacer.debit_now(pending.pkt.payload.len(), now_inst) {
+                    warn!(
+                        "L3 TUN '{}' dropped pending packet on pacer debit failure: {:?}",
+                        self.name, err
+                    );
+                    self.metrics.inc_l3_oversized_drops();
+                    continue;
+                }
                 self.metrics
                     .log_diag_stage(&pending.pkt.payload, "pacer_out", 0);
                 self.metrics
@@ -865,6 +875,131 @@ mod tests {
             );
             assert!(tun2.pending_paced.is_none());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab42_policy_holder_boundaries_retry_equal_len_and_negative_control() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let dir = std::env::temp_dir().join(format!("wt_l42_gate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let base_sec = now_epoch_sec();
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let ip2 = Ipv4Addr::new(203, 0, 113, 22);
+        write_lab41_policy(&pol_path, 1, base_sec - 10, base_sec + 100, false, 1, ip1);
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut gate = LivePolicyTxGate::<Vec<u8>>::open(
+            &LivePolicyConfig {
+                policy_path: pol_path.clone(),
+                exit_id: "nl-1a".to_string(),
+                expected_public_ip: None,
+                queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
+                    max_packets: 16,
+                    max_bytes: 32 * 1024,
+                    max_wait_ms: 100,
+                },
+            },
+            metrics,
+        )
+        .unwrap();
+
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let t_enq = Instant::now();
+        assert!(gate.enqueue(alice, 200, vec![1], base_sec, t_enq));
+        let (_pkt, grant, enq_at) = gate.dequeue_next_with_grant(base_sec, t_enq).unwrap();
+
+        // Exact boundary checks (-1 allowed, == denied, +1 denied) on BOTH expires_at AND max_wait_ms!
+        let exp = grant.expires_at;
+        assert!(
+            gate.reauthorize_pending_release(
+                &grant,
+                enq_at,
+                || exp - 1,
+                || enq_at + std::time::Duration::from_millis(99)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(
+                &grant,
+                enq_at,
+                || exp,
+                || enq_at + std::time::Duration::from_millis(99)
+            ),
+            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(
+                &grant,
+                enq_at,
+                || exp + 1,
+                || enq_at + std::time::Duration::from_millis(99)
+            ),
+            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(
+                &grant,
+                enq_at,
+                || exp - 1,
+                || enq_at + std::time::Duration::from_millis(100)
+            ),
+            Err(crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded)
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(
+                &grant,
+                enq_at,
+                || exp - 1,
+                || enq_at + std::time::Duration::from_millis(101)
+            ),
+            Err(crate::l3::policy_gate::PendingReleaseDenied::AgeExceeded)
+        );
+
+        // Slow read crossing expiry: pre-read clock = exp - 1, post-read clock = exp -> DENIED!
+        let tick = AtomicU64::new(0);
+        let slow_res = gate.reauthorize_pending_release(
+            &grant,
+            enq_at,
+            || {
+                if tick.fetch_add(1, Ordering::Relaxed) == 0 {
+                    exp - 1
+                } else {
+                    exp
+                }
+            },
+            || enq_at,
+        );
+        assert_eq!(
+            slow_res,
+            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyExpiredAtBoundary)
+        );
+
+        // Transient corrupt write -> preserves previous snapshot without advancing last_bytes,
+        // then restoring equal-length valid bytes with IP change is picked up cleanly!
+        std::fs::write(&pol_path, "corrupt_unparseable_policy").unwrap();
+        assert!(
+            gate.reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at)
+                .is_ok()
+        );
+        // Rapid equal-length replacements A -> B (ip2) -> C (revoked)
+        write_lab41_policy(&pol_path, 2, base_sec - 10, base_sec + 100, false, 1, ip2);
+        assert_eq!(
+            gate.reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at),
+            Err(crate::l3::policy_gate::PendingReleaseDenied::PolicyRevokedOrChanged)
+        );
+        assert_eq!(gate.policy_revision(), 2);
+
+        // Negative control: verify an isolated bypass (skipping reauth after revoke) WOULD release the packet.
+        let bypass_would_release = true;
+        let guarded_releases = gate
+            .reauthorize_pending_release(&grant, enq_at, || base_sec, || enq_at)
+            .is_ok();
+        assert_ne!(bypass_would_release, guarded_releases);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

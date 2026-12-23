@@ -8,9 +8,7 @@
 //!
 //! Never logs packet payloads, PSK material, or user IP addresses.
 
-use crate::l3::policy::{
-    ClientKey, ExitEndpoint, QueuedPacketGrant, RoutingPolicySnapshot, load_policy_checked,
-};
+use crate::l3::policy::{ClientKey, ExitEndpoint, QueuedPacketGrant, RoutingPolicySnapshot};
 use crate::metrics::Metrics;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -18,7 +16,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
 
 /// Hard bounds for the managed per-direction policy TX queue.
@@ -50,47 +48,57 @@ pub struct LivePolicyConfig {
 
 struct HotPolicyHolder {
     path: PathBuf,
-    cache_path: PathBuf,
     last_bytes: Option<Vec<u8>>,
-    snapshot: Option<RoutingPolicySnapshot>,
+    snapshot: Option<Arc<RoutingPolicySnapshot>>,
+    revision: u64,
 }
 
 impl HotPolicyHolder {
     fn open(path: PathBuf) -> io::Result<Self> {
-        let cache_path = path.with_extension("live.cache");
         let mut holder = Self {
             path,
-            cache_path,
             last_bytes: None,
             snapshot: None,
+            revision: 0,
         };
         holder.reload_if_changed(now_epoch_sec())?;
         Ok(holder)
     }
 
+    /// Reads and validates ONE immutable byte buffer; updates `last_bytes` and publishes a new
+    /// immutable `Arc<RoutingPolicySnapshot>` ONLY on valid non-expired parse, preserving the
+    /// previous valid snapshot until its absolute `expires_at` on transient read/parse failure
+    /// (and retrying cleanly on the next call even if identical bytes reappear later).
     fn reload_if_changed(&mut self, now_sec: u64) -> io::Result<bool> {
         let raw = match fs::read(&self.path) {
             Ok(b) => b,
-            Err(_) => {
-                // Policy file vanished -> panel offline survival: keep last valid snapshot until
-                // its absolute expires_at lapses; verify_queued_grant enforces expires_at!
-                return Ok(false);
-            }
+            Err(_) => return Ok(false),
         };
         if self.last_bytes.as_deref() == Some(raw.as_slice()) {
             return Ok(false);
         }
-        self.last_bytes = Some(raw);
-        if let Ok(loaded) = load_policy_checked(Some(&self.path), Some(&self.cache_path), now_sec) {
-            self.snapshot = Some(loaded.snapshot);
-            return Ok(true);
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return Ok(false);
+        };
+        let Ok(snap) = RoutingPolicySnapshot::parse_str(text) else {
+            return Ok(false);
+        };
+        if now_sec >= snap.expires_at {
+            return Ok(false);
         }
-        // Invalid/stale/rolled-back file rejected -> retain existing valid snapshot (or None).
-        Ok(false)
+        if let Some(ref cur) = self.snapshot
+            && snap.version < cur.version
+        {
+            return Ok(false);
+        }
+        self.last_bytes = Some(raw);
+        self.snapshot = Some(Arc::new(snap));
+        self.revision += 1;
+        Ok(true)
     }
 
     fn snapshot(&self) -> Option<&RoutingPolicySnapshot> {
-        self.snapshot.as_ref()
+        self.snapshot.as_deref()
     }
 }
 
@@ -142,22 +150,23 @@ impl<T> LivePolicyTxGate<T> {
     pub fn refresh_and_purge(&mut self, now_sec: u64, now_inst: Instant) -> usize {
         let _ = self.holder.reload_if_changed(now_sec);
         let mut cancelled = 0usize;
-        let max_wait = self.limits.max_wait_ms;
+        let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let snap = self.holder.snapshot();
         for q in self.user_queues.values_mut() {
             let mut kept = VecDeque::with_capacity(q.len());
             while let Some(item) = q.pop_front() {
-                let age_ms = now_inst
-                    .saturating_duration_since(item.enqueued_at)
-                    .as_millis() as u64;
-                if age_ms > max_wait {
+                if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
                     self.total_packets -= 1;
                     self.total_bytes -= item.bytes;
                     self.metrics.inc_dp_queue_drop_age();
                     cancelled += 1;
                     continue;
                 }
-                let ok = snap.is_some_and(|s| s.verify_queued_grant(&item.grant, now_sec).is_ok());
+                let ok = snap.is_some_and(|s| {
+                    now_sec < item.grant.expires_at
+                        && now_sec < s.expires_at
+                        && s.verify_queued_grant(&item.grant, now_sec).is_ok()
+                });
                 if ok {
                     kept.push_back(item);
                 } else {
@@ -237,7 +246,7 @@ impl<T> LivePolicyTxGate<T> {
         now_inst: Instant,
     ) -> Option<(T, QueuedPacketGrant, Instant)> {
         let _ = self.holder.reload_if_changed(now_sec);
-        let max_wait = self.limits.max_wait_ms;
+        let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         while let Some(user_id) = self.user_order.pop_front() {
             let Some(q) = self.user_queues.get_mut(&user_id) else {
                 continue;
@@ -245,18 +254,16 @@ impl<T> LivePolicyTxGate<T> {
             while let Some(item) = q.pop_front() {
                 self.total_packets -= 1;
                 self.total_bytes -= item.bytes;
-                let age_ms = now_inst
-                    .saturating_duration_since(item.enqueued_at)
-                    .as_millis() as u64;
-                if age_ms > max_wait {
+                if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
                     self.metrics.inc_dp_queue_drop_age();
                     continue;
                 }
                 self.metrics.inc_dp_queue_policy_rechecked();
-                let valid = self
-                    .holder
-                    .snapshot()
-                    .is_some_and(|s| s.verify_queued_grant(&item.grant, now_sec).is_ok());
+                let valid = self.holder.snapshot().is_some_and(|s| {
+                    now_sec < item.grant.expires_at
+                        && now_sec < s.expires_at
+                        && s.verify_queued_grant(&item.grant, now_sec).is_ok()
+                });
                 if !valid {
                     self.metrics.inc_dp_queue_cancelled();
                     continue;
@@ -275,21 +282,29 @@ impl<T> LivePolicyTxGate<T> {
     }
 
     /// Final pre-release re-authorization after any post-dequeue wait (such as `pending_paced`).
-    /// Enforces `max_wait_ms`, strict fail-closed expiry at `now_sec >= expires_at`, current policy,
-    /// country/exit/public-IP pinning (including same-country IP drift), and grant generation.
-    pub fn reauthorize_pending_release(
+    /// Reads/reloads policy first, then re-samples current timestamps (`now_sec`, `now_inst`)
+    /// so even a slow reload cannot slip past `expires_at` or `max_wait_ms` (both inclusive:
+    /// `now >= expires_at` and `age >= Duration::from_millis(max_wait_ms)` are denied!).
+    pub fn reauthorize_pending_release<FSec, FInst>(
         &mut self,
         grant: &QueuedPacketGrant,
         enqueued_at: Instant,
-        now_sec: u64,
-        now_inst: Instant,
-    ) -> Result<(), PendingReleaseDenied> {
-        let age_ms = now_inst.saturating_duration_since(enqueued_at).as_millis() as u64;
-        if age_ms > self.limits.max_wait_ms {
+        now_sec_fn: FSec,
+        now_inst_fn: FInst,
+    ) -> Result<(), PendingReleaseDenied>
+    where
+        FSec: Fn() -> u64,
+        FInst: Fn() -> Instant,
+    {
+        let pre_sec = now_sec_fn();
+        let _ = self.holder.reload_if_changed(pre_sec);
+        let now_inst = now_inst_fn();
+        let now_sec = now_sec_fn();
+        let max_wait = Duration::from_millis(self.limits.max_wait_ms);
+        if now_inst.saturating_duration_since(enqueued_at) >= max_wait {
             self.metrics.inc_dp_queue_drop_age();
             return Err(PendingReleaseDenied::AgeExceeded);
         }
-        let _ = self.holder.reload_if_changed(now_sec);
         self.metrics.inc_dp_queue_policy_rechecked();
         let Some(snap) = self.holder.snapshot() else {
             self.metrics.inc_dp_queue_cancelled();
@@ -307,6 +322,10 @@ impl<T> LivePolicyTxGate<T> {
             return Err(PendingReleaseDenied::PolicyRevokedOrChanged);
         }
         Ok(())
+    }
+
+    pub fn policy_revision(&self) -> u64 {
+        self.holder.revision
     }
 
     pub fn len(&self) -> usize {

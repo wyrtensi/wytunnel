@@ -1,13 +1,17 @@
-//! Lab 41 read-only Rust observer and independent consumer binary (`wytunnel_observer`).
+//! Lab 42 hardened read-only Rust observer and independent consumer binary (`wytunnel_observer`).
 //!
 //! Strictly test/observation only — never modifies user routes, policies, or production state.
-//! - `serve`: executes a verified probe plan over N logical L3 tunnels on one local monotonic clock,
-//!   maintains real Rust [`PathMonitor`] instances, and serves an uncached request-bound read-only
-//!   HTTP `/snapshot?req_id=<u64>` plus a bounded push `/events` stream and local lab `/control`.
-//! - `consume`: runs an independent Rust consumer using [`DualHorizonIndicator`] (`reference41.py`
-//!   semantics) in either `--mode poll` (fixed start-to-start period, concurrency=1) or `--mode event`
-//!   (subscribes to `/events`, fetches a fresh request-bound `/snapshot?req_id=<u64>` on every push
-//!   and on reconnect, and enforces local 10ms timers even with zero updates).
+//! Lab 42 improvements over Lab 41:
+//! - Wire probes carry actual per-path `generation` (`W41P` `[8..10]`); RX validates `(run_hash,
+//!   generation, tunnel, seq)` and cancels stale pending probes of older generations on `update_boot`.
+//! - `update_boot` resets BOTH probe state AND `quality` (never carries old quality across generations).
+//! - `PathMonitor::record` result is checked before publishing any positive observation.
+//! - Supports per-path `pause_path` / `resume_path`, `stall_http` (testing consumer timer independence
+//!   during hung HTTP), and `rx_chan_drops` accounting.
+//! - Consumer uses [`Ref42Indicator`] (`reference42.py`): expected scope comes ONLY from a trusted
+//!   local binding file (`--bind-file`) or explicit CLI bootstrap — snapshots NEVER overwrite expected
+//!   scope. HTTP fetches run in a separate non-blocking task so a 500ms hung HTTP request NEVER delays
+//!   exact-deadline timer wakeups (`min(policy_until, ttl_at, guard_at, quality_until)`).
 
 use clap::{Arg, Command};
 use std::collections::HashMap;
@@ -23,8 +27,8 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use wytunnel::l3::confidence::{
-    DualHorizonIndicator, INDICATOR_DEADLINE_US, IndicatorKind, IndicatorScope, IndicatorSnapshot,
-    IndicatorState, PathMonitor, PathScope, ProbeKind, monotonic_now_ns,
+    INDICATOR_DEADLINE_US, IndicatorKind, PathMonitor, PathScope, ProbeKind, Ref42Indicator,
+    Ref42Kind, Ref42Quality, Ref42Scope, Ref42Snapshot, Ref42State, monotonic_now_ns,
 };
 
 #[derive(Clone, Debug)]
@@ -37,6 +41,8 @@ struct PlanEntry {
 
 #[derive(Clone, Debug)]
 struct QualityState {
+    rev: u64,
+    origin_us: u64,
     paired_complete: bool,
     delta_ms: Option<f64>,
     valid_until_ns: u64,
@@ -50,17 +56,19 @@ struct PathRuntime {
     generation: u64,
     binding_revision: u64,
     pub_id: u64,
-    last_seq: u64,
+    last_seq: Option<u64>,
     last_kind: IndicatorKind,
     last_tx_ns: Option<u64>,
     last_final_ns: Option<u64>,
     next_sched_ns: Option<u64>,
+    paused: bool,
     quality: QualityState,
 }
 
 struct ObserverState {
     run_id: String,
     publish_paused: bool,
+    stall_http_ms: u64,
     paths: Vec<PathRuntime>,
     push_drop_gen: u64,
     snapshot_requests: u64,
@@ -68,6 +76,8 @@ struct ObserverState {
     push_events_sent: u64,
     push_events_bytes: u64,
     push_lagged: u64,
+    push_no_receivers: u64,
+    monitor_record_rejected: u64,
 }
 
 fn load_plan_csv(path: &PathBuf) -> io::Result<Vec<PlanEntry>> {
@@ -134,6 +144,9 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             }
             None => "null".to_string(),
         };
+        let seq_json = p
+            .last_seq
+            .map_or_else(|| "null".to_string(), |v| v.to_string());
         let delta_json = match p.quality.delta_ms {
             Some(d) if d.is_finite() => format!("{d:.3}"),
             _ => "null".to_string(),
@@ -148,7 +161,8 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
                 "{{\"run\":\"{}\",\"observer_boot\":\"{}\",\"peer_boot\":\"{}\",",
                 "\"generation\":{},\"path\":{},\"binding_revision\":{},",
                 "\"pub\":{},\"seq\":{},\"kind\":\"{}\",\"age_us\":{},",
-                "\"until_next_tx_us\":{},\"delta_ms\":{},\"paired_complete\":{},\"quality_left_us\":{}}}"
+                "\"until_next_tx_us\":{},\"q_rev\":{},\"q_origin_us\":{},",
+                "\"delta_ms\":{},\"paired_complete\":{},\"quality_left_us\":{}}}"
             ),
             escape_json(&st.run_id),
             escape_json(&p.observer_boot),
@@ -157,10 +171,12 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             p.tunnel,
             p.binding_revision,
             p.pub_id,
-            p.last_seq,
+            seq_json,
             p.last_kind.as_str(),
             age_json,
             until_next_json,
+            p.quality.rev,
+            p.quality.origin_us,
             delta_json,
             p.quality.paired_complete,
             q_left_json,
@@ -251,7 +267,6 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     fs::create_dir_all(&out_dir)?;
     let plan = load_plan_csv(&plan_path)?;
 
-    // Build per-tunnel scheduled timestamps so `until_next_tx_us` comes strictly from the verified plan!
     let mut sched_by_tun: Vec<Vec<(u64, u64)>> = vec![Vec::new(); n_dirs];
     for e in &plan {
         if (e.tunnel as usize) < n_dirs {
@@ -279,12 +294,15 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             generation: 1,
             binding_revision: 1,
             pub_id: 0,
-            last_seq: 0,
+            last_seq: None,
             last_kind: IndicatorKind::Invalid,
             last_tx_ns: None,
             last_final_ns: None,
             next_sched_ns: None,
+            paused: false,
             quality: QualityState {
+                rev: 0,
+                origin_us: 0,
                 paired_complete: false,
                 delta_ms: None,
                 valid_until_ns: 0,
@@ -295,6 +313,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     let state = Arc::new(Mutex::new(ObserverState {
         run_id: run_id.clone(),
         publish_paused: false,
+        stall_http_ms: 0,
         paths,
         push_drop_gen: 0,
         snapshot_requests: 0,
@@ -302,17 +321,22 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         push_events_sent: 0,
         push_events_bytes: 0,
         push_lagged: 0,
+        push_no_receivers: 0,
+        monitor_record_rejected: 0,
     }));
     let (push_tx, _) = broadcast::channel::<String>(256);
     let stop_flag = Arc::new(AtomicBool::new(false));
     let inject_skip_path = Arc::new(AtomicU64::new(u64::MAX));
+    let cancel_gen_path = Arc::new(Mutex::new(Vec::<(u16, u64)>::new()));
+    let control_log = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
 
-    // HTTP /snapshot, /events, /control server
     let listener = TcpListener::bind(listen).await?;
     let srv_state = state.clone();
     let srv_push = push_tx.clone();
     let srv_stop = stop_flag.clone();
     let srv_skip = inject_skip_path.clone();
+    let srv_cancel = cancel_gen_path.clone();
+    let srv_clog = control_log.clone();
 
     let http_task = tokio::spawn(async move {
         loop {
@@ -323,6 +347,8 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                     let ptx = srv_push.clone();
                     let stop = srv_stop.clone();
                     let skip_atom = srv_skip.clone();
+                    let cancel_q = srv_cancel.clone();
+                    let clog = srv_clog.clone();
                     tokio::spawn(async move {
                         let mut buf = [0u8; 2048];
                         let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
@@ -337,11 +363,14 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
 
                         if path.starts_with("/snapshot") {
                             let req_id = parse_query_u64(path, "req_id").unwrap_or(0);
+                            let stall_ms = st.lock().unwrap().stall_http_ms;
+                            if stall_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(stall_ms)).await;
+                            }
                             let now_ns = monotonic_now_ns();
                             let body = {
                                 let mut g = st.lock().unwrap();
                                 if g.publish_paused {
-                                    // Publish pause: source stalls / returns 503 so consumer cannot refresh!
                                     None
                                 } else {
                                     let b = build_snapshot_json(&g, req_id, now_ns);
@@ -371,8 +400,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                 tokio::select! {
                                     ev = rx.recv() => match ev {
                                         Ok(line) => {
-                                            let paused = st.lock().unwrap().publish_paused;
-                                            if paused { continue; }
+                                            if st.lock().unwrap().publish_paused { continue; }
                                             if stream.write_all(line.as_bytes()).await.is_err() {
                                                 break;
                                             }
@@ -395,12 +423,26 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                         } else if path.starts_with("/control") {
                             let op = parse_query_str(path, "op").unwrap_or("");
                             let p_idx = parse_query_u64(path, "path").unwrap_or(0) as usize;
-                            let mut msg = "ok".to_string();
+                            let now_ns = monotonic_now_ns();
+                            let mut msg = format!("{{\"ok\":true,\"applied_mono_us\":{}}}", now_ns / 1000);
                             {
                                 let mut g = st.lock().unwrap();
                                 match op {
                                     "pause_publish" => g.publish_paused = true,
                                     "resume_publish" => g.publish_paused = false,
+                                    "pause_path" => {
+                                        if let Some(pr) = g.paths.get_mut(p_idx) {
+                                            pr.paused = true;
+                                        }
+                                    }
+                                    "resume_path" => {
+                                        if let Some(pr) = g.paths.get_mut(p_idx) {
+                                            pr.paused = false;
+                                        }
+                                    }
+                                    "stall_http" => {
+                                        g.stall_http_ms = parse_query_u64(path, "ms").unwrap_or(0);
+                                    }
                                     "drop_push" => g.push_drop_gen += 1,
                                     "inject_local_skip" => {
                                         skip_atom.store(p_idx as u64, Ordering::Relaxed);
@@ -409,13 +451,16 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                         let delta: Option<f64> = parse_query_str(path, "delta_ms").and_then(|v| v.parse().ok());
                                         let complete = parse_query_str(path, "complete").is_some_and(|v| v == "1" || v == "true");
                                         let ttl_ms = parse_query_u64(path, "ttl_ms").unwrap_or(60_000);
-                                        let now_ns = monotonic_now_ns();
                                         if let Some(pr) = g.paths.get_mut(p_idx) {
-                                            pr.quality = QualityState {
-                                                paired_complete: complete,
-                                                delta_ms: delta,
-                                                valid_until_ns: now_ns.saturating_add(ttl_ms * 1_000_000),
-                                            };
+                                            pr.quality.rev += 1;
+                                            pr.quality.origin_us = now_ns / 1000;
+                                            pr.quality.paired_complete = complete;
+                                            pr.quality.delta_ms = delta;
+                                            pr.quality.valid_until_ns = now_ns.saturating_add(ttl_ms * 1_000_000);
+                                            let _ = ptx.send(format!(
+                                                "data: {{\"ctrl\":\"set_quality\",\"path\":{p_idx},\"q_rev\":{}}}\n\n",
+                                                pr.quality.rev
+                                            ));
                                         }
                                     }
                                     "update_boot" => {
@@ -436,17 +481,29 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                             let ps = PathScope::new(&run_id_c, &pr.observer_boot, pr.generation, pr.tunnel);
                                             pr.monitor = PathMonitor::new(ps, 3000.0, 250.0).unwrap();
                                             pr.pub_id += 1;
+                                            pr.last_seq = None;
                                             pr.last_kind = IndicatorKind::Invalid;
                                             pr.last_tx_ns = None;
                                             pr.last_final_ns = None;
+                                            // Lab 42 fix: reset quality across generation/boot changes!
+                                            pr.quality.rev += 1;
+                                            pr.quality.paired_complete = false;
+                                            pr.quality.delta_ms = None;
+                                            pr.quality.valid_until_ns = 0;
+                                            cancel_q.lock().unwrap().push((pr.tunnel, pr.generation));
+                                            let _ = ptx.send(format!(
+                                                "data: {{\"ctrl\":\"update_boot\",\"path\":{p_idx},\"generation\":{}}}\n\n",
+                                                pr.generation
+                                            ));
                                         }
                                     }
                                     "shutdown" => stop.store(true, Ordering::Relaxed),
-                                    _ => msg = "unknown_op".to_string(),
+                                    _ => msg = "{\"ok\":false,\"error\":\"unknown_op\"}".to_string(),
                                 }
                             }
+                            clog.lock().unwrap().push((now_ns / 1000, path.to_string()));
                             let resp = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                                 msg.len(),
                                 msg
                             );
@@ -465,7 +522,6 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         }
     });
 
-    // Bind N UDP probe sockets (one per logical L3 tunnel)
     let mut socks = Vec::with_capacity(n_dirs);
     for d in 0..n_dirs {
         let local_addr = format!("{subnet_prefix}.{d}.1:0");
@@ -476,13 +532,11 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         socks.push((sock, peer_addr));
     }
 
-    // Signal readiness to harness
     println!("READY listen={listen} n_dirs={n_dirs} plan={}", plan.len());
 
     let t0_inst = Instant::now() + Duration::from_millis(start_delay_ms);
     let t0_ns = monotonic_now_ns() + start_delay_ms * 1_000_000;
 
-    // Pre-populate first scheduled TX for each tunnel
     {
         let mut g = state.lock().unwrap();
         for d in 0..n_dirs {
@@ -496,6 +550,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     struct ProbeRec {
         seq: u64,
         tunnel: u16,
+        generation: u64,
         sched_ms: u64,
         is_tail: bool,
         tx_ns: Option<u64>,
@@ -508,7 +563,8 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     }
 
     let mut recs: HashMap<u64, ProbeRec> = HashMap::with_capacity(plan.len());
-    let mut pending_rx: HashMap<u64, (u16, u64, u64)> = HashMap::new(); // seq -> (tun, tx_ns, deadline_ns)
+    // Keyed by (generation, seq) so stale-generation replies can NEVER complete a new generation!
+    let mut pending_rx: HashMap<(u64, u64), (u16, u64, u64)> = HashMap::new();
     let mut last_rx_by_tun: Vec<Option<u64>> = vec![None; n_dirs];
     let mut event_rows: Vec<(u64, u64, u16, u64, &'static str)> =
         Vec::with_capacity(plan.len() * 4);
@@ -519,6 +575,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             ProbeRec {
                 seq: e.seq,
                 tunnel: e.tunnel,
+                generation: 1,
                 sched_ms: e.sched_ms,
                 is_tail: e.is_tail,
                 tx_ns: None,
@@ -533,14 +590,16 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         event_rows.push((t0_ns, 1, e.tunnel, e.seq, "planned"));
     }
 
-    // Spawn per-tunnel UDP receiver forwarding replies to central mpsc
-    let (rx_tx, mut rx_rx) = tokio::sync::mpsc::channel::<(u16, u64, u64, u32)>(4096);
+    let rx_chan_drops = Arc::new(AtomicU64::new(0));
+    let stale_gen_rx_rejected = Arc::new(AtomicU64::new(0));
+    let (rx_tx, mut rx_rx) = tokio::sync::mpsc::channel::<(u16, u64, u64, u64)>(4096);
     let mut rx_tasks = Vec::with_capacity(n_dirs);
     for (d, (sock, peer_addr)) in socks.iter().enumerate() {
         let s = sock.clone();
         let peer = *peer_addr;
         let out_tx = rx_tx.clone();
         let stop = stop_flag.clone();
+        let drops = rx_chan_drops.clone();
         rx_tasks.push(tokio::spawn(async move {
             let mut b = [0u8; 512];
             loop {
@@ -550,10 +609,13 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                             let now_ns = monotonic_now_ns();
                             if addr == peer && n >= 16 && &b[..4] == b"W41P" {
                                 let rh = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                                let p_gen = u16::from_be_bytes([b[8], b[9]]) as u64;
                                 let tun = u16::from_be_bytes([b[10], b[11]]);
                                 let seq = u32::from_be_bytes([b[12], b[13], b[14], b[15]]) as u64;
-                                if rh == run_hash && tun == d as u16 {
-                                    let _ = out_tx.try_send((tun, seq, now_ns, rh));
+                                if rh == run_hash && tun == d as u16
+                                    && out_tx.try_send((tun, p_gen, seq, now_ns)).is_err()
+                                {
+                                    drops.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -575,6 +637,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     let finalize_obs = |st_arc: &Arc<Mutex<ObserverState>>,
                         ptx: &broadcast::Sender<String>,
                         tun: u16,
+                        probe_gen: u64,
                         seq: u64,
                         kind: IndicatorKind,
                         tx_ns: u64,
@@ -583,6 +646,10 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         let mut g = st_arc.lock().unwrap();
         let run_id_s = g.run_id.clone();
         let pr = &mut g.paths[tun as usize];
+        // Reject stale generation or paused single publisher!
+        if pr.generation != probe_gen || pr.paused {
+            return;
+        }
         let ps = PathScope::new(&run_id_s, &pr.observer_boot, pr.generation, tun);
         let pk = match kind {
             IndicatorKind::Replied => ProbeKind::Ok,
@@ -594,24 +661,42 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         };
         let start_ms = tx_ns.saturating_sub(t0_ns) as f64 / 1e6;
         let end_ms = final_ns.saturating_sub(t0_ns) as f64 / 1e6;
-        let _ = pr.monitor.record(&ps, seq, pk, start_ms, end_ms);
+        // Lab 42 fix: verify PathMonitor::record succeeded BEFORE publishing!
+        match pr.monitor.record(&ps, seq, pk, start_ms, end_ms) {
+            Ok(true) => {}
+            _ => {
+                g.monitor_record_rejected += 1;
+                return;
+            }
+        }
         pr.pub_id += 1;
-        pr.last_seq = seq;
+        pr.last_seq = Some(seq);
         pr.last_kind = kind;
         pr.last_tx_ns = Some(tx_ns);
         pr.last_final_ns = Some(final_ns);
         pr.next_sched_ns = next_sched;
         let ev = format!(
-            "data: {{\"pub\":{},\"path\":{},\"seq\":{},\"kind\":\"{}\"}}\n\n",
+            "data: {{\"pub\":{},\"path\":{},\"gen\":{},\"seq\":{},\"kind\":\"{}\"}}\n\n",
             pr.pub_id,
             tun,
+            probe_gen,
             seq,
             kind.as_str()
         );
-        let _ = ptx.send(ev);
+        if ptx.send(ev).is_err() {
+            g.push_no_receivers += 1;
+        }
     };
 
     while Instant::now() < end_inst && !stop_flag.load(Ordering::Relaxed) {
+        // Drain any generation-change cancellations from /control?op=update_boot
+        {
+            let mut cq = cancel_gen_path.lock().unwrap();
+            for (c_tun, new_gen) in cq.drain(..) {
+                pending_rx.retain(|&(pg, _), &mut (t, _, _)| !(t == c_tun && pg < new_gen));
+            }
+        }
+
         let next_send_inst = plan
             .get(plan_idx)
             .map(|e| t0_inst + Duration::from_millis(e.sched_ms));
@@ -619,55 +704,84 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             Some(ns) => ns.min(Instant::now() + Duration::from_millis(5)),
             None => Instant::now() + Duration::from_millis(10),
         };
-        tokio::select! {
-            _ = tokio::time::sleep_until(next_wake) => {},
-            Some((tun, seq, rx_ns, _rh)) = rx_rx.recv() => {
-                if let Some(rec) = recs.get_mut(&seq) {
-                    if rec.tx_ns.is_none() {
-                        continue;
-                    }
-                    event_rows.push((rx_ns, 1, tun, seq, "app_rx"));
-                    if rec.rx_ns.is_some() {
-                        rec.dup += 1;
-                    } else if let Some(tx_ns) = rec.tx_ns {
-                        let rtt_ns = rx_ns.saturating_sub(tx_ns);
-                        let rtt_ms = rtt_ns as f64 / 1e6;
-                        rec.rx_ns = Some(rx_ns);
-                        rec.rtt_ms = Some((rtt_ms * 1000.0).round() / 1000.0);
-                        if let Some(prev_s) = last_rx_by_tun[tun as usize] {
-                            rec.reordered = seq < prev_s;
-                            if seq > prev_s { last_rx_by_tun[tun as usize] = Some(seq); }
-                        } else {
+        let mut handle_rx = |tun: u16, p_gen: u64, seq: u64, rx_ns: u64| {
+            let cur_gen = state.lock().unwrap().paths[tun as usize].generation;
+            if p_gen != cur_gen {
+                stale_gen_rx_rejected.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if let Some(rec) = recs.get_mut(&seq) {
+                if rec.tx_ns.is_none() || rec.generation != p_gen {
+                    stale_gen_rx_rejected.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                event_rows.push((rx_ns, p_gen, tun, seq, "app_rx"));
+                if rec.rx_ns.is_some() {
+                    rec.dup += 1;
+                } else if let Some(tx_ns) = rec.tx_ns {
+                    let rtt_ns = rx_ns.saturating_sub(tx_ns);
+                    let rtt_ms = rtt_ns as f64 / 1e6;
+                    let rounded_ms = (rtt_ms * 1000.0).round() / 1000.0;
+                    let is_late = rtt_ns > INDICATOR_DEADLINE_US * 1000 || rounded_ms > 250.0;
+                    let final_rtt_ms = if is_late {
+                        rounded_ms.max(250.001)
+                    } else {
+                        rounded_ms.min(250.0)
+                    };
+                    rec.rx_ns = Some(rx_ns);
+                    rec.rtt_ms = Some(final_rtt_ms);
+                    if let Some(prev_s) = last_rx_by_tun[tun as usize] {
+                        rec.reordered = seq < prev_s;
+                        if seq > prev_s {
                             last_rx_by_tun[tun as usize] = Some(seq);
                         }
-                        if pending_rx.remove(&seq).is_some() {
-                            let kind = if rtt_ns > INDICATOR_DEADLINE_US * 1000 {
-                                rec.status = "late";
-                                IndicatorKind::Late
-                            } else {
-                                rec.status = "ok";
-                                IndicatorKind::Replied
-                            };
-                            rec.final_ns = Some(rx_ns);
-                            let nxt = sched_by_tun[tun as usize]
-                                .get(next_idx_by_tun[tun as usize])
-                                .map(|&(_, ms)| t0_ns + ms * 1_000_000);
-                            finalize_obs(&state, &push_tx, tun, seq, kind, tx_ns, rx_ns, nxt);
+                    } else {
+                        last_rx_by_tun[tun as usize] = Some(seq);
+                    }
+                    if pending_rx.remove(&(p_gen, seq)).is_some() {
+                        let kind = if is_late {
+                            rec.status = "late";
+                            IndicatorKind::Late
+                        } else {
+                            rec.status = "ok";
+                            IndicatorKind::Replied
+                        };
+                        rec.final_ns = Some(rx_ns);
+                        let nxt = sched_by_tun[tun as usize]
+                            .get(next_idx_by_tun[tun as usize])
+                            .map(|&(_, ms)| t0_ns + ms * 1_000_000);
+                        finalize_obs(&state, &push_tx, tun, p_gen, seq, kind, tx_ns, rx_ns, nxt);
+                    } else {
+                        // Reply arrived AFTER the 250ms timeout expired: classify as `late`
+                        // (distinct from unanswered `timeout`), without overwriting PathMonitor's NoReply.
+                        rec.status = "late";
+                        if final_rtt_ms <= 250.0 {
+                            rec.rtt_ms = Some(250.001);
                         }
                     }
                 }
             }
+        };
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_wake) => {},
+            Some((tun, p_gen, seq, rx_ns)) = rx_rx.recv() => {
+                handle_rx(tun, p_gen, seq, rx_ns);
+            }
+        }
+        // Drain all already-queued RX replies BEFORE expiring pending_rx deadlines
+        while let Ok((tun, p_gen, seq, rx_ns)) = rx_rx.try_recv() {
+            handle_rx(tun, p_gen, seq, rx_ns);
         }
 
-        // Expire any in-flight probes past 250ms deadline -> finalized NO_REPLY immediately!
         let now_ns = monotonic_now_ns();
-        let expired: Vec<(u64, u16, u64)> = pending_rx
+        let expired: Vec<(u64, u64, u16, u64)> = pending_rx
             .iter()
             .filter(|(_, (_, _, dl))| now_ns >= *dl)
-            .map(|(&s, &(t, tx, _))| (s, t, tx))
+            .map(|(&(pg, s), &(t, tx, _))| (pg, s, t, tx))
             .collect();
-        for (seq, tun, tx_ns) in expired {
-            pending_rx.remove(&seq);
+        for (pg, seq, tun, tx_ns) in expired {
+            pending_rx.remove(&(pg, seq));
             if let Some(rec) = recs.get_mut(&seq) {
                 rec.status = "timeout";
                 rec.final_ns = Some(now_ns);
@@ -679,6 +793,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                 &state,
                 &push_tx,
                 tun,
+                pg,
                 seq,
                 IndicatorKind::NoReply,
                 tx_ns,
@@ -687,7 +802,6 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             );
         }
 
-        // Dispatch due scheduled probes
         while let Some(e) = plan.get(plan_idx) {
             let target = t0_inst + Duration::from_millis(e.sched_ms);
             if Instant::now() < target {
@@ -695,6 +809,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             }
             plan_idx += 1;
             let tun = e.tunnel;
+            let cur_gen = state.lock().unwrap().paths[tun as usize].generation;
             next_idx_by_tun[tun as usize] += 1;
             let nxt = sched_by_tun[tun as usize]
                 .get(next_idx_by_tun[tun as usize])
@@ -703,10 +818,13 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             let sched_ns = t0_ns + e.sched_ms * 1_000_000;
             let late_ms = now_ns.saturating_sub(sched_ns) as f64 / 1e6;
 
-            // Check injected real local skip for Section D
             let forced_skip = inject_skip_path.load(Ordering::Relaxed) == u64::from(tun);
             if forced_skip {
                 inject_skip_path.store(u64::MAX, Ordering::Relaxed);
+            }
+
+            if let Some(rec) = recs.get_mut(&e.seq) {
+                rec.generation = cur_gen;
             }
 
             if late_ms > 50.0 || forced_skip {
@@ -715,11 +833,12 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                     rec.final_ns = Some(now_ns);
                     rec.status = "missed_deadline";
                 }
-                event_rows.push((now_ns, 1, tun, e.seq, "missed_deadline"));
+                event_rows.push((now_ns, cur_gen, tun, e.seq, "missed_deadline"));
                 finalize_obs(
                     &state,
                     &push_tx,
                     tun,
+                    cur_gen,
                     e.seq,
                     IndicatorKind::MissedDeadline,
                     now_ns,
@@ -732,7 +851,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             let mut pkt = Vec::with_capacity(16 + pad.len());
             pkt.extend_from_slice(b"W41P");
             pkt.extend_from_slice(&run_hash.to_be_bytes());
-            pkt.extend_from_slice(&1u16.to_be_bytes());
+            pkt.extend_from_slice(&(cur_gen as u16).to_be_bytes());
             pkt.extend_from_slice(&tun.to_be_bytes());
             pkt.extend_from_slice(&(e.seq as u32).to_be_bytes());
             pkt.extend_from_slice(&pad);
@@ -745,8 +864,11 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                         rec.tx_ns = Some(tx_ns);
                         rec.status = "timeout";
                     }
-                    event_rows.push((tx_ns, 1, tun, e.seq, "send_ok"));
-                    pending_rx.insert(e.seq, (tun, tx_ns, tx_ns + INDICATOR_DEADLINE_US * 1000));
+                    event_rows.push((tx_ns, cur_gen, tun, e.seq, "send_ok"));
+                    pending_rx.insert(
+                        (cur_gen, e.seq),
+                        (tun, tx_ns, tx_ns + INDICATOR_DEADLINE_US * 1000),
+                    );
                 }
                 Err(_) => {
                     let err_ns = monotonic_now_ns();
@@ -755,11 +877,12 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                         rec.final_ns = Some(err_ns);
                         rec.status = "send_err";
                     }
-                    event_rows.push((err_ns, 1, tun, e.seq, "send_err"));
+                    event_rows.push((err_ns, cur_gen, tun, e.seq, "send_err"));
                     finalize_obs(
                         &state,
                         &push_tx,
                         tun,
+                        cur_gen,
                         e.seq,
                         IndicatorKind::SendErr,
                         err_ns,
@@ -777,7 +900,6 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     }
     let _ = http_task.await;
 
-    // Write observer raw probe CSV, echo event CSV, and server stats JSON
     let mut pw = BufWriter::new(File::create(out_dir.join("observer-probes.csv"))?);
     writeln!(
         pw,
@@ -815,10 +937,26 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
     }
     ew.flush()?;
 
+    let clog_txt: Vec<String> = control_log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(u, op)| format!("{{\"mono_us\":{u},\"cmd\":\"{}\"}}", escape_json(op)))
+        .collect();
+    fs::write(
+        out_dir.join("observer-controls.json"),
+        format!("[{}]", clog_txt.join(",")),
+    )?;
+
     let st_g = state.lock().unwrap();
     let cpu_ms = read_proc_cpu_ms();
     let summary = format!(
-        "{{\"run_id\":\"{}\",\"t0_mono_ns\":{},\"snapshot_requests\":{},\"snapshot_bytes\":{},\"push_events_sent\":{},\"push_events_bytes\":{},\"push_lagged\":{},\"cpu_ms\":{:.3}}}",
+        concat!(
+            "{{\"run_id\":\"{}\",\"t0_mono_ns\":{},\"snapshot_requests\":{},\"snapshot_bytes\":{},",
+            "\"push_events_sent\":{},\"push_events_bytes\":{},\"push_lagged\":{},",
+            "\"push_no_receivers\":{},\"rx_chan_drops\":{},\"stale_gen_rx_rejected\":{},",
+            "\"monitor_record_rejected\":{},\"cpu_ms\":{:.3}}}"
+        ),
         escape_json(&st_g.run_id),
         t0_ns,
         st_g.snapshot_requests,
@@ -826,13 +964,16 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         st_g.push_events_sent,
         st_g.push_events_bytes,
         st_g.push_lagged,
+        st_g.push_no_receivers,
+        rx_chan_drops.load(Ordering::Relaxed),
+        stale_gen_rx_rejected.load(Ordering::Relaxed),
+        st_g.monitor_record_rejected,
         cpu_ms,
     );
     fs::write(out_dir.join("observer-summary.json"), summary)?;
     Ok(())
 }
 
-// Minimal JSON field extractors for consumer snapshot parsing (zero external crates).
 fn extract_json_str<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\":\"");
     let start = obj.find(&needle)? + needle.len();
@@ -848,63 +989,109 @@ fn extract_json_token<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
-fn parse_snapshot_response(body: &str, expected_req_id: u64) -> Option<Vec<IndicatorSnapshot>> {
+struct ParsedPathSnap {
+    path: u16,
+    snap: Option<Ref42Snapshot>,
+    quality: Option<Ref42Quality>,
+}
+
+fn parse_snapshot_response(
+    body: &str,
+    expected_req_id: u64,
+    expected_n_dirs: usize,
+    recv_us: u64,
+    error_us: u64,
+) -> Option<Vec<ParsedPathSnap>> {
     let req_id: u64 = extract_json_token(body, "req_id")?.parse().ok()?;
-    let bound = req_id == expected_req_id;
+    if req_id != expected_req_id {
+        return None;
+    }
     let arr_start = body.find("\"paths\":[")? + "\"paths\":[".len();
     let arr_end = body.rfind(']')?;
     let inner = &body[arr_start..arr_end];
     if inner.trim().is_empty() {
-        return Some(Vec::new());
+        return None;
     }
-    let mut out = Vec::new();
+    let mut seen_paths = std::collections::HashSet::with_capacity(expected_n_dirs);
+    let mut out = Vec::with_capacity(expected_n_dirs);
     for raw in inner.split("},{") {
         let obj = raw.trim().trim_start_matches('{').trim_end_matches('}');
         let run = extract_json_str(obj, "run")?.to_string();
-        let observer_boot = extract_json_str(obj, "observer_boot")?.to_string();
-        let peer_boot = extract_json_str(obj, "peer_boot")?.to_string();
+        let observer = extract_json_str(obj, "observer_boot")?.to_string();
+        let peer = extract_json_str(obj, "peer_boot")?.to_string();
         let generation: u64 = extract_json_token(obj, "generation")?.parse().ok()?;
         let path: u16 = extract_json_token(obj, "path")?.parse().ok()?;
-        let binding_revision: u64 = extract_json_token(obj, "binding_revision")?.parse().ok()?;
+        if usize::from(path) >= expected_n_dirs || !seen_paths.insert(path) {
+            return None;
+        }
+        let binding: u64 = extract_json_token(obj, "binding_revision")?.parse().ok()?;
         let pub_id: u64 = extract_json_token(obj, "pub")?.parse().ok()?;
-        let seq: u64 = extract_json_token(obj, "seq")?.parse().ok()?;
-        let kind = IndicatorKind::parse_str(extract_json_str(obj, "kind")?)?;
-        let age_us = match extract_json_token(obj, "age_us")? {
-            "null" => None,
-            v => Some(v.parse::<u64>().ok()?),
-        };
-        let until_next_tx_us = match extract_json_token(obj, "until_next_tx_us")? {
-            "null" => None,
-            v => Some(v.parse::<i64>().ok()?),
-        };
+        let q_rev: u64 = extract_json_token(obj, "q_rev")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let q_left: u64 = extract_json_token(obj, "quality_left_us")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let paired_complete = extract_json_token(obj, "paired_complete")? == "true";
         let delta_ms = match extract_json_token(obj, "delta_ms")? {
             "null" => None,
             v => Some(v.parse::<f64>().ok()?),
         };
-        let paired_complete = extract_json_token(obj, "paired_complete")? == "true";
-        let quality_left_us = match extract_json_token(obj, "quality_left_us")? {
-            "null" => None,
-            v => Some(v.parse::<u64>().ok()?),
+        let scope = Ref42Scope {
+            run,
+            observer,
+            peer,
+            generation,
+            binding,
+            path,
         };
-        out.push(IndicatorSnapshot {
-            scope: IndicatorScope {
-                run,
-                observer_boot,
-                peer_boot,
-                generation,
-                path,
-                binding_revision,
-            },
-            pub_id,
-            seq,
-            kind,
-            age_us,
-            until_next_tx_us,
-            delta_ms,
-            paired_complete,
-            quality_left_us,
-            bound_to_request: bound,
+        let quality = if q_rev > 0 {
+            Some(Ref42Quality {
+                scope: scope.clone(),
+                rev: q_rev,
+                origin_us: recv_us,
+                until_us: recv_us.saturating_add(q_left).saturating_sub(error_us),
+                complete: paired_complete,
+                delta_ms,
+            })
+        } else {
+            None
+        };
+        let seq_tok = extract_json_token(obj, "seq")?;
+        let age_tok = extract_json_token(obj, "age_us")?;
+        let snap = if seq_tok == "null" || age_tok == "null" {
+            None
+        } else {
+            let seq: u64 = seq_tok.parse().ok()?;
+            let age_us: u64 = age_tok.parse().ok()?;
+            let kind_s = extract_json_str(obj, "kind")?;
+            let kind = match kind_s {
+                "REPLIED" => Ref42Kind::Ok,
+                "NO_REPLY" => Ref42Kind::Timeout,
+                _ => Ref42Kind::Invalid,
+            };
+            let until_next_us = match extract_json_token(obj, "until_next_tx_us")? {
+                "null" => None,
+                v => Some(v.parse::<i64>().ok()?),
+            };
+            Some(Ref42Snapshot {
+                scope,
+                req: req_id,
+                pub_id,
+                seq,
+                age_us,
+                until_next_us,
+                kind,
+            })
+        };
+        out.push(ParsedPathSnap {
+            path,
+            snap,
+            quality,
         });
+    }
+    if seen_paths.len() != expected_n_dirs {
+        return None;
     }
     Some(out)
 }
@@ -939,6 +1126,41 @@ async fn fetch_snapshot(
     Ok((req_us, recv_us, res.len(), body.to_string()))
 }
 
+/// Trusted local binding line format (CSV):
+/// `epoch,path,run,observer_boot,peer_boot,generation,binding_rev,policy_until_us`
+fn load_trusted_bind_file(path: &PathBuf) -> Option<Vec<(u64, Ref42Scope, u64)>> {
+    let txt = fs::read_to_string(path).ok()?;
+    let mut out = Vec::new();
+    for (idx, line) in txt.lines().enumerate() {
+        let l = line.trim();
+        if l.is_empty() || (idx == 0 && l.starts_with("epoch,")) {
+            continue;
+        }
+        let p: Vec<&str> = l.split(',').collect();
+        if p.len() < 8 {
+            continue;
+        }
+        let epoch: u64 = p[0].parse().ok()?;
+        let path_id: u16 = p[1].parse().ok()?;
+        let generation: u64 = p[5].parse().ok()?;
+        let binding: u64 = p[6].parse().ok()?;
+        let policy_until_us: u64 = p[7].parse().ok()?;
+        out.push((
+            epoch,
+            Ref42Scope {
+                run: p[2].to_string(),
+                observer: p[3].to_string(),
+                peer: p[4].to_string(),
+                generation,
+                binding,
+                path: path_id,
+            },
+            policy_until_us,
+        ));
+    }
+    Some(out)
+}
+
 async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let target: SocketAddr = matches
         .get_one::<String>("target")
@@ -966,6 +1188,19 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         .unwrap()
         .parse()
         .unwrap_or(5_000);
+    let bind_file = matches.get_one::<String>("bind_file").map(PathBuf::from);
+    let run_id_arg = matches
+        .get_one::<String>("run_id")
+        .cloned()
+        .unwrap_or_default();
+    let obs_boots: Vec<String> = matches
+        .get_one::<String>("observer_boots")
+        .map(|s| s.split(',').map(String::from).collect())
+        .unwrap_or_default();
+    let peer_boots: Vec<String> = matches
+        .get_one::<String>("peer_boots")
+        .map(|s| s.split(',').map(String::from).collect())
+        .unwrap_or_default();
     let policy_ttl_ms: u64 = matches
         .get_one::<String>("policy_ttl_ms")
         .unwrap()
@@ -981,22 +1216,6 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
 
-    let mut indicators_guard: Vec<Option<DualHorizonIndicator>> = vec![None; n_dirs];
-    let mut indicators_ttl: Vec<Option<DualHorizonIndicator>> = vec![None; n_dirs];
-    let mut active_scopes: Vec<Option<IndicatorScope>> = vec![None; n_dirs];
-    let mut last_state_guard: Vec<IndicatorState> = vec![IndicatorState::Unknown; n_dirs];
-    let mut last_state_ttl: Vec<IndicatorState> = vec![IndicatorState::Unknown; n_dirs];
-
-    let mut req_rows: Vec<(u64, u64, u64, u64, usize, bool, &'static str)> = Vec::new();
-    let mut trans_rows: Vec<(u64, usize, &'static str, &'static str, &'static str)> = Vec::new();
-
-    let mut req_seq = 0u64;
-    let mut bytes_rx = 0usize;
-    let mut push_msgs = 0u64;
-    let mut push_reconnects = 0u64;
-    let mut missed_polls = 0u64;
-    let mut snapshot_errors = 0u64;
-
     let t_start = Instant::now();
     let t_start_us = monotonic_now_ns() / 1000;
     let end_inst = t_start + Duration::from_millis(duration_ms);
@@ -1006,149 +1225,105 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         u64::MAX / 2
     };
 
-    let eval_all =
-        |now_us: u64,
-         ig: &mut [Option<DualHorizonIndicator>],
-         it: &mut [Option<DualHorizonIndicator>],
-         scopes: &[Option<IndicatorScope>],
-         lg: &mut [IndicatorState],
-         lt: &mut [IndicatorState],
-         trows: &mut Vec<(u64, usize, &'static str, &'static str, &'static str)>| {
-            for d in 0..n_dirs {
-                let p_until = if d == policy_path_idx {
-                    pinned_policy_until_us
-                } else {
-                    u64::MAX / 2
-                };
-                let (sg, st) = match (ig[d].as_mut(), it[d].as_mut(), scopes[d].as_ref()) {
-                    (Some(g), Some(t), Some(sc)) => (
-                        g.read_with_mode(now_us, sc, true, p_until, true),
-                        t.read_with_mode(now_us, sc, true, p_until, false),
-                    ),
-                    _ => (IndicatorState::Unknown, IndicatorState::Unknown),
-                };
-                if sg != lg[d] {
-                    trows.push((now_us, d, "early_guard", lg[d].as_str(), sg.as_str()));
-                    lg[d] = sg;
-                }
-                if st != lt[d] {
-                    trows.push((now_us, d, "ttl_only", lt[d].as_str(), st.as_str()));
-                    lt[d] = st;
-                }
-            }
-        };
+    // Initialize trusted local scopes (NEVER modified by incoming snapshots!)
+    let mut ind_guard: Vec<Ref42Indicator> = (0..n_dirs).map(|_| Ref42Indicator::new()).collect();
+    let mut ind_ttl: Vec<Ref42Indicator> = (0..n_dirs).map(|_| Ref42Indicator::new()).collect();
+    let mut last_bind_bytes: Option<Vec<u8>> = None;
 
-    let apply_snaps = |snaps: Vec<IndicatorSnapshot>,
-                       req_us: u64,
-                       recv_us: u64,
-                       ig: &mut [Option<DualHorizonIndicator>],
-                       it: &mut [Option<DualHorizonIndicator>],
-                       scopes: &mut [Option<IndicatorScope>]| {
-        for s in snaps {
-            let d = s.scope.path as usize;
-            if d >= n_dirs {
-                continue;
-            }
-            let scope_changed = scopes[d].as_ref() != Some(&s.scope);
-            if scope_changed {
-                scopes[d] = Some(s.scope.clone());
-                ig[d] = Some(DualHorizonIndicator::new(s.scope.clone()));
-                it[d] = Some(DualHorizonIndicator::new(s.scope.clone()));
-            }
-            if let Some(g) = ig[d].as_mut() {
-                g.observe(s.clone(), req_us, recv_us, error_us);
-            }
-            if let Some(t) = it[d].as_mut() {
-                t.observe(s, req_us, recv_us, error_us);
-            }
-        }
-    };
-
-    if mode == "poll" {
-        let mut next_poll = t_start;
-        let mut timer_tick = tokio::time::interval(Duration::from_millis(10));
-        while Instant::now() < end_inst {
-            let now = Instant::now();
-            if now >= next_poll {
-                // Start-to-start fixed cadence; count any skipped slots if previous request ran long
-                let overdue = now.saturating_duration_since(next_poll).as_millis() as u64;
-                if overdue >= period_ms {
-                    missed_polls += overdue / period_ms;
-                }
-                next_poll += Duration::from_millis(period_ms * (1 + overdue / period_ms));
-                req_seq += 1;
-                match fetch_snapshot(target, req_seq, 500).await {
-                    Ok((req_us, recv_us, nbytes, body)) => {
-                        bytes_rx += nbytes;
-                        let ok = if let Some(snaps) = parse_snapshot_response(&body, req_seq) {
-                            apply_snaps(
-                                snaps,
-                                req_us,
-                                recv_us,
-                                &mut indicators_guard,
-                                &mut indicators_ttl,
-                                &mut active_scopes,
-                            );
-                            true
-                        } else {
-                            false
-                        };
-                        req_rows.push((
-                            req_seq,
-                            req_us,
-                            recv_us,
-                            recv_us.saturating_sub(req_us),
-                            nbytes,
-                            ok,
-                            "poll",
-                        ));
-                    }
-                    Err(_) => {
-                        snapshot_errors += 1;
-                        let now_us = monotonic_now_ns() / 1000;
-                        req_rows.push((req_seq, now_us, now_us, 0, 0, false, "poll_err"));
-                    }
-                }
-                let now_us = monotonic_now_ns() / 1000;
-                eval_all(
-                    now_us,
-                    &mut indicators_guard,
-                    &mut indicators_ttl,
-                    &active_scopes,
-                    &mut last_state_guard,
-                    &mut last_state_ttl,
-                    &mut trans_rows,
-                );
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(next_poll.min(end_inst)) => {}
-                    _ = timer_tick.tick() => {
-                        let now_us = monotonic_now_ns() / 1000;
-                        eval_all(
-                            now_us,
-                            &mut indicators_guard,
-                            &mut indicators_ttl,
-                            &active_scopes,
-                            &mut last_state_guard,
-                            &mut last_state_ttl,
-                            &mut trans_rows,
-                        );
+    if let Some(ref bf) = bind_file {
+        if let Ok(raw) = fs::read(bf) {
+            last_bind_bytes = Some(raw);
+            if let Some(entries) = load_trusted_bind_file(bf) {
+                for (ep, sc, p_until) in entries {
+                    let d = sc.path as usize;
+                    if d < n_dirs {
+                        ind_guard[d].bind(t_start_us, ep, sc.clone(), p_until);
+                        ind_ttl[d].bind(t_start_us, ep, sc, p_until);
                     }
                 }
             }
         }
     } else {
-        // Event-driven consumer: subscribe to /events, fetch fresh request-bound /snapshot on every push
-        // and on every reconnect; local 10ms timer evaluates transitions even with zero updates!
-        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<&'static str>(64);
-        let stop_ev = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop_ev.clone();
-        let bg_push_bytes = Arc::new(AtomicU64::new(0));
-        let bg_pb = bg_push_bytes.clone();
-        let bg_reconn = Arc::new(AtomicU64::new(0));
-        let bg_rc = bg_reconn.clone();
+        for d in 0..n_dirs {
+            let sc = Ref42Scope {
+                run: run_id_arg.clone(),
+                observer: obs_boots
+                    .get(d)
+                    .cloned()
+                    .unwrap_or_else(|| format!("obs{d}")),
+                peer: peer_boots
+                    .get(d)
+                    .cloned()
+                    .unwrap_or_else(|| format!("peer{d}")),
+                generation: 1,
+                binding: 1,
+                path: d as u16,
+            };
+            let p_until = if d == policy_path_idx {
+                pinned_policy_until_us
+            } else {
+                u64::MAX / 2
+            };
+            ind_guard[d].bind(t_start_us, 1, sc.clone(), p_until);
+            ind_ttl[d].bind(t_start_us, 1, sc, p_until);
+        }
+    }
 
-        let sub_task = tokio::spawn(async move {
+    struct TransRow {
+        decision_id: u64,
+        mono_us: u64,
+        path: usize,
+        policy_mode: &'static str,
+        from_state: &'static str,
+        to_state: &'static str,
+        policy_until_us: u64,
+        ttl_at_us: i128,
+        guard_at_us: i128,
+    }
+    let mut last_state_guard: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
+    let mut last_state_ttl: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
+    let mut decision_seq = 0u64;
+    let mut req_rows: Vec<(u64, u64, u64, u64, usize, bool, &'static str)> = Vec::new();
+    let mut trans_rows: Vec<TransRow> = Vec::new();
+
+    let mut req_seq = 0u64;
+    let mut bytes_rx = 0usize;
+    let mut push_msgs = 0u64;
+    let mut missed_polls = 0u64;
+    let mut snapshot_errors = 0u64;
+    let mut apply_accepted = 0u64;
+    let mut apply_rejected = 0u64;
+
+    // Decoupled background HTTP fetcher (bounded concurrency = 1):
+    // Main loop NEVER blocks on HTTP I/O, so exact-deadline timers & policy expiry run with zero stall!
+    let (fetch_req_tx, mut fetch_req_rx) = tokio::sync::mpsc::channel::<(u64, &'static str)>(4);
+    let (fetch_res_tx, mut fetch_res_rx) =
+        tokio::sync::mpsc::channel::<(u64, &'static str, io::Result<(u64, u64, usize, String)>)>(4);
+    let stop_all = Arc::new(AtomicBool::new(false));
+    let stop_fetch = stop_all.clone();
+    let fetch_task = tokio::spawn(async move {
+        while !stop_fetch.load(Ordering::Relaxed) {
+            tokio::select! {
+                Some((rid, trig)) = fetch_req_rx.recv() => {
+                    let res = fetch_snapshot(target, rid, 600).await;
+                    let _ = fetch_res_tx.send((rid, trig, res)).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    });
+
+    // Optional event-stream subscriber task
+    let (ev_tx, mut ev_rx) = tokio::sync::mpsc::channel::<&'static str>(64);
+    let bg_push_bytes = Arc::new(AtomicU64::new(0));
+    let bg_reconn = Arc::new(AtomicU64::new(0));
+    let bg_ev_drops = Arc::new(AtomicU64::new(0));
+    let sub_task = if mode == "event" {
+        let stop_bg = stop_all.clone();
+        let bg_pb = bg_push_bytes.clone();
+        let bg_rc = bg_reconn.clone();
+        let bg_ed = bg_ev_drops.clone();
+        Some(tokio::spawn(async move {
             let mut first = true;
             while !stop_bg.load(Ordering::Relaxed) {
                 if !first {
@@ -1163,8 +1338,9 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
-                    // Full fresh snapshot on connect/reconnect!
-                    let _ = ev_tx.try_send("resync");
+                    if ev_tx.try_send("resync").is_err() {
+                        bg_ed.fetch_add(1, Ordering::Relaxed);
+                    }
                     let mut reader = BufReader::new(stream);
                     let mut line = String::new();
                     loop {
@@ -1174,8 +1350,8 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                                 Ok(0) | Err(_) => break,
                                 Ok(n) => {
                                     bg_pb.fetch_add(n as u64, Ordering::Relaxed);
-                                    if line.starts_with("data:") {
-                                        let _ = ev_tx.try_send("push");
+                                    if line.starts_with("data:") && ev_tx.try_send("push").is_err() {
+                                        bg_ed.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             },
@@ -1187,80 +1363,217 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        });
+        }))
+    } else {
+        None
+    };
 
-        let mut timer_tick = tokio::time::interval(Duration::from_millis(10));
-        while Instant::now() < end_inst {
-            tokio::select! {
-                Some(reason) = ev_rx.recv() => {
-                    if reason == "push" { push_msgs += 1; }
-                    // Coalesce burst of already-queued pushes into one fresh snapshot fetch (bounded concurrency=1!)
-                    while ev_rx.try_recv().is_ok() {
-                        push_msgs += 1;
+    let mut fetch_in_flight = false;
+    let mut queued_trigger: Option<&'static str> = None;
+    let mut last_ev_drops_seen = 0u64;
+    let mut next_poll = t_start;
+
+    let eval_all = |now_us: u64,
+                    ig: &mut [Ref42Indicator],
+                    it: &mut [Ref42Indicator],
+                    lg: &mut [Ref42State],
+                    lt: &mut [Ref42State],
+                    dseq: &mut u64,
+                    trows: &mut Vec<TransRow>| {
+        for d in 0..n_dirs {
+            let sg = ig[d].read_with_mode(now_us, true);
+            let st = it[d].read_with_mode(now_us, false);
+            if sg != lg[d] {
+                *dseq += 1;
+                trows.push(TransRow {
+                    decision_id: *dseq,
+                    mono_us: now_us,
+                    path: d,
+                    policy_mode: "early_guard",
+                    from_state: lg[d].as_str(),
+                    to_state: sg.as_str(),
+                    policy_until_us: ig[d].policy_until_us(),
+                    ttl_at_us: ig[d].ttl_at_us(),
+                    guard_at_us: ig[d].guard_at_us(),
+                });
+                lg[d] = sg;
+            }
+            if st != lt[d] {
+                *dseq += 1;
+                trows.push(TransRow {
+                    decision_id: *dseq,
+                    mono_us: now_us,
+                    path: d,
+                    policy_mode: "ttl_only",
+                    from_state: lt[d].as_str(),
+                    to_state: st.as_str(),
+                    policy_until_us: it[d].policy_until_us(),
+                    ttl_at_us: it[d].ttl_at_us(),
+                    guard_at_us: it[d].guard_at_us(),
+                });
+                lt[d] = st;
+            }
+        }
+    };
+
+    while Instant::now() < end_inst {
+        // Reload trusted local binding file if present and modified
+        if let Some(ref bf) = bind_file
+            && let Ok(raw) = fs::read(bf)
+            && last_bind_bytes.as_deref() != Some(raw.as_slice())
+        {
+            last_bind_bytes = Some(raw);
+            let now_us = monotonic_now_ns() / 1000;
+            if let Some(entries) = load_trusted_bind_file(bf) {
+                for (ep, sc, p_until) in entries {
+                    let d = sc.path as usize;
+                    if d < n_dirs {
+                        ind_guard[d].bind(now_us, ep, sc.clone(), p_until);
+                        ind_ttl[d].bind(now_us, ep, sc, p_until);
                     }
-                    req_seq += 1;
-                    match fetch_snapshot(target, req_seq, 500).await {
-                        Ok((req_us, recv_us, nbytes, body)) => {
-                            bytes_rx += nbytes;
-                            let ok = if let Some(snaps) = parse_snapshot_response(&body, req_seq) {
-                                apply_snaps(
-                                    snaps,
-                                    req_us,
-                                    recv_us,
-                                    &mut indicators_guard,
-                                    &mut indicators_ttl,
-                                    &mut active_scopes,
-                                );
-                                true
-                            } else {
-                                false
-                            };
-                            req_rows.push((
-                                req_seq,
-                                req_us,
-                                recv_us,
-                                recv_us.saturating_sub(req_us),
-                                nbytes,
-                                ok,
-                                reason,
-                            ));
-                        }
-                        Err(_) => {
-                            snapshot_errors += 1;
-                            let now_us = monotonic_now_ns() / 1000;
-                            req_rows.push((req_seq, now_us, now_us, 0, 0, false, "event_err"));
-                        }
-                    }
-                    let now_us = monotonic_now_ns() / 1000;
-                    eval_all(
-                        now_us,
-                        &mut indicators_guard,
-                        &mut indicators_ttl,
-                        &active_scopes,
-                        &mut last_state_guard,
-                        &mut last_state_ttl,
-                        &mut trans_rows,
-                    );
-                }
-                _ = timer_tick.tick() => {
-                    let now_us = monotonic_now_ns() / 1000;
-                    eval_all(
-                        now_us,
-                        &mut indicators_guard,
-                        &mut indicators_ttl,
-                        &active_scopes,
-                        &mut last_state_guard,
-                        &mut last_state_ttl,
-                        &mut trans_rows,
-                    );
                 }
             }
         }
-        stop_ev.store(true, Ordering::Relaxed);
-        let _ = sub_task.await;
-        bytes_rx += bg_push_bytes.load(Ordering::Relaxed) as usize;
-        push_reconnects = bg_reconn.load(Ordering::Relaxed);
+
+        let now_us = monotonic_now_ns() / 1000;
+        eval_all(
+            now_us,
+            &mut ind_guard,
+            &mut ind_ttl,
+            &mut last_state_guard,
+            &mut last_state_ttl,
+            &mut decision_seq,
+            &mut trans_rows,
+        );
+
+        // Bounded resync if local push channel overflowed while busy
+        let cur_ev_drops = bg_ev_drops.load(Ordering::Relaxed);
+        if cur_ev_drops > last_ev_drops_seen {
+            last_ev_drops_seen = cur_ev_drops;
+            if !fetch_in_flight {
+                req_seq += 1;
+                let r_us = monotonic_now_ns() / 1000;
+                for d in 0..n_dirs {
+                    ind_guard[d].request(r_us, req_seq);
+                    ind_ttl[d].request(r_us, req_seq);
+                }
+                if fetch_req_tx.try_send((req_seq, "drop_resync")).is_ok() {
+                    fetch_in_flight = true;
+                }
+            } else {
+                queued_trigger = Some("drop_resync");
+            }
+        }
+
+        // Compute EXACT next deadline across all indicators so expiry wakes immediately (not 10ms late!)
+        let mut wake_in_us = 10_000u64;
+        for ind in ind_guard.iter().take(n_dirs) {
+            if let Some(dl_us) = ind.next_deadline_us(now_us) {
+                wake_in_us = wake_in_us.min(dl_us.saturating_sub(now_us));
+            }
+        }
+        let mut next_wake =
+            (Instant::now() + Duration::from_micros(wake_in_us.max(200))).min(end_inst);
+        if mode == "poll" {
+            next_wake = next_wake.min(next_poll);
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(next_wake) => {
+                if mode == "poll" && Instant::now() >= next_poll {
+                    let overdue = Instant::now().saturating_duration_since(next_poll).as_millis() as u64;
+                    if overdue >= period_ms {
+                        missed_polls += overdue / period_ms;
+                    }
+                    next_poll += Duration::from_millis(period_ms * (1 + overdue / period_ms));
+                    if !fetch_in_flight {
+                        req_seq += 1;
+                        let r_us = monotonic_now_ns() / 1000;
+                        for d in 0..n_dirs {
+                            ind_guard[d].request(r_us, req_seq);
+                            ind_ttl[d].request(r_us, req_seq);
+                        }
+                        if fetch_req_tx.try_send((req_seq, "poll")).is_ok() {
+                            fetch_in_flight = true;
+                        }
+                    } else {
+                        missed_polls += 1;
+                    }
+                }
+            }
+            Some(trig) = ev_rx.recv(), if mode == "event" => {
+                if trig == "push" { push_msgs += 1; }
+                while ev_rx.try_recv().is_ok() {
+                    push_msgs += 1;
+                }
+                if !fetch_in_flight {
+                    req_seq += 1;
+                    let r_us = monotonic_now_ns() / 1000;
+                    for d in 0..n_dirs {
+                        ind_guard[d].request(r_us, req_seq);
+                        ind_ttl[d].request(r_us, req_seq);
+                    }
+                    if fetch_req_tx.try_send((req_seq, trig)).is_ok() {
+                        fetch_in_flight = true;
+                    }
+                } else {
+                    queued_trigger = Some(trig);
+                }
+            }
+            Some((rid, trig, res)) = fetch_res_rx.recv() => {
+                fetch_in_flight = false;
+                match res {
+                    Ok((req_us, recv_us, nbytes, body)) => {
+                        bytes_rx += nbytes;
+                        let parsed = parse_snapshot_response(&body, rid, n_dirs, recv_us, error_us);
+                        let ok = parsed.is_some();
+                        if let Some(items) = parsed {
+                            for item in items {
+                                let d = usize::from(item.path);
+                                if d >= n_dirs { continue; }
+                                if let Some(q) = item.quality {
+                                    ind_guard[d].quality(recv_us, q.clone());
+                                    ind_ttl[d].quality(recv_us, q);
+                                }
+                                if let Some(sn) = item.snap {
+                                    let acc_g = ind_guard[d].apply(recv_us, rid, sn.clone(), error_us);
+                                    let _ = ind_ttl[d].apply(recv_us, rid, sn, error_us);
+                                    if acc_g { apply_accepted += 1; } else { apply_rejected += 1; }
+                                }
+                            }
+                        } else {
+                            apply_rejected += 1;
+                        }
+                        req_rows.push((rid, req_us, recv_us, recv_us.saturating_sub(req_us), nbytes, ok, trig));
+                    }
+                    Err(_) => {
+                        snapshot_errors += 1;
+                        let now_u = monotonic_now_ns() / 1000;
+                        req_rows.push((rid, now_u, now_u, 0, 0, false, "fetch_err"));
+                    }
+                }
+                if let Some(qt) = queued_trigger.take() {
+                    req_seq += 1;
+                    let r_us = monotonic_now_ns() / 1000;
+                    for d in 0..n_dirs {
+                        ind_guard[d].request(r_us, req_seq);
+                        ind_ttl[d].request(r_us, req_seq);
+                    }
+                    if fetch_req_tx.try_send((req_seq, qt)).is_ok() {
+                        fetch_in_flight = true;
+                    }
+                }
+            }
+        }
     }
+
+    stop_all.store(true, Ordering::Relaxed);
+    let _ = fetch_task.await;
+    if let Some(st) = sub_task {
+        let _ = st.await;
+    }
+    bytes_rx += bg_push_bytes.load(Ordering::Relaxed) as usize;
+    let push_reconnects = bg_reconn.load(Ordering::Relaxed);
 
     let req_csv = format!("{}-requests.csv", out_prefix.display());
     let mut rw = BufWriter::new(File::create(&req_csv)?);
@@ -1272,21 +1585,43 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
 
     let tr_csv = format!("{}-transitions.csv", out_prefix.display());
     let mut tw = BufWriter::new(File::create(&tr_csv)?);
-    writeln!(tw, "mono_us,path,policy_mode,from_state,to_state")?;
-    for (u, d, pm, f, t) in &trans_rows {
-        writeln!(tw, "{u},{d},{pm},{f},{t}")?;
+    writeln!(
+        tw,
+        "decision_id,mono_us,path,policy_mode,from_state,to_state,policy_until_us,ttl_at_us,guard_at_us"
+    )?;
+    for r in &trans_rows {
+        writeln!(
+            tw,
+            "{},{},{},{},{},{},{},{},{}",
+            r.decision_id,
+            r.mono_us,
+            r.path,
+            r.policy_mode,
+            r.from_state,
+            r.to_state,
+            r.policy_until_us,
+            r.ttl_at_us,
+            r.guard_at_us
+        )?;
     }
     tw.flush()?;
 
     let cpu_ms = read_proc_cpu_ms();
     let sum_json = format!(
-        "{{\"mode\":\"{}\",\"requests\":{},\"snapshot_errors\":{},\"bytes_rx\":{},\"push_msgs\":{},\"push_reconnects\":{},\"missed_polls\":{},\"transitions\":{},\"cpu_ms\":{:.3}}}",
+        concat!(
+            "{{\"mode\":\"{}\",\"requests\":{},\"snapshot_errors\":{},\"apply_accepted\":{},",
+            "\"apply_rejected\":{},\"bytes_rx\":{},\"push_msgs\":{},\"push_reconnects\":{},",
+            "\"ev_chan_drops\":{},\"missed_polls\":{},\"transitions\":{},\"cpu_ms\":{:.3}}}"
+        ),
         escape_json(&mode),
         req_rows.len(),
         snapshot_errors,
+        apply_accepted,
+        apply_rejected,
         bytes_rx,
         push_msgs,
         push_reconnects,
+        bg_ev_drops.load(Ordering::Relaxed),
         missed_polls,
         trans_rows.len(),
         cpu_ms,
@@ -1339,6 +1674,14 @@ async fn main() -> io::Result<()> {
                 .arg(Arg::new("period_ms").long("period-ms").default_value("100"))
                 .arg(Arg::new("n_dirs").long("n-dirs").default_value("8"))
                 .arg(Arg::new("error_us").long("error-us").default_value("5000"))
+                .arg(Arg::new("bind_file").long("bind-file"))
+                .arg(Arg::new("run_id").long("run-id").default_value(""))
+                .arg(
+                    Arg::new("observer_boots")
+                        .long("observer-boots")
+                        .default_value(""),
+                )
+                .arg(Arg::new("peer_boots").long("peer-boots").default_value(""))
                 .arg(
                     Arg::new("policy_ttl_ms")
                         .long("policy-ttl-ms")
