@@ -13,7 +13,7 @@
 //!   scope. HTTP fetches run in a separate non-blocking task so a 500ms hung HTTP request NEVER delays
 //!   exact-deadline timer wakeups (`min(policy_until, ttl_at, guard_at, quality_until)`).
 
-use clap::{Arg, Command};
+use clap::{Arg, ArgAction, Command};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -27,8 +27,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use wytunnel::l3::confidence::{
-    INDICATOR_DEADLINE_US, IndicatorKind, PathMonitor, PathScope, ProbeKind, Ref42Indicator,
-    Ref42Kind, Ref42Quality, Ref42Scope, Ref42Snapshot, Ref42State, monotonic_now_ns,
+    INDICATOR_DEADLINE_US, IndicatorKind, PathMonitor, PathScope, ProbeKind, Ref42Components,
+    Ref42Indicator, Ref42Kind, Ref42Quality, Ref42Scope, Ref42Snapshot, Ref42State,
+    monotonic_now_ns,
 };
 
 #[derive(Clone, Debug)]
@@ -42,8 +43,9 @@ struct PlanEntry {
 #[derive(Clone, Debug)]
 struct QualityState {
     rev: u64,
+    origin_scope: Option<Ref42Scope>,
     measurement_id: String,
-    is_measured: bool,
+    source: String,
     started_us: u64,
     finished_us: u64,
     until_us: u64,
@@ -156,17 +158,33 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             Some(d) if d.is_finite() => format!("{d:.3}"),
             _ => "null".to_string(),
         };
-        let q_source = if p.quality.is_measured {
-            "measured"
-        } else {
-            "synthetic"
-        };
+        let (q_run_j, q_obs_j, q_peer_j, q_gen_j, q_path_j, q_bind_j) =
+            match &p.quality.origin_scope {
+                Some(qs) => (
+                    format!("\"{}\"", escape_json(&qs.run)),
+                    format!("\"{}\"", escape_json(&qs.observer)),
+                    format!("\"{}\"", escape_json(&qs.peer)),
+                    qs.generation.to_string(),
+                    qs.path.to_string(),
+                    qs.binding.to_string(),
+                ),
+                None => (
+                    "null".to_string(),
+                    "null".to_string(),
+                    "null".to_string(),
+                    "null".to_string(),
+                    "null".to_string(),
+                    "null".to_string(),
+                ),
+            };
         items.push(format!(
             concat!(
                 "{{\"run\":\"{}\",\"observer_boot\":\"{}\",\"peer_boot\":\"{}\",",
                 "\"generation\":{},\"path\":{},\"binding_revision\":{},",
                 "\"pub\":{},\"seq\":{},\"kind\":\"{}\",\"age_us\":{},",
                 "\"until_next_tx_us\":{},\"q_rev\":{},\"q_id\":\"{}\",\"q_source\":\"{}\",",
+                "\"q_run\":{},\"q_observer_boot\":{},\"q_peer_boot\":{},",
+                "\"q_generation\":{},\"q_path\":{},\"q_binding_revision\":{},",
                 "\"q_started_us\":{},\"q_finished_us\":{},\"q_until_us\":{},",
                 "\"delta_ms\":{},\"paired_complete\":{}}}"
             ),
@@ -183,7 +201,13 @@ fn build_snapshot_json(st: &ObserverState, req_id: u64, now_ns: u64) -> String {
             until_next_json,
             p.quality.rev,
             escape_json(&p.quality.measurement_id),
-            q_source,
+            escape_json(&p.quality.source),
+            q_run_j,
+            q_obs_j,
+            q_peer_j,
+            q_gen_j,
+            q_path_j,
+            q_bind_j,
             p.quality.started_us,
             p.quality.finished_us,
             p.quality.until_us,
@@ -229,6 +253,13 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
         .unwrap()
         .parse()
         .map_err(|_| io::Error::other("bad --listen"))?;
+    let enable_control = matches.get_flag("enable_control");
+    if enable_control && !listen.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--enable-control is restricted strictly to loopback --listen addresses",
+        ));
+    }
     let run_id = matches.get_one::<String>("run_id").unwrap().clone();
     let run_hash: u32 = u32::from_str_radix(matches.get_one::<String>("run_hash").unwrap(), 16)
         .map_err(|_| io::Error::other("bad --run-hash"))?;
@@ -317,8 +348,9 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
             paused: false,
             quality: QualityState {
                 rev: 0,
+                origin_scope: None,
                 measurement_id: String::new(),
-                is_measured: false,
+                source: "unknown".to_string(),
                 started_us: 0,
                 finished_us: 0,
                 until_us: 0,
@@ -456,6 +488,10 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                 }
                             }
                         } else if path.starts_with("/control") {
+                            if !enable_control {
+                                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 16\r\nConnection: close\r\n\r\ncontrol_disabled").await;
+                                return;
+                            }
                             let op = parse_query_str(path, "op").unwrap_or("");
                             let p_idx = parse_query_u64(path, "path").unwrap_or(0) as usize;
                             let now_ns = monotonic_now_ns();
@@ -490,14 +526,39 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                         let delta: Option<f64> = parse_query_str(path, "delta_ms").and_then(|v| v.parse().ok());
                                         let complete = parse_query_str(path, "complete").is_some_and(|v| v == "1" || v == "true");
                                         let mid = parse_query_str(path, "measurement_id").unwrap_or("").to_string();
-                                        let is_measured = parse_query_str(path, "source").is_some_and(|v| v == "measured");
+                                        let src = parse_query_str(path, "source").unwrap_or("unknown").to_string();
                                         let started_us = parse_query_u64(path, "started_us").unwrap_or(0);
                                         let finished_us = parse_query_u64(path, "finished_us").unwrap_or(0);
                                         let until_us = parse_query_u64(path, "until_us").unwrap_or(0);
+                                        // Pass FULL explicit origin scope strictly from the measurer;
+                                        // NEVER backfill missing scope fields from current PathRuntime!
+                                        let origin_scope = match (
+                                            parse_query_str(path, "q_run"),
+                                            parse_query_str(path, "q_obs_boot"),
+                                            parse_query_str(path, "q_peer_boot"),
+                                            parse_query_u64(path, "q_gen"),
+                                            parse_query_u64(path, "q_bind_rev"),
+                                            parse_query_u64(path, "q_path").and_then(|v| u16::try_from(v).ok()),
+                                        ) {
+                                            (Some(r), Some(ob), Some(pb), Some(gn), Some(br), Some(qp))
+                                                if !r.is_empty() && !ob.is_empty() && !pb.is_empty() =>
+                                            {
+                                                Some(Ref42Scope {
+                                                    run: r.to_string(),
+                                                    observer: ob.to_string(),
+                                                    peer: pb.to_string(),
+                                                    generation: gn,
+                                                    binding: br,
+                                                    path: qp,
+                                                })
+                                            }
+                                            _ => None,
+                                        };
                                         if let Some(pr) = g.paths.get_mut(p_idx) {
                                             pr.quality.rev += 1;
+                                            pr.quality.origin_scope = origin_scope;
                                             pr.quality.measurement_id = mid;
-                                            pr.quality.is_measured = is_measured;
+                                            pr.quality.source = src;
                                             pr.quality.started_us = started_us;
                                             pr.quality.finished_us = finished_us;
                                             pr.quality.until_us = until_us;
@@ -537,8 +598,9 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                             pr.last_final_ns = None;
                                             // Reset quality across generation/boot changes!
                                             pr.quality.rev += 1;
+                                            pr.quality.origin_scope = None;
                                             pr.quality.measurement_id.clear();
-                                            pr.quality.is_measured = false;
+                                            pr.quality.source = "unknown".to_string();
                                             pr.quality.started_us = 0;
                                             pr.quality.finished_us = 0;
                                             pr.quality.until_us = 0;
@@ -1120,6 +1182,7 @@ struct ParsedPathSnap {
     path: u16,
     snap: Option<Ref42Snapshot>,
     quality: Option<Ref42Quality>,
+    quality_scope_missing: bool,
 }
 
 fn parse_snapshot_response(
@@ -1178,20 +1241,49 @@ fn parse_snapshot_response(
             binding,
             path,
         };
-        let quality = if q_rev > 0 {
-            Some(Ref42Quality {
-                scope: scope.clone(),
-                measurement_id: q_id,
-                is_measured: q_source_is_measured,
-                rev: q_rev,
-                started_us: q_started_us,
-                finished_us: q_finished_us,
-                until_us: q_until_us,
-                complete: paired_complete,
-                delta_ms,
-            })
+        // Build Ref42Quality.scope STRICTLY from explicit q_* origin fields; NEVER copy `scope`!
+        let (quality, quality_scope_missing) = if q_rev > 0 {
+            let q_scope_opt = match (
+                extract_json_str(obj, "q_run"),
+                extract_json_str(obj, "q_observer_boot"),
+                extract_json_str(obj, "q_peer_boot"),
+                extract_json_token(obj, "q_generation").and_then(|v| v.parse::<u64>().ok()),
+                extract_json_token(obj, "q_binding_revision").and_then(|v| v.parse::<u64>().ok()),
+                extract_json_token(obj, "q_path").and_then(|v| v.parse::<u16>().ok()),
+            ) {
+                (Some(qr), Some(qob), Some(qpb), Some(qg), Some(qb), Some(qp))
+                    if !qr.is_empty() && !qob.is_empty() && !qpb.is_empty() =>
+                {
+                    Some(Ref42Scope {
+                        run: qr.to_string(),
+                        observer: qob.to_string(),
+                        peer: qpb.to_string(),
+                        generation: qg,
+                        binding: qb,
+                        path: qp,
+                    })
+                }
+                _ => None,
+            };
+            match q_scope_opt {
+                Some(q_scope) => (
+                    Some(Ref42Quality {
+                        scope: q_scope,
+                        measurement_id: q_id,
+                        is_measured: q_source_is_measured,
+                        rev: q_rev,
+                        started_us: q_started_us,
+                        finished_us: q_finished_us,
+                        until_us: q_until_us,
+                        complete: paired_complete,
+                        delta_ms,
+                    }),
+                    false,
+                ),
+                None => (None, true),
+            }
         } else {
-            None
+            (None, false)
         };
         let seq_tok = extract_json_token(obj, "seq")?;
         let age_tok = extract_json_token(obj, "age_us")?;
@@ -1224,6 +1316,7 @@ fn parse_snapshot_response(
             path,
             snap,
             quality,
+            quality_scope_missing,
         });
     }
     if seen_paths.len() != expected_n_dirs {
@@ -1422,6 +1515,9 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         policy_mode: &'static str,
         from_state: &'static str,
         to_state: &'static str,
+        policy_ok: bool,
+        avail_ok: bool,
+        quality_ok: bool,
         policy_until_us: u64,
         quality_until_us: u64,
         ttl_at_us: i128,
@@ -1438,8 +1534,14 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         trigger: &'static str,
         reject_reason: String,
     }
-    let mut last_state_guard: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
-    let mut last_state_ttl: Vec<Ref42State> = vec![Ref42State::Unknown; n_dirs];
+    let init_comp = Ref42Components {
+        overall: Ref42State::Unknown,
+        policy_ok: false,
+        avail_ok: false,
+        quality_ok: false,
+    };
+    let mut last_comp_guard: Vec<Ref42Components> = vec![init_comp; n_dirs];
+    let mut last_comp_ttl: Vec<Ref42Components> = vec![init_comp; n_dirs];
     let mut decision_seq = 0u64;
     let mut req_rows: Vec<ReqRow> = Vec::new();
     let mut trans_rows: Vec<TransRow> = Vec::new();
@@ -1464,7 +1566,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         while !stop_fetch.load(Ordering::Relaxed) {
             tokio::select! {
                 Some((rid, trig)) = fetch_req_rx.recv() => {
-                    let res = fetch_snapshot(target, rid, 600).await;
+                    let res = fetch_snapshot(target, rid, 1000).await;
                     let _ = fetch_res_tx.send((rid, trig, res)).await;
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -1552,44 +1654,50 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let eval_all = |now_us: u64,
                     ig: &mut [Ref42Indicator],
                     it: &mut [Ref42Indicator],
-                    lg: &mut [Ref42State],
-                    lt: &mut [Ref42State],
+                    lg: &mut [Ref42Components],
+                    lt: &mut [Ref42Components],
                     dseq: &mut u64,
                     trows: &mut Vec<TransRow>| {
         for d in 0..n_dirs {
-            let sg = ig[d].read_with_mode(now_us, true);
-            let st = it[d].read_with_mode(now_us, false);
-            if sg != lg[d] {
+            let cg = ig[d].read_components(now_us, true);
+            let ct = it[d].read_components(now_us, false);
+            if cg != lg[d] {
                 *dseq += 1;
                 trows.push(TransRow {
                     decision_id: *dseq,
                     mono_us: now_us,
                     path: d,
                     policy_mode: "early_guard",
-                    from_state: lg[d].as_str(),
-                    to_state: sg.as_str(),
+                    from_state: lg[d].overall.as_str(),
+                    to_state: cg.overall.as_str(),
+                    policy_ok: cg.policy_ok,
+                    avail_ok: cg.avail_ok,
+                    quality_ok: cg.quality_ok,
                     policy_until_us: ig[d].policy_until_us(),
                     quality_until_us: ig[d].quality_until_us(),
                     ttl_at_us: ig[d].ttl_at_us(),
                     guard_at_us: ig[d].guard_at_us(),
                 });
-                lg[d] = sg;
+                lg[d] = cg;
             }
-            if st != lt[d] {
+            if ct != lt[d] {
                 *dseq += 1;
                 trows.push(TransRow {
                     decision_id: *dseq,
                     mono_us: now_us,
                     path: d,
                     policy_mode: "ttl_only",
-                    from_state: lt[d].as_str(),
-                    to_state: st.as_str(),
+                    from_state: lt[d].overall.as_str(),
+                    to_state: ct.overall.as_str(),
+                    policy_ok: ct.policy_ok,
+                    avail_ok: ct.avail_ok,
+                    quality_ok: ct.quality_ok,
                     policy_until_us: it[d].policy_until_us(),
                     quality_until_us: it[d].quality_until_us(),
                     ttl_at_us: it[d].ttl_at_us(),
                     guard_at_us: it[d].guard_at_us(),
                 });
-                lt[d] = st;
+                lt[d] = ct;
             }
         }
     };
@@ -1618,8 +1726,8 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
             now_us,
             &mut ind_guard,
             &mut ind_ttl,
-            &mut last_state_guard,
-            &mut last_state_ttl,
+            &mut last_comp_guard,
+            &mut last_comp_ttl,
             &mut decision_seq,
             &mut trans_rows,
         );
@@ -1715,7 +1823,9 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                                 let d = usize::from(item.path);
                                 if d >= n_dirs { continue; }
                                 // Validate request binding BEFORE applying independent quality update!
-                                if let Some(q) = item.quality
+                                if item.quality_scope_missing {
+                                    *reject_counts.entry("missing_quality_scope").or_insert(0) += 1;
+                                } else if let Some(q) = item.quality
                                     && ind_guard[d].has_pending_request(rid)
                                 {
                                     if let Err(qr) = ind_guard[d].quality_checked(apply_us, q.clone()) {
@@ -1820,18 +1930,21 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let mut tw = BufWriter::new(File::create(&tr_csv)?);
     writeln!(
         tw,
-        "decision_id,mono_us,path,policy_mode,from_state,to_state,policy_until_us,quality_until_us,ttl_at_us,guard_at_us"
+        "decision_id,mono_us,path,policy_mode,from_state,to_state,policy_ok,avail_ok,quality_ok,policy_until_us,quality_until_us,ttl_at_us,guard_at_us"
     )?;
     for r in &trans_rows {
         writeln!(
             tw,
-            "{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{}",
             r.decision_id,
             r.mono_us,
             r.path,
             r.policy_mode,
             r.from_state,
             r.to_state,
+            u8::from(r.policy_ok),
+            u8::from(r.avail_ok),
+            u8::from(r.quality_ok),
             r.policy_until_us,
             r.quality_until_us,
             r.ttl_at_us,
@@ -1905,7 +2018,15 @@ async fn main() -> io::Result<()> {
                         .default_value("1000"),
                 )
                 .arg(Arg::new("half_export_seq").long("half-export-seq"))
-                .arg(Arg::new("half_export_path").long("half-export-path")),
+                .arg(Arg::new("half_export_path").long("half-export-path"))
+                .arg(
+                    Arg::new("enable_control")
+                        .long("enable-control")
+                        .action(ArgAction::SetTrue)
+                        .help(
+                            "Enable local-only diagnostic /control endpoint (disabled by default)",
+                        ),
+                ),
         )
         .subcommand(
             Command::new("consume")
@@ -1969,15 +2090,34 @@ mod tests {
         let oor_csv = b"1,2,r1,ob2,pb2,1,1,999999\n";
         assert!(parse_trusted_bind_bytes(oor_csv, 2).is_none());
 
-        // Snapshot provenance preserves exact q_started_us, q_finished_us, q_until_us without shifting!
-        let body = r#"{"req_id":7,"created_mono_ns":5000000,"paths":[{"run":"r1","observer_boot":"ob0","peer_boot":"pb0","generation":1,"path":0,"binding_revision":1,"pub":1,"seq":0,"kind":"REPLIED","age_us":40000,"until_next_tx_us":2400000,"q_rev":1,"q_id":"m43","q_source":"measured","q_started_us":1000,"q_finished_us":2000,"q_until_us":888888,"delta_ms":0.450,"paired_complete":true}]}"#;
+        // Snapshot provenance preserves EXPLICIT q_* origin scope independently of path scope!
+        let body = r#"{"req_id":7,"created_mono_ns":5000000,"paths":[{"run":"r1","observer_boot":"ob0","peer_boot":"pb0","generation":1,"path":0,"binding_revision":1,"pub":1,"seq":0,"kind":"REPLIED","age_us":40000,"until_next_tx_us":2400000,"q_rev":1,"q_id":"m43","q_source":"measured","q_run":"r1","q_observer_boot":"ob0","q_peer_boot":"pb0","q_generation":1,"q_path":0,"q_binding_revision":1,"q_started_us":1000,"q_finished_us":2000,"q_until_us":888888,"delta_ms":0.450,"paired_complete":true}]}"#;
         let items = parse_snapshot_response(body, 7, 1).unwrap();
         let q = items[0].quality.as_ref().unwrap();
+        assert!(!items[0].quality_scope_missing);
         assert_eq!(q.measurement_id, "m43");
         assert!(q.is_measured);
+        assert_eq!(q.scope.generation, 1);
+        assert_eq!(q.scope.path, 0);
         assert_eq!(q.started_us, 1000);
         assert_eq!(q.finished_us, 2000);
         assert_eq!(q.until_us, 888_888);
         assert!(parse_snapshot_response(body, 8, 1).is_none()); // req_id mismatch!
+
+        // Missing q_* origin scope fields -> quality_scope_missing=true (NEVER backfilled from path!)
+        let body_no_qscope = r#"{"req_id":7,"created_mono_ns":5000000,"paths":[{"run":"r1","observer_boot":"ob0","peer_boot":"pb0","generation":1,"path":0,"binding_revision":1,"pub":1,"seq":0,"kind":"REPLIED","age_us":40000,"until_next_tx_us":2400000,"q_rev":1,"q_id":"m44","q_source":"measured","q_run":null,"q_observer_boot":null,"q_peer_boot":null,"q_generation":null,"q_path":null,"q_binding_revision":null,"q_started_us":1000,"q_finished_us":2000,"q_until_us":888888,"delta_ms":0.450,"paired_complete":true}]}"#;
+        let items_missing = parse_snapshot_response(body_no_qscope, 7, 1).unwrap();
+        assert!(items_missing[0].quality.is_none());
+        assert!(items_missing[0].quality_scope_missing);
+
+        // Mismatched q_generation (2 vs path generation 1) preserved verbatim so indicator rejects it!
+        let body_mismatch = body.replace("\"q_generation\":1", "\"q_generation\":2");
+        let items_mis = parse_snapshot_response(&body_mismatch, 7, 1).unwrap();
+        assert_eq!(items_mis[0].quality.as_ref().unwrap().scope.generation, 2);
+
+        // Unknown q_source -> is_measured = false!
+        let body_unk = body.replace("\"q_source\":\"measured\"", "\"q_source\":\"unknown_src\"");
+        let items_unk = parse_snapshot_response(&body_unk, 7, 1).unwrap();
+        assert!(!items_unk[0].quality.as_ref().unwrap().is_measured);
     }
 }

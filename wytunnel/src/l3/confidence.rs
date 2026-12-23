@@ -960,6 +960,17 @@ impl Ref42State {
     }
 }
 
+/// Separated condition components for one path evaluation (`NEXT.md` Section D).
+/// Technical availability (`avail_ok`), quality (`quality_ok`), and policy (`policy_ok`) are
+/// tracked independently so `OVER_TARGET` never masks technical availability transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ref42Components {
+    pub overall: Ref42State,
+    pub policy_ok: bool,
+    pub avail_ok: bool,
+    pub quality_ok: bool,
+}
+
 /// Time-bounded indicator matching `reference42.py` in a single local monotonic clock domain.
 #[derive(Clone, Debug)]
 pub struct Ref42Indicator {
@@ -972,7 +983,9 @@ pub struct Ref42Indicator {
     pending: std::collections::HashMap<u64, (u64, i128)>,
     sample: Option<Ref42Snapshot>,
     q: Option<Ref42Quality>,
-    seen_q_ids: std::collections::HashSet<String>,
+    /// Maps seen `measurement_id -> until_us` so replay is blocked throughout the record's full
+    /// validity lifetime while expired entries (`until_us <= t`) are pruned to bound memory.
+    seen_q_ids: std::collections::HashMap<String, u64>,
     qrev: i128,
     pub_high: i128,
     seq_high: i128,
@@ -998,7 +1011,7 @@ impl Ref42Indicator {
             pending: std::collections::HashMap::new(),
             sample: None,
             q: None,
-            seen_q_ids: std::collections::HashSet::new(),
+            seen_q_ids: std::collections::HashMap::new(),
             qrev: -1,
             pub_high: -1,
             seq_high: -1,
@@ -1061,9 +1074,17 @@ impl Ref42Indicator {
         if i128::from(q.rev) <= self.qrev {
             return Err("stale_q_rev");
         }
-        if !q.measurement_id.is_empty() && self.seen_q_ids.contains(&q.measurement_id) {
+        if !q.measurement_id.is_empty()
+            && self
+                .seen_q_ids
+                .get(&q.measurement_id)
+                .is_some_and(|&prev_until| t < prev_until)
+        {
             return Err("duplicate_measurement_id");
         }
+        // Prune expired IDs (`until_us <= t`) so memory stays bounded while every active record
+        // remains protected against replay for its entire validity lifetime!
+        self.seen_q_ids.retain(|_, &mut u| u > t);
         self.qrev = i128::from(q.rev);
         let valid = q.complete
             && q.is_measured
@@ -1074,7 +1095,7 @@ impl Ref42Indicator {
             && t < q.until_us
             && q.delta_ms.is_some_and(f64::is_finite);
         if valid {
-            self.seen_q_ids.insert(q.measurement_id.clone());
+            self.seen_q_ids.insert(q.measurement_id.clone(), q.until_us);
             self.q = Some(q);
             Ok(())
         } else {
@@ -1085,6 +1106,11 @@ impl Ref42Indicator {
                 "invalid_quality_provenance"
             })
         }
+    }
+
+    /// Number of currently tracked unexpired quality measurement IDs (bounded memory check).
+    pub fn seen_quality_ids_len(&self) -> usize {
+        self.seen_q_ids.len()
     }
 
     pub fn request(&mut self, t: u64, rid: u64) -> bool {
@@ -1164,6 +1190,39 @@ impl Ref42Indicator {
 
     pub fn read(&mut self, t: u64) -> Ref42State {
         self.read_with_mode(t, true)
+    }
+
+    /// Evaluates overall state AND the three independent conditions (`policy_ok`, `avail_ok`,
+    /// `quality_ok`) at monotonic timestamp `t`.
+    pub fn read_components(&mut self, t: u64, use_early_guard: bool) -> Ref42Components {
+        let overall = self.read_with_mode(t, use_early_guard);
+        if self.scope.is_none() {
+            return Ref42Components {
+                overall,
+                policy_ok: false,
+                avail_ok: false,
+                quality_ok: false,
+            };
+        }
+        let now = i128::from(t);
+        let policy_ok = t < self.policy_until;
+        let avail_ok = self.sample.as_ref().is_some_and(|s| {
+            s.kind == Ref42Kind::Ok
+                && now < self.ttl_us
+                && (!use_early_guard || now < self.guard_us)
+        });
+        let quality_ok = self.q.as_ref().is_some_and(|q| {
+            t < q.until_us
+                && q.complete
+                && q.is_measured
+                && q.delta_ms.is_some_and(|d| d.is_finite() && d <= 2.0)
+        });
+        Ref42Components {
+            overall,
+            policy_ok,
+            avail_ok,
+            quality_ok,
+        }
     }
 
     pub fn read_with_mode(&mut self, t: u64, use_early_guard: bool) -> Ref42State {
@@ -2075,5 +2134,237 @@ mod tests {
         logger.flush();
         assert_eq!(logger.counts(), (2, 1, 0, 0));
         let _ = std::fs::remove_file(&tmp_p);
+    }
+
+    #[test]
+    fn lab44_a3_quality_origin_scope_bounded_replay_and_separated_components() {
+        let sc = Ref42Scope {
+            run: "r44".into(),
+            observer: "obs0".into(),
+            peer: "peer0".into(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let mut ind = Ref42Indicator::new();
+        assert!(ind.bind(1_000, 1, sc.clone(), 50_000_000));
+
+        let mk_q =
+            |scope: Ref42Scope, rev: u64, id: &str, measured: bool, until: u64, delta: f64| {
+                Ref42Quality {
+                    scope,
+                    measurement_id: id.into(),
+                    is_measured: measured,
+                    rev,
+                    started_us: 1_100,
+                    finished_us: 1_500,
+                    until_us: until,
+                    complete: true,
+                    delta_ms: Some(delta),
+                }
+            };
+
+        // 1) Identical valid timestamps, differing ONLY by path / generation / observer / peer / binding -> ALL rejected!
+        for (label, bad_scope) in [
+            (
+                "path",
+                Ref42Scope {
+                    path: 1,
+                    ..sc.clone()
+                },
+            ),
+            (
+                "gen",
+                Ref42Scope {
+                    generation: 2,
+                    ..sc.clone()
+                },
+            ),
+            (
+                "obs",
+                Ref42Scope {
+                    observer: "obsX".into(),
+                    ..sc.clone()
+                },
+            ),
+            (
+                "peer",
+                Ref42Scope {
+                    peer: "peerX".into(),
+                    ..sc.clone()
+                },
+            ),
+            (
+                "bind",
+                Ref42Scope {
+                    binding: 9,
+                    ..sc.clone()
+                },
+            ),
+        ] {
+            assert_eq!(
+                ind.quality_checked(2_000, mk_q(bad_scope, 1, "m-bad", true, 5_000_000, 0.5)),
+                Err("scope_mismatch"),
+                "mismatch on {label} must fail"
+            );
+        }
+
+        // 2) Synthetic quality -> rejected!
+        assert_eq!(
+            ind.quality_checked(2_100, mk_q(sc.clone(), 1, "m-syn", false, 5_000_000, 0.5)),
+            Err("synthetic_quality_not_admitted")
+        );
+
+        // 3) Valid measured quality accepted -> duplicate ID during lifetime REJECTED and NEVER extends until_us!
+        assert!(
+            ind.quality_checked(2_200, mk_q(sc.clone(), 2, "m-real-1", true, 10_000, 0.4))
+                .is_ok()
+        );
+        assert_eq!(ind.quality_until_us(), 10_000);
+        assert_eq!(
+            ind.quality_checked(5_000, mk_q(sc.clone(), 3, "m-real-1", true, 99_000, 0.4)),
+            Err("duplicate_measurement_id")
+        );
+        assert_eq!(ind.quality_until_us(), 10_000);
+
+        // 4) Quality expires at t == 10_000 -> INCOMPLETE; fresh paired measurement with new ID recovers!
+        assert!(ind.request(6_000, 1));
+        assert!(ind.apply(
+            6_500,
+            1,
+            Ref42Snapshot {
+                scope: sc.clone(),
+                req: 1,
+                pub_id: 1,
+                seq: 1,
+                age_us: 1_000,
+                until_next_us: Some(2_400_000),
+                kind: Ref42Kind::Ok,
+            },
+            0
+        ));
+        assert_eq!(ind.read(9_999), Ref42State::WithinTarget);
+        assert_eq!(ind.read(10_000), Ref42State::Incomplete);
+        assert!(
+            ind.quality_checked(
+                10_500,
+                Ref42Quality {
+                    scope: sc.clone(),
+                    measurement_id: "m-real-2".into(),
+                    is_measured: true,
+                    rev: 4,
+                    started_us: 10_100,
+                    finished_us: 10_400,
+                    until_us: 20_000_000,
+                    complete: true,
+                    delta_ms: Some(3.5), // OVER_TARGET!
+                }
+            )
+            .is_ok()
+        );
+
+        // 5) Separated components: while quality is OVER_TARGET (quality_ok=false),
+        //    avail_ok STILL tracks technical availability independently!
+        let c1 = ind.read_components(11_000, true);
+        assert_eq!(c1.overall, Ref42State::OverTarget);
+        assert!(c1.policy_ok);
+        assert!(c1.avail_ok);
+        assert!(!c1.quality_ok);
+
+        // Probe timeout flips avail_ok=false even while overall is NoReply / quality was OverTarget!
+        assert!(ind.request(12_000, 2));
+        assert!(ind.apply(
+            12_500,
+            2,
+            Ref42Snapshot {
+                scope: sc.clone(),
+                req: 2,
+                pub_id: 2,
+                seq: 2,
+                age_us: 260_000,
+                until_next_us: Some(2_400_000),
+                kind: Ref42Kind::Timeout,
+            },
+            0
+        ));
+        let c2 = ind.read_components(13_000, true);
+        assert_eq!(c2.overall, Ref42State::NoReply);
+        assert!(c2.policy_ok);
+        assert!(!c2.avail_ok);
+        assert!(!c2.quality_ok);
+
+        // 6) Bounded memory check across 2,000 sequential expiring quality measurements!
+        let mut t = 20_000u64;
+        for i in 0..2000u64 {
+            let q = Ref42Quality {
+                scope: sc.clone(),
+                measurement_id: format!("m-seq-{i}"),
+                is_measured: true,
+                rev: 10 + i,
+                started_us: t - 200,
+                finished_us: t - 50,
+                until_us: t + 500,
+                complete: true,
+                delta_ms: Some(0.5),
+            };
+            assert!(ind.quality_checked(t, q).is_ok());
+            t += 1_000;
+        }
+        assert!(
+            ind.seen_quality_ids_len() <= 2,
+            "seen_q_ids must remain bounded, got {}",
+            ind.seen_quality_ids_len()
+        );
+        // Active last ID is STILL blocked from replay before its until_us!
+        let last_until = t - 1_000 + 500;
+        assert_eq!(
+            ind.quality_checked(
+                last_until - 10,
+                Ref42Quality {
+                    scope: sc.clone(),
+                    measurement_id: "m-seq-1999".into(),
+                    is_measured: true,
+                    rev: 9999,
+                    started_us: last_until - 200,
+                    finished_us: last_until - 50,
+                    until_us: last_until + 9_000,
+                    complete: true,
+                    delta_ms: Some(0.5),
+                }
+            ),
+            Err("duplicate_measurement_id")
+        );
+
+        // 7) Old quality record after restart (new bind epoch & generation) -> rejected!
+        let sc2 = Ref42Scope {
+            generation: 2,
+            peer: "peer0_restarted".into(),
+            ..sc
+        };
+        assert!(ind.bind(t + 10_000, 2, sc2, 90_000_000));
+        assert_eq!(
+            ind.quality_checked(
+                t + 11_000,
+                Ref42Quality {
+                    scope: Ref42Scope {
+                        generation: 1,
+                        peer: "peer0".into(),
+                        run: "r44".into(),
+                        observer: "obs0".into(),
+                        binding: 1,
+                        path: 0,
+                    },
+                    measurement_id: "m-old-gen".into(),
+                    is_measured: true,
+                    rev: 1,
+                    started_us: t + 10_100,
+                    finished_us: t + 10_500,
+                    until_us: t + 50_000,
+                    complete: true,
+                    delta_ms: Some(0.3),
+                }
+            ),
+            Err("scope_mismatch")
+        );
     }
 }
