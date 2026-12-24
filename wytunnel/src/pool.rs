@@ -2088,7 +2088,10 @@ async fn handle_client_mux_frame(
                 });
             }
         }
-        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
+        FrameKind::TransportPing
+        | FrameKind::TransportPong
+        | FrameKind::TransportConfirm
+        | FrameKind::SealedData => {
             if let Some(ref bridge_tx) = state.bridge_rx_tx {
                 let _ = bridge_tx.try_send(frame.to_vec());
             }
@@ -3738,7 +3741,10 @@ async fn handle_server_mux_frame(
                 server_state.metrics.add_rx_packets(1);
             }
         }
-        FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
+        FrameKind::TransportPing
+        | FrameKind::TransportPong
+        | FrameKind::TransportConfirm
+        | FrameKind::SealedData => {
             if let Some(ref bridge_tx) = server_state.bridge_rx_tx {
                 let _ = server_state.bind_stream(stream, None);
                 let _ = bridge_tx.try_send(frame.to_vec());

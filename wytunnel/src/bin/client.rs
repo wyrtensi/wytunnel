@@ -24,6 +24,20 @@ use wytunnel::utils::{assign_address, new_udp_listener, raise_fd_limit, shutdown
 use wytunnel_faketcp::tun::Tun;
 use wytunnel_faketcp::{Merge, Stack};
 
+fn validate_distinct_tun_names(tun_name: &str, l3_tun: Option<&str>) -> io::Result<()> {
+    if let Some(l3_name) = l3_tun {
+        let t = tun_name.trim();
+        let l = l3_name.trim();
+        if !t.is_empty() && t == l {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--tun and --l3-tun must not resolve to the same interface name ('{l}')"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     pretty_env_logger::init();
@@ -162,11 +176,28 @@ async fn main() -> io::Result<()> {
                 .collect()
         });
     let pool_size_arg = usize::from(*matches.get_one::<u16>("pool_size").unwrap_or(&0));
-    let transport_cfg = TransportConfig::from_matches(&matches, pool_size_arg)?;
+    let l3_enabled = matches.contains_id("l3_tun");
+    let tun_name = matches.get_one::<String>("tun").unwrap();
+    validate_distinct_tun_names(
+        tun_name,
+        matches.get_one::<String>("l3_tun").map(String::as_str),
+    )?;
+    let effective_pool_size = if l3_enabled && pool_size_arg == 0 {
+        1
+    } else {
+        pool_size_arg
+    };
+    let transport_cfg = TransportConfig::from_matches(&matches, effective_pool_size)?;
+    if l3_enabled && transport_cfg.psk.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "L3 mode requires --psk or --psk-file",
+        ));
+    }
 
     if transport_cfg.needs_tun() && matches!(connect_mode, ConnectMode::Reverse | ConnectMode::Auto)
     {
-        if pool_size_arg == 0 {
+        if effective_pool_size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "--connect-mode reverse/auto requires --pool-size >= 1",
@@ -225,7 +256,6 @@ async fn main() -> io::Result<()> {
         )
     };
 
-    let tun_name = matches.get_one::<String>("tun").unwrap();
     let handshake_cfg = HandshakeConfig::from_matches(&matches)?;
     if handshake_cfg.spec.mode_name() != "none" || handshake_cfg.filter_handshake {
         info!(
@@ -246,18 +276,29 @@ async fn main() -> io::Result<()> {
     let num_cpus = num_cpus::get();
     info!("{} cores available", num_cpus);
 
-    // Dedicated L3 IP-packet TUN mode (PR 3 pilot: authenticated raw transport only, no FakeTCP TUN).
+    // Dedicated L3 IP-packet TUN mode: always routes through the authenticated coordinator
+    // (never the legacy unencrypted v0.3 pure-FakeTCP path).
     if let Some(l3_cfg) = l3_cfg {
         let peer_ip = transport_cfg
             .peer_ip
             .or_else(|| remote_addr.map(|a| a.ip()))
+            .or_else(|| {
+                allowed_peers
+                    .as_ref()
+                    .and_then(|set| set.iter().next().copied())
+            })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "L3 mode requires --peer-ip <IP>",
+                    "L3 mode requires --peer-ip <IP> or --remote",
                 )
             })?;
-        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let target_streams = if transport_cfg.symmetric_faketcp() {
+            effective_pool_size.max(1)
+        } else {
+            1
+        };
+        let metrics = Metrics::new("client", "l3", false, None, target_streams);
         if let Some(ref diag_path) = l3_cfg.diag_events_path {
             metrics.set_diag_logger(Arc::new(wytunnel::l3::confidence::DiagEventLogger::open(
                 diag_path,
@@ -289,25 +330,113 @@ async fn main() -> io::Result<()> {
             l3_cfg.rust_pacer,
             metrics.clone(),
         )?;
+        let symmetric_faketcp = transport_cfg.symmetric_faketcp();
         let coord_cfg = CoordinatorConfig {
             tx_candidates: transport_cfg.tx_candidates(),
             rx_candidates: transport_cfg.rx_candidates(),
-            symmetric_faketcp: false,
+            symmetric_faketcp,
             cipher: transport_cfg.cipher,
             psk: transport_cfg.psk.clone().expect("validated PSK"),
             peer_ip,
             bind_ip: transport_cfg.bind_ip,
             raw_fwmark: transport_cfg.raw_fwmark,
-            uni_tcp_dst_port: 0,
-            uni_tcp_listen_port: 0,
+            uni_tcp_dst_port: transport_cfg
+                .uni_tcp_port
+                .or_else(|| remote_addr.map(|a| a.port()))
+                .unwrap_or(4567),
+            uni_tcp_listen_port: transport_cfg.uni_tcp_port.or(listen_port).unwrap_or(4567),
+            udp_port: transport_cfg.udp_port,
             fallback_delay: transport_cfg.fallback_delay,
-            fallback_failback: false,
+            fallback_failback: transport_cfg.fallback_failback,
             fallback_probe_interval: transport_cfg.fallback_probe_interval,
             fec: None,
             client_ttl: Duration::from_secs(300),
-            udp_fwmark: None,
+            udp_fwmark: fwmark,
         };
         let shutdown = CancellationToken::new();
+
+        if symmetric_faketcp {
+            let gso = forward::gso(&matches);
+            let tun = Tun::create(tun_name, num_cpus, gso)?;
+            if tun[0].name() == l3_cfg.tun_name {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "--tun and --l3-tun resolved to the same interface name ('{}')",
+                        l3_cfg.tun_name
+                    ),
+                ));
+            }
+            assign_address(tun[0].name(), tun_local.into(), tun_peer.into());
+            if let (Some(l6), Some(p6)) = (tun_local6, tun_peer6) {
+                assign_address(tun[0].name(), l6.into(), p6.into());
+            }
+            info!("Created FakeTCP TUN device {}", tun[0].name());
+
+            let gro = tun[0].gro();
+            let mut pool_cfg = ClientPoolConfig::from_matches(
+                &matches,
+                None,
+                keepalive,
+                handshake_cfg.spec.clone(),
+                handshake_cfg.filter_handshake,
+                gro,
+            );
+            pool_cfg.pool_size = pool_cfg.pool_size.max(1);
+            let merge = if gro { Merge::Always } else { Merge::Never };
+            let mut stack = Stack::new_with_options(tun, tun_peer, tun_peer6, merge, legacy_seq);
+            if let Some(ref peers) = allowed_peers {
+                stack.set_allowed_peers(Some(peers.clone()));
+            }
+            if let Some(port) = listen_port {
+                stack.listen(port);
+                info!(
+                    "Client listening for reverse FakeTCP connections on port {}",
+                    port
+                );
+            }
+            metrics.set_stack_stats(stack.stats());
+            let initially_paused = transport_cfg.tx_primary != TransportKind::Faketcp;
+            let (bridge, faketcp_handle) = make_symmetric_faketcp_bridge(initially_paused);
+            let mut pool_task = tokio::spawn(pool::run_client_pool_coordinated(
+                stack,
+                remote_addr,
+                pool_cfg,
+                metrics.clone(),
+                bridge,
+                shutdown.clone(),
+            ));
+            let mut coord_task = tokio::spawn(coordinator::run_coordinator(
+                "client-l3",
+                l3_io,
+                Direction::ClientToServer,
+                Direction::ServerToClient,
+                coord_cfg,
+                Some(faketcp_handle),
+                metrics,
+                shutdown.clone(),
+            ));
+            return tokio::select! {
+                res = &mut coord_task => {
+                    shutdown.cancel();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+                    res.unwrap()
+                }
+                res = &mut pool_task => {
+                    shutdown.cancel();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                    res.unwrap()
+                }
+                _ = shutdown_signal() => {
+                    info!("Exiting");
+                    shutdown.cancel();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), coord_task).await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), pool_task).await;
+                    Ok(())
+                }
+            };
+        }
+
         let coord_shutdown = shutdown.clone();
         let mut coord_task = tokio::spawn(coordinator::run_coordinator(
             "client-l3",
@@ -370,6 +499,7 @@ async fn main() -> io::Result<()> {
                 .or_else(|| remote_addr.map(|a| a.port()))
                 .unwrap_or(4567),
             uni_tcp_listen_port: transport_cfg.uni_tcp_port.or(listen_port).unwrap_or(4567),
+            udp_port: transport_cfg.udp_port,
             fallback_delay: transport_cfg.fallback_delay,
             fallback_failback: transport_cfg.fallback_failback,
             fallback_probe_interval: transport_cfg.fallback_probe_interval,
@@ -499,6 +629,7 @@ async fn main() -> io::Result<()> {
             raw_fwmark: transport_cfg.raw_fwmark,
             uni_tcp_dst_port: remote_addr.map_or(4567, |a| a.port()),
             uni_tcp_listen_port: listen_port.unwrap_or(4567),
+            udp_port: transport_cfg.udp_port,
             fallback_delay: transport_cfg.fallback_delay,
             fallback_failback: transport_cfg.fallback_failback,
             fallback_probe_interval: transport_cfg.fallback_probe_interval,
@@ -596,4 +727,18 @@ async fn main() -> io::Result<()> {
         offload.detach();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_identical_tun_and_l3_tun_names() {
+        assert!(validate_distinct_tun_names("tun0", Some("tun0")).is_err());
+        assert!(validate_distinct_tun_names(" tun0 ", Some("tun0")).is_err());
+        assert!(validate_distinct_tun_names("tun0", Some("wl3t")).is_ok());
+        assert!(validate_distinct_tun_names("", Some("wl3t")).is_ok());
+        assert!(validate_distinct_tun_names("tun0", None).is_ok());
+    }
 }

@@ -8,6 +8,7 @@ use crate::transport::codec::{
 use crate::transport::crypto::{DirectionalKeys, PskMaterial, ReplayWindow, SessionKeyMaterial};
 use crate::transport::packet_io::{ClientUdpIo, PacketIo, ServerUdpIo};
 use crate::transport::raw::{RawRxSocket, RawSocketConfig, RawTxSocket};
+use crate::transport::udp_obfs::{UdpObfsConfig, UdpObfsTransport};
 use crate::transport::{CipherMode, Direction, TransportKind};
 use log::{debug, info, trace, warn};
 use rand::RngCore;
@@ -430,6 +431,7 @@ pub struct CoordinatorConfig {
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_dst_port: u16,
     pub uni_tcp_listen_port: u16,
+    pub udp_port: u16,
     pub fallback_delay: Duration,
     pub fallback_failback: bool,
     pub fallback_probe_interval: Duration,
@@ -474,6 +476,7 @@ struct TxEngine {
     tx_seq: AtomicU64,
     probe_id: AtomicU64,
     raw_tx: HashMap<TransportKind, Arc<RawTxSocket>>,
+    udp_tx: Option<Arc<UdpObfsTransport>>,
     faketcp_tx: Option<mpsc::Sender<Vec<u8>>>,
     faketcp_control: Option<Arc<PoolControl>>,
     fec: Option<Arc<Fec>>,
@@ -504,8 +507,32 @@ impl TxEngine {
             rx_keys: rx_dir_keys,
         };
 
+        let needs_udp = cfg.tx_candidates.contains(&TransportKind::Udp)
+            || cfg.rx_candidates.contains(&TransportKind::Udp);
+        let udp_tx = if needs_udp {
+            let udp_cfg = match tx_dir {
+                Direction::ClientToServer => UdpObfsConfig::for_client(
+                    SocketAddr::new(cfg.peer_ip, cfg.udp_port),
+                    cfg.bind_ip,
+                    cfg.raw_fwmark.or(cfg.udp_fwmark),
+                ),
+                Direction::ServerToClient => UdpObfsConfig::for_server(
+                    cfg.udp_port,
+                    cfg.peer_ip,
+                    cfg.bind_ip,
+                    cfg.raw_fwmark.or(cfg.udp_fwmark),
+                ),
+            };
+            Some(Arc::new(UdpObfsTransport::open(udp_cfg)?))
+        } else {
+            None
+        };
+
         let mut raw_tx = HashMap::new();
         for &kind in &cfg.tx_candidates {
+            if kind == TransportKind::Udp {
+                continue;
+            }
             if kind == TransportKind::Faketcp && cfg.symmetric_faketcp {
                 continue;
             }
@@ -529,6 +556,7 @@ impl TxEngine {
                 tx_seq: AtomicU64::new(1),
                 probe_id: AtomicU64::new(1),
                 raw_tx,
+                udp_tx,
                 faketcp_tx,
                 faketcp_control,
                 fec,
@@ -551,29 +579,24 @@ impl TxEngine {
         self.probe_id.fetch_add(1, Ordering::Relaxed) as u32
     }
 
-    fn send_raw_payload(&self, kind: TransportKind, payload: &[u8]) -> bool {
-        let Some(sock) = self.raw_tx.get(&kind) else {
-            return false;
-        };
-        let seq = self.next_data_seq();
-        let Some(sealed) = seal_data_packet(
-            kind,
-            self.cfg.cipher,
-            &self.tx_dir_keys,
-            &self.tx_session,
-            seq,
-            payload,
-        ) else {
-            self.metrics.inc_raw_tx_oversized_drops();
-            return false;
-        };
-        let t0 = Instant::now();
-        let res = sock.send_packet(&sealed);
-        self.metrics
-            .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
+    fn record_tx_send_result(
+        &self,
+        kind: TransportKind,
+        is_control: bool,
+        res: io::Result<usize>,
+        send_us: u64,
+    ) -> bool {
+        self.metrics.record_raw_tx_send_us(send_us);
+        if self.metrics.tx_hist_enabled() {
+            self.metrics.record_tx_send_us(send_us);
+        }
         match res {
             Ok(n) if n > 0 => {
-                self.metrics.record_wire_data_tx(n);
+                if is_control {
+                    self.metrics.record_wire_control_tx(n);
+                } else {
+                    self.metrics.record_wire_data_tx(n);
+                }
                 true
             }
             Ok(_) => {
@@ -587,18 +610,114 @@ impl TxEngine {
                 } else if e.kind() == io::ErrorKind::WouldBlock {
                     self.metrics.inc_raw_tx_would_block();
                 }
-                debug!("Raw TX {:?} send error: {e}", kind);
+                debug!(
+                    "TX {:?} {} send error: {e}",
+                    kind,
+                    if is_control { "control" } else { "data" }
+                );
                 false
             }
         }
     }
 
+    fn send_raw_payload(&self, kind: TransportKind, payload: &[u8]) -> bool {
+        if kind == TransportKind::Udp {
+            let Some(ref udp) = self.udp_tx else {
+                return false;
+            };
+            if !udp.has_peer() {
+                return false;
+            }
+            let seq = self.next_data_seq();
+            let t_prep = self.metrics.tx_hist_enabled().then(Instant::now);
+            let Some(sealed) = seal_data_packet(
+                kind,
+                self.cfg.cipher,
+                &self.tx_dir_keys,
+                &self.tx_session,
+                seq,
+                payload,
+            ) else {
+                self.metrics.inc_raw_tx_oversized_drops();
+                return false;
+            };
+            if let Some(t0) = t_prep {
+                self.metrics
+                    .record_tx_prep_us(t0.elapsed().as_micros() as u64);
+            }
+            let t0 = Instant::now();
+            let res = udp.try_send_packet(&sealed);
+            return self.record_tx_send_result(kind, false, res, t0.elapsed().as_micros() as u64);
+        }
+
+        let Some(sock) = self.raw_tx.get(&kind) else {
+            return false;
+        };
+        let seq = self.next_data_seq();
+        let t_prep = self.metrics.tx_hist_enabled().then(Instant::now);
+        let Some(sealed) = seal_data_packet(
+            kind,
+            self.cfg.cipher,
+            &self.tx_dir_keys,
+            &self.tx_session,
+            seq,
+            payload,
+        ) else {
+            self.metrics.inc_raw_tx_oversized_drops();
+            return false;
+        };
+        if let Some(t0) = t_prep {
+            self.metrics
+                .record_tx_prep_us(t0.elapsed().as_micros() as u64);
+        }
+        let t0 = Instant::now();
+        let res = sock.send_packet(&sealed);
+        self.record_tx_send_result(kind, false, res, t0.elapsed().as_micros() as u64)
+    }
+
     fn send_data_mux_frame(&self, active_tx: TransportKind, mux_frame: &[u8]) -> bool {
         if active_tx == TransportKind::Faketcp && self.cfg.symmetric_faketcp {
-            if let Some(ref tx) = self.faketcp_tx {
-                return tx.try_send(mux_frame.to_vec()).is_ok();
+            let Some(ref tx) = self.faketcp_tx else {
+                return false;
+            };
+            if self.cfg.cipher == CipherMode::ChaCha20Poly1305 {
+                let seq = self.next_data_seq();
+                let t_prep = self.metrics.tx_hist_enabled().then(Instant::now);
+                let Some(sealed) = seal_data_packet(
+                    TransportKind::Faketcp,
+                    self.cfg.cipher,
+                    &self.tx_dir_keys,
+                    &self.tx_session,
+                    seq,
+                    mux_frame,
+                ) else {
+                    self.metrics.inc_raw_tx_oversized_drops();
+                    return false;
+                };
+                if let Some(t0) = t_prep {
+                    self.metrics
+                        .record_tx_prep_us(t0.elapsed().as_micros() as u64);
+                }
+                let session_id = if mux_frame.len() >= 4 {
+                    u32::from_be_bytes([mux_frame[0], mux_frame[1], mux_frame[2], mux_frame[3]])
+                } else {
+                    0
+                };
+                let outer =
+                    mux::encode_with_headroom(0, session_id, FrameKind::SealedData, &sealed);
+                let wire_len = outer.len();
+                let t0 = Instant::now();
+                let ok = tx.try_send(outer).is_ok();
+                if self.metrics.tx_hist_enabled() {
+                    self.metrics
+                        .record_tx_send_us(t0.elapsed().as_micros() as u64);
+                }
+                if ok {
+                    self.metrics.record_wire_data_tx(wire_len);
+                }
+                return ok;
             }
-            return false;
+            return tx.try_send(mux_frame.to_vec()).is_ok();
         }
         if let Some(ref fec) = self.fec {
             let mut buf = vec![0u8; HEADROOM + mux_frame.len()];
@@ -630,7 +749,33 @@ impl TxEngine {
                 .is_some_and(|c| c.healthy_streams() > 0)
                 && let Some(ref tx) = self.faketcp_tx
             {
-                return tx.try_send(frame).is_ok();
+                let wire_len = frame.len();
+                let ok = tx.try_send(frame).is_ok();
+                if ok {
+                    self.metrics.record_wire_control_tx(wire_len);
+                }
+                return ok;
+            }
+            return false;
+        }
+        if kind == TransportKind::Udp {
+            let Some(ref udp) = self.udp_tx else {
+                return false;
+            };
+            if !udp.has_peer() {
+                return false;
+            }
+            if let Some(sealed) =
+                seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
+            {
+                let t0 = Instant::now();
+                let res = udp.try_send_packet(&sealed);
+                return self.record_tx_send_result(
+                    kind,
+                    true,
+                    res,
+                    t0.elapsed().as_micros() as u64,
+                );
             }
             return false;
         }
@@ -641,28 +786,7 @@ impl TxEngine {
         {
             let t0 = Instant::now();
             let res = sock.send_packet(&sealed);
-            self.metrics
-                .record_raw_tx_send_us(t0.elapsed().as_micros() as u64);
-            match res {
-                Ok(n) if n > 0 => {
-                    self.metrics.record_wire_control_tx(n);
-                    return true;
-                }
-                Ok(_) => {
-                    self.metrics.inc_raw_tx_oversized_drops();
-                    return false;
-                }
-                Err(e) => {
-                    self.metrics.inc_raw_tx_send_errors();
-                    if e.raw_os_error() == Some(libc::ENOBUFS) {
-                        self.metrics.inc_raw_tx_enobufs();
-                    } else if e.kind() == io::ErrorKind::WouldBlock {
-                        self.metrics.inc_raw_tx_would_block();
-                    }
-                    debug!("Raw TX {:?} control send error: {e}", kind);
-                    return false;
-                }
-            }
+            return self.record_tx_send_result(kind, true, res, t0.elapsed().as_micros() as u64);
         }
         false
     }
@@ -685,6 +809,7 @@ impl TxEngine {
             challenge,
             echoed_challenge: 0,
             timestamp_us: now_epoch_us(),
+            inbound_grant: None,
         };
         if self.send_control(kind, FrameKind::TransportPing, &ctrl) {
             Some((probe_id, challenge))
@@ -705,12 +830,49 @@ impl TxEngine {
 fn spawn_raw_rx_tasks(
     cfg: &CoordinatorConfig,
     raw_cfg: &RawSocketConfig,
+    udp_transport: Option<Arc<UdpObfsTransport>>,
     metrics: &Arc<Metrics>,
     shutdown: &CancellationToken,
-) -> io::Result<mpsc::Receiver<(TransportKind, Vec<u8>)>> {
+) -> io::Result<mpsc::Receiver<(TransportKind, Vec<u8>, Option<SocketAddr>)>> {
     let (rx_tx, rx_rx) = mpsc::channel(RAW_RX_CHANNEL_CAP);
     for &kind in &cfg.rx_candidates {
         if kind == TransportKind::Faketcp && cfg.symmetric_faketcp {
+            continue;
+        }
+        if kind == TransportKind::Udp {
+            let Some(udp) = udp_transport.clone() else {
+                continue;
+            };
+            let tx = rx_tx.clone();
+            let rx_metrics = metrics.clone();
+            let sd = shutdown.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 2048];
+                loop {
+                    tokio::select! {
+                        res = udp.recv_from(&mut buf) => match res {
+                            Ok((n, src)) if n > 0 => {
+                                match tx.try_send((TransportKind::Udp, buf[..n].to_vec(), Some(src))) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        rx_metrics.inc_raw_rx_queue_drops_full();
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        rx_metrics.inc_raw_rx_queue_drops_closed();
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!("UDP obfs RX recv error: {e}");
+                                time::sleep(Duration::from_millis(50)).await;
+                            }
+                        },
+                        _ = sd.cancelled() => return,
+                    }
+                }
+            });
             continue;
         }
         let mut sock = RawRxSocket::open(kind, raw_cfg)?;
@@ -724,7 +886,7 @@ fn spawn_raw_rx_tasks(
                     res = sock.recv_batch(&mut batch) => match res {
                         Ok(_) => {
                             for pkt in batch.drain(..) {
-                                match tx.try_send((kind, pkt)) {
+                                match tx.try_send((kind, pkt, None)) {
                                     Ok(()) => {}
                                     Err(mpsc::error::TrySendError::Full(_)) => {
                                         rx_metrics.inc_raw_rx_queue_drops_full();
@@ -866,6 +1028,7 @@ impl CoordRuntime {
                     challenge: b_chal,
                     echoed_challenge: ctrl.challenge,
                     timestamp_us: ctrl.timestamp_us,
+                    inbound_grant: self.metrics.local_outbound_grant(),
                 };
                 if self.fc.is_confirmed() {
                     let _ =
@@ -922,6 +1085,9 @@ impl CoordRuntime {
                         self.metrics.record_rtt_us(rtt_us);
                     }
                 }
+                if let Some(grant) = ctrl.inbound_grant {
+                    self.metrics.set_peer_inbound_grant(grant);
+                }
                 if ctrl.challenge != 0 {
                     let confirm = TransportControlPayload {
                         probe_id: ctrl.probe_id,
@@ -931,6 +1097,7 @@ impl CoordRuntime {
                         challenge: 0,
                         echoed_challenge: ctrl.challenge,
                         timestamp_us: ctrl.timestamp_us,
+                        inbound_grant: None,
                     };
                     let _ =
                         self.tx
@@ -966,12 +1133,19 @@ impl CoordRuntime {
         &mut self,
         rx_kind: TransportKind,
         pkt: &[u8],
+        src_addr: Option<SocketAddr>,
         mut on_data: impl FnMut(&[u8]),
     ) {
         if is_control_packet(rx_kind, pkt) {
             if let Some(pt) =
                 open_control_packet(rx_kind, self.tx.cfg.cipher, &self.rx_dir_keys, pkt)
             {
+                if rx_kind == TransportKind::Udp
+                    && let Some(peer) = src_addr
+                    && let Some(ref udp) = self.tx.udp_tx
+                {
+                    udp.update_authenticated_peer(peer);
+                }
                 self.metrics.record_wire_control_rx(pkt.len());
                 self.handle_control_frame(rx_kind, &pt);
             }
@@ -992,6 +1166,12 @@ impl CoordRuntime {
         };
         if !self.rx_handshake.check_data_seq(seq) {
             return;
+        }
+        if rx_kind == TransportKind::Udp
+            && let Some(peer) = src_addr
+            && let Some(ref udp) = self.tx.udp_tx
+        {
+            udp.update_authenticated_peer(peer);
         }
         self.metrics.record_wire_data_rx(pkt.len());
         let now = Instant::now();
@@ -1024,9 +1204,41 @@ impl CoordRuntime {
         };
         match mux_frame.kind {
             FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
+                self.metrics.record_wire_control_rx(frame.len());
                 self.handle_control_frame(TransportKind::Faketcp, frame);
             }
+            FrameKind::SealedData => {
+                let Some(ref peer_session) = self.rx_handshake.peer_session_key else {
+                    trace!(
+                        "Dropping sealed FakeTCP data frame before peer 1-RTT boot handshake completes"
+                    );
+                    return;
+                };
+                let Some((seq, inner)) = open_data_packet(
+                    TransportKind::Faketcp,
+                    self.tx.cfg.cipher,
+                    &self.rx_dir_keys,
+                    peer_session,
+                    mux_frame.payload,
+                ) else {
+                    return;
+                };
+                if !self.rx_handshake.check_data_seq(seq) {
+                    return;
+                }
+                self.metrics.record_wire_data_rx(frame.len());
+                let now = Instant::now();
+                self.active_rx = Some(TransportKind::Faketcp);
+                self.last_rx_at = Some(now);
+                on_data(&inner);
+            }
             FrameKind::Data => {
+                if self.tx.cfg.cipher == CipherMode::ChaCha20Poly1305 {
+                    trace!(
+                        "Rejecting unencrypted FakeTCP Data frame while ChaCha20Poly1305 is active"
+                    );
+                    return;
+                }
                 let now = Instant::now();
                 self.active_rx = Some(TransportKind::Faketcp);
                 self.last_rx_at = Some(now);
@@ -1089,7 +1301,13 @@ pub async fn run_coordinator<P: PacketIo>(
         faketcp_ctrl,
         metrics.clone(),
     )?;
-    let mut raw_rx = spawn_raw_rx_tasks(&cfg, &raw_cfg, &metrics, &shutdown)?;
+    let mut raw_rx = spawn_raw_rx_tasks(
+        &cfg,
+        &raw_cfg,
+        tx_engine.udp_tx.clone(),
+        &metrics,
+        &shutdown,
+    )?;
 
     // Spawn FEC flusher if enabled for raw transports.
     let (fec_parity_tx, mut fec_parity_rx) = mpsc::channel::<Vec<u8>>(1024);
@@ -1150,10 +1368,11 @@ pub async fn run_coordinator<P: PacketIo>(
                     warn!("Local PacketIo error in {role_label} coordinator: {e}");
                 }
             },
-            Some((rx_kind, pkt)) = raw_rx.recv() => {
+            Some((rx_kind, pkt, src_addr)) = raw_rx.recv() => {
+                let t_rx = metrics.tx_hist_enabled().then(Instant::now);
                 let wire_rx_len = pkt.len();
                 let mut to_deliver: Vec<(u32, Vec<u8>)> = Vec::new();
-                rt.process_raw_packet(rx_kind, &pkt, |frame| {
+                rt.process_raw_packet(rx_kind, &pkt, src_addr, |frame| {
                     if let Some(m) = mux::decode(frame)
                         && m.kind == FrameKind::Data
                     {
@@ -1161,6 +1380,7 @@ pub async fn run_coordinator<P: PacketIo>(
                         to_deliver.push((m.session_id, m.payload.to_vec()));
                     }
                 });
+                let delivered_any = !to_deliver.is_empty();
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_deliver {
                     tokio::select! {
@@ -1177,6 +1397,11 @@ pub async fn run_coordinator<P: PacketIo>(
                         }
                     }
                 }
+                if delivered_any
+                    && let Some(t0) = t_rx
+                {
+                    metrics.record_rx_proc_us(t0.elapsed().as_micros() as u64);
+                }
             },
             Some(frame) = async {
                 match faketcp_rx.as_mut() {
@@ -1184,14 +1409,18 @@ pub async fn run_coordinator<P: PacketIo>(
                     None => std::future::pending().await,
                 }
             } => {
+                let t_rx = metrics.tx_hist_enabled().then(Instant::now);
+                let wire_rx_len = frame.len();
                 let mut to_deliver: Vec<(u32, Vec<u8>)> = Vec::new();
                 rt.process_faketcp_bridge_frame(&frame, |inner| {
                     if let Some(m) = mux::decode(inner)
                         && m.kind == FrameKind::Data
                     {
+                        metrics.log_diag_stage(m.payload, "wire_rx", wire_rx_len);
                         to_deliver.push((m.session_id, m.payload.to_vec()));
                     }
                 });
+                let delivered_any = !to_deliver.is_empty();
                 let now_sec = now_epoch_secs();
                 for (sid, payload) in to_deliver {
                     tokio::select! {
@@ -1207,6 +1436,11 @@ pub async fn run_coordinator<P: PacketIo>(
                             }
                         }
                     }
+                }
+                if delivered_any
+                    && let Some(t0) = t_rx
+                {
+                    metrics.record_rx_proc_us(t0.elapsed().as_micros() as u64);
                 }
             },
             Some(parity) = fec_parity_rx.recv() => {
@@ -1426,6 +1660,7 @@ mod tests {
             raw_fwmark: None,
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
+            udp_port: 4500,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -1533,6 +1768,7 @@ mod tests {
             challenge: 1001,
             echoed_challenge: 0,
             timestamp_us: 10,
+            inbound_grant: None,
         };
         let (b_chal1, accepted) = rx.on_peer_ping(&psk, &ping1);
         assert!(!accepted);
@@ -1554,6 +1790,7 @@ mod tests {
             challenge: 9999,
             echoed_challenge: 0,
             timestamp_us: 5,
+            inbound_grant: None,
         };
         let (_b_chal2, accepted_replay) = rx.on_peer_ping(&psk, &replayed);
         assert!(!accepted_replay);
@@ -1789,7 +2026,7 @@ mod tests {
             tx_candidates: vec![TransportKind::Faketcp],
             rx_candidates: vec![TransportKind::Faketcp],
             symmetric_faketcp: true,
-            cipher: CipherMode::ChaCha20Poly1305,
+            cipher: CipherMode::None,
             psk: PskMaterial::from_bytes([0x11; 32]),
             peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             bind_ip: None,
@@ -1797,6 +2034,7 @@ mod tests {
             udp_fwmark: None,
             uni_tcp_dst_port: 443,
             uni_tcp_listen_port: 443,
+            udp_port: 4500,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -1841,5 +2079,273 @@ mod tests {
             .expect("coordinator task panicked");
         assert!(res.is_ok());
         assert!(shutdown_called.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn symmetric_faketcp_seals_data_with_zero_plaintext_and_rejects_tamper_and_replay() {
+        let psk = PskMaterial::from_bytes([0x5c; 32]);
+        let make_cfg = || CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Faketcp],
+            rx_candidates: vec![TransportKind::Faketcp],
+            symmetric_faketcp: true,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: None,
+            raw_fwmark: None,
+            udp_fwmark: None,
+            uni_tcp_dst_port: 443,
+            uni_tcp_listen_port: 443,
+            udp_port: 4500,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+        };
+
+        let (cli_bridge, cli_ft) = make_symmetric_faketcp_bridge(false);
+        let (srv_bridge, srv_ft) = make_symmetric_faketcp_bridge(false);
+        cli_bridge.control.set_healthy_streams(1);
+        srv_bridge.control.set_healthy_streams(1);
+
+        let shutdown = CancellationToken::new();
+        let (cli_io, mut cli_h) = MemoryPacketIo::pair(16);
+        let (srv_io, mut srv_h) = MemoryPacketIo::pair(16);
+        let cli_m = Metrics::new("client", "l3", false, None, 1);
+        let srv_m = Metrics::new("server", "l3", false, None, 1);
+
+        // Wire tap relaying frames between client and server symmetric FakeTCP bridges,
+        // capturing outbound data frames for plaintext/tamper/replay assertions.
+        let captured_tx = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let srv_rx_inject = srv_bridge.rx_tx.clone();
+        let tap_frames = captured_tx.clone();
+        let mut cli_tx_rx = cli_bridge.tx_rx;
+        let mut srv_tx_rx = srv_bridge.tx_rx;
+        let cli_rx_tx = cli_bridge.rx_tx;
+        let srv_rx_tx = srv_bridge.rx_tx;
+        let relay_sd = shutdown.clone();
+        let relay_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(f) = cli_tx_rx.recv() => {
+                        if let Some(m) = mux::decode(&f)
+                            && matches!(m.kind, FrameKind::Data | FrameKind::SealedData)
+                        {
+                            tap_frames.lock().await.push(f.clone());
+                        }
+                        let _ = srv_rx_tx.send(f).await;
+                    }
+                    Some(f) = srv_tx_rx.recv() => {
+                        let _ = cli_rx_tx.send(f).await;
+                    }
+                    _ = relay_sd.cancelled() => return,
+                }
+            }
+        });
+
+        let srv_task = tokio::spawn(run_coordinator(
+            "server-l3",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            make_cfg(),
+            Some(srv_ft),
+            srv_m.clone(),
+            shutdown.clone(),
+        ));
+        let cli_task = tokio::spawn(run_coordinator(
+            "client-l3",
+            cli_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            make_cfg(),
+            Some(cli_ft),
+            cli_m.clone(),
+            shutdown.clone(),
+        ));
+
+        // Wait for 1-RTT boot handshake to converge over the symmetric FakeTCP bridge.
+        time::timeout(Duration::from_secs(5), async {
+            while srv_m.to_json().contains("\"activeRxTransport\":\"none\"")
+                || cli_m.to_json().contains("\"activeRxTransport\":\"none\"")
+            {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+            // Give TransportConfirm a brief window to install peer_session_key on both sides.
+            time::sleep(Duration::from_millis(100)).await;
+        })
+        .await
+        .expect("symmetric FakeTCP boot handshake timed out");
+
+        // Build a distinctive inner IPv4 payload and send it client -> server.
+        let secret_marker = b"TOP-SECRET-INNER-IPV4-L3-PAYLOAD-9876543210";
+        let mut inner_pkt = vec![
+            0x45, 0x00, 0x00, 64, 0, 1, 0x40, 0, 64, 17, 0, 0, 10, 240, 0, 1, 10, 240, 0, 2,
+        ];
+        inner_pkt.extend_from_slice(secret_marker);
+
+        cli_h.push_outbound(77, inner_pkt.clone()).await.unwrap();
+        let delivered = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .expect("server did not receive sealed FakeTCP packet")
+            .expect("server channel open");
+        assert_eq!(delivered.session_id, 77);
+        assert_eq!(delivered.payload, inner_pkt);
+
+        // Inspect captured wire frame: MUST be FrameKind::SealedData with ZERO plaintext marker bytes.
+        let captured = captured_tx.lock().await.clone();
+        assert_eq!(captured.len(), 1, "expected 1 wire data frame");
+        let wire_frame = &captured[0];
+        let wire_mux = mux::decode(wire_frame).expect("valid outer mux frame");
+        assert_eq!(wire_mux.kind, FrameKind::SealedData);
+        assert_eq!(wire_mux.session_id, 77);
+        assert!(
+            !wire_frame
+                .windows(secret_marker.len())
+                .any(|w| w == secret_marker),
+            "plaintext inner IP marker leaked onto symmetric FakeTCP wire"
+        );
+        assert!(
+            !wire_frame.windows(8).any(|w| w == &inner_pkt[12..20]),
+            "plaintext inner IPv4 addresses leaked onto symmetric FakeTCP wire"
+        );
+
+        // 1. Tampered SealedData frame MUST be rejected.
+        let mut tampered = wire_frame.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        srv_rx_inject.send(tampered).await.unwrap();
+
+        // 2. Exact replay of the captured SealedData frame MUST be rejected by anti-replay window.
+        srv_rx_inject.send(wire_frame.clone()).await.unwrap();
+
+        // 3. Cleartext FrameKind::Data downgrade frame MUST be rejected when ChaCha20Poly1305 is active.
+        let downgrade = mux::encode_with_headroom(0, 77, FrameKind::Data, b"cleartext-downgrade");
+        srv_rx_inject.send(downgrade).await.unwrap();
+
+        // Send a fresh follow-up packet and confirm ONLY the fresh packet arrives (proving all 3 bad frames were dropped).
+        let followup = b"fresh-authenticated-followup".to_vec();
+        cli_h.push_outbound(77, followup.clone()).await.unwrap();
+        let next_delivered = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .expect("server did not receive follow-up packet")
+            .expect("server channel open");
+        assert_eq!(next_delivered.payload, followup);
+
+        // Verify reverse direction (server -> client) also delivers sealed data cleanly.
+        let srv_reply = b"sealed-server-to-client-reply".to_vec();
+        srv_h.push_outbound(77, srv_reply.clone()).await.unwrap();
+        let cli_delivered = time::timeout(Duration::from_secs(2), cli_h.recv_inbound())
+            .await
+            .expect("client did not receive sealed server reply")
+            .expect("client channel open");
+        assert_eq!(cli_delivered.session_id, 77);
+        assert_eq!(cli_delivered.payload, srv_reply);
+
+        shutdown.cancel();
+        let _ = relay_task.await;
+        srv_task.await.unwrap().unwrap();
+        cli_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn coordinator_udp_obfs_loopback_roundtrip_and_inbound_grant_piggyback() {
+        // Reserve an ephemeral UDP port on localhost, then close probe so server coordinator binds it.
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let psk = PskMaterial::from_bytes([0x6b; 32]);
+        let make_cfg = || CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Udp],
+            rx_candidates: vec![TransportKind::Udp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            udp_port,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+        };
+
+        let shutdown = CancellationToken::new();
+        let (cli_io, mut cli_h) = MemoryPacketIo::pair(16);
+        let (srv_io, mut srv_h) = MemoryPacketIo::pair(16);
+        let cli_m = Metrics::new("client", "l3", false, None, 1);
+        let srv_m = Metrics::new("server", "l3", false, None, 1);
+        cli_m.set_tx_hist_enabled(true);
+        srv_m.set_tx_hist_enabled(true);
+        srv_m.set_local_outbound_grant(Some([0x01, 0x2c, 0x00, 0x40]));
+        cli_m.set_local_outbound_grant(Some([0x00, 0xfa, 0x00, 0x20]));
+
+        let srv_task = tokio::spawn(run_coordinator(
+            "server-udp",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            make_cfg(),
+            None,
+            srv_m.clone(),
+            shutdown.clone(),
+        ));
+        time::sleep(Duration::from_millis(30)).await;
+        let cli_task = tokio::spawn(run_coordinator(
+            "client-udp",
+            cli_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            make_cfg(),
+            None,
+            cli_m.clone(),
+            shutdown.clone(),
+        ));
+
+        time::timeout(Duration::from_secs(5), async {
+            while !cli_m.to_json().contains("\"healthyStreams\":1")
+                || !srv_m.to_json().contains("\"healthyStreams\":1")
+            {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("UDP obfs coordinator handshake timed out");
+
+        assert_eq!(cli_m.peer_inbound_grant(), Some([0x01, 0x2c, 0x00, 0x40]));
+        assert_eq!(srv_m.peer_inbound_grant(), Some([0x00, 0xfa, 0x00, 0x20]));
+
+        cli_h
+            .push_outbound(11, b"client-over-udp-obfs".to_vec())
+            .await
+            .unwrap();
+        let srv_got = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(srv_got.session_id, 11);
+        assert_eq!(srv_got.payload, b"client-over-udp-obfs");
+
+        srv_h
+            .push_outbound(11, b"server-over-udp-obfs".to_vec())
+            .await
+            .unwrap();
+        let cli_got = time::timeout(Duration::from_secs(2), cli_h.recv_inbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cli_got.session_id, 11);
+        assert_eq!(cli_got.payload, b"server-over-udp-obfs");
+
+        shutdown.cancel();
+        srv_task.await.unwrap().unwrap();
+        cli_task.await.unwrap().unwrap();
     }
 }

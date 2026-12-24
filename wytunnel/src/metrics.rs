@@ -25,6 +25,64 @@ use wytunnel_faketcp::StackStats;
 const MAX_METRICS_CONCURRENT_CONNS: usize = 16;
 const METRICS_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 const METRICS_MAX_REQ_BYTES: usize = 4096;
+const GRANT_VALID_BIT: u64 = 1u64 << 63;
+
+pub const US_HIST_BUCKETS: usize = 16;
+
+/// Lock-free log2 microsecond latency histogram for opt-in TX/RX diagnostics (`WYTUNNEL_TX_HIST=1`).
+pub struct UsHist {
+    buckets: [AtomicU64; US_HIST_BUCKETS],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl Default for UsHist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UsHist {
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record(&self, us: u64) {
+        let idx = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros() as usize).min(US_HIST_BUCKETS - 1)
+        };
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub fn to_json(&self) -> String {
+        let count = self.count.load(Ordering::Relaxed);
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let max_us = self.max_us.load(Ordering::Relaxed);
+        let b_str = self
+            .buckets
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"count\":{count},\"sumUs\":{sum_us},\"maxUs\":{max_us},\"buckets\":[{b_str}]}}")
+    }
+}
 
 /// FakeTCP initiation mode for pool transport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -181,6 +239,12 @@ pub struct Metrics {
     l3_tx_ipv4_udp_packets: AtomicU64,
     l3_tx_ipv4_icmp_packets: AtomicU64,
     l3_tx_ipv4_other_packets: AtomicU64,
+    tx_hist_enabled: AtomicBool,
+    tx_prep_hist: UsHist,
+    tx_send_hist: UsHist,
+    rx_proc_hist: UsHist,
+    peer_inbound_grant: AtomicU64,
+    local_outbound_grant: AtomicU64,
     budget_observer: OnceLock<Arc<BudgetObserver>>,
     diag_logger: OnceLock<Arc<DiagEventLogger>>,
     stack: OnceLock<Arc<StackStats>>,
@@ -282,6 +346,14 @@ impl Metrics {
             l3_tx_ipv4_udp_packets: AtomicU64::new(0),
             l3_tx_ipv4_icmp_packets: AtomicU64::new(0),
             l3_tx_ipv4_other_packets: AtomicU64::new(0),
+            tx_hist_enabled: AtomicBool::new(
+                std::env::var("WYTUNNEL_TX_HIST").as_deref() == Ok("1"),
+            ),
+            tx_prep_hist: UsHist::new(),
+            tx_send_hist: UsHist::new(),
+            rx_proc_hist: UsHist::new(),
+            peer_inbound_grant: AtomicU64::new(0),
+            local_outbound_grant: AtomicU64::new(0),
             budget_observer: OnceLock::new(),
             diag_logger: OnceLock::new(),
             stack: OnceLock::new(),
@@ -476,6 +548,62 @@ impl Metrics {
 
     pub fn record_raw_tx_send_us(&self, us: u64) {
         self.raw_tx_send_max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn tx_hist_enabled(&self) -> bool {
+        self.tx_hist_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tx_hist_enabled(&self, enabled: bool) {
+        self.tx_hist_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn record_tx_prep_us(&self, us: u64) {
+        self.tx_prep_hist.record(us);
+    }
+
+    pub fn record_tx_send_us(&self, us: u64) {
+        self.tx_send_hist.record(us);
+    }
+
+    pub fn record_rx_proc_us(&self, us: u64) {
+        self.rx_proc_hist.record(us);
+    }
+
+    /// Stores the latest 4-byte inbound budget grant received from the remote peer via `TransportPong`.
+    pub fn set_peer_inbound_grant(&self, raw: [u8; 4]) {
+        let encoded = GRANT_VALID_BIT | u64::from(u32::from_be_bytes(raw));
+        self.peer_inbound_grant.store(encoded, Ordering::Release);
+    }
+
+    /// Returns the latest 4-byte inbound budget grant received from the remote peer, if any.
+    pub fn peer_inbound_grant(&self) -> Option<[u8; 4]> {
+        let val = self.peer_inbound_grant.load(Ordering::Acquire);
+        if (val & GRANT_VALID_BIT) == 0 {
+            None
+        } else {
+            Some((val as u32).to_be_bytes())
+        }
+    }
+
+    /// Sets (or clears with `None`) the 4-byte local outbound grant piggybacked onto `TransportPong`.
+    pub fn set_local_outbound_grant(&self, raw: Option<[u8; 4]>) {
+        let encoded = match raw {
+            Some(bytes) => GRANT_VALID_BIT | u64::from(u32::from_be_bytes(bytes)),
+            None => 0,
+        };
+        self.local_outbound_grant.store(encoded, Ordering::Release);
+    }
+
+    /// Returns the 4-byte local outbound grant to piggyback onto `TransportPong`, if configured.
+    pub fn local_outbound_grant(&self) -> Option<[u8; 4]> {
+        let val = self.local_outbound_grant.load(Ordering::Acquire);
+        if (val & GRANT_VALID_BIT) == 0 {
+            None
+        } else {
+            Some((val as u32).to_be_bytes())
+        }
     }
 
     pub fn inc_backend_send_errors(&self) {
@@ -844,6 +972,28 @@ impl Metrics {
             .budget_observer
             .get()
             .map_or_else(|| "null".to_string(), |obs| obs.to_json());
+        let tx_hist_json = if self.tx_hist_enabled()
+            || self.tx_prep_hist.count() > 0
+            || self.tx_send_hist.count() > 0
+            || self.rx_proc_hist.count() > 0
+        {
+            format!(
+                "{{\"txPrep\":{},\"txSend\":{},\"rxProc\":{}}}",
+                self.tx_prep_hist.to_json(),
+                self.tx_send_hist.to_json(),
+                self.rx_proc_hist.to_json(),
+            )
+        } else {
+            "null".to_string()
+        };
+        let fmt_grant = |opt: Option<[u8; 4]>| -> String {
+            match opt {
+                Some(b) => format!("\"{:02x}{:02x}{:02x}{:02x}\"", b[0], b[1], b[2], b[3]),
+                None => "null".to_string(),
+            }
+        };
+        let peer_inbound_grant_json = fmt_grant(self.peer_inbound_grant());
+        let local_outbound_grant_json = fmt_grant(self.local_outbound_grant());
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -912,6 +1062,8 @@ impl Metrics {
                 "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
                 "\"l3TxIpv4UdpPackets\":{l3_tx_ipv4_udp_packets},\"l3TxIpv4IcmpPackets\":{l3_tx_ipv4_icmp_packets},\"l3TxIpv4OtherPackets\":{l3_tx_ipv4_other_packets},",
                 "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},\"diagEventsWriteErrors\":{diag_events_write_errors},\"diagEventsFlushErrors\":{diag_events_flush_errors},",
+                "\"txHist\":{tx_hist_json},",
+                "\"peerInboundGrant\":{peer_inbound_grant_json},\"localOutboundGrant\":{local_outbound_grant_json},",
                 "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
@@ -1010,6 +1162,9 @@ impl Metrics {
             diag_events_dropped = diag_events_dropped,
             diag_events_write_errors = diag_events_write_errors,
             diag_events_flush_errors = diag_events_flush_errors,
+            tx_hist_json = tx_hist_json,
+            peer_inbound_grant_json = peer_inbound_grant_json,
+            local_outbound_grant_json = local_outbound_grant_json,
             budget_observer_json = budget_observer_json,
         )
     }
@@ -1324,5 +1479,41 @@ mod tests {
         assert!(json.contains("\"backendRefusedReads\":1"));
         assert!(json.contains("\"backendReaderRestarts\":1"));
         assert!(json.contains("\"backendSessionsDenied\":1"));
+    }
+
+    #[test]
+    fn inbound_grant_atomic_slots_and_tx_hist_json() {
+        let m = Metrics::new("server", "l3", false, None, 1);
+        assert_eq!(m.peer_inbound_grant(), None);
+        assert_eq!(m.local_outbound_grant(), None);
+        let init_json = m.to_json();
+        assert!(init_json.contains("\"peerInboundGrant\":null"));
+        assert!(init_json.contains("\"localOutboundGrant\":null"));
+
+        // Zero bytes [0, 0, 0, 0] must be distinguished from None via valid bit.
+        m.set_peer_inbound_grant([0, 0, 0, 0]);
+        assert_eq!(m.peer_inbound_grant(), Some([0, 0, 0, 0]));
+        m.set_peer_inbound_grant([0x01, 0x2c, 0x00, 0x40]);
+        assert_eq!(m.peer_inbound_grant(), Some([0x01, 0x2c, 0x00, 0x40]));
+
+        m.set_local_outbound_grant(Some([0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(m.local_outbound_grant(), Some([0xde, 0xad, 0xbe, 0xef]));
+
+        m.set_tx_hist_enabled(true);
+        m.record_tx_prep_us(0);
+        m.record_tx_prep_us(12);
+        m.record_tx_send_us(55);
+        m.record_rx_proc_us(8);
+
+        let json = m.to_json();
+        assert!(json.contains("\"peerInboundGrant\":\"012c0040\""));
+        assert!(json.contains("\"localOutboundGrant\":\"deadbeef\""));
+        assert!(json.contains("\"txHist\":{\"txPrep\":{\"count\":2,\"sumUs\":12,\"maxUs\":12"));
+        assert!(json.contains("\"txSend\":{\"count\":1,\"sumUs\":55,\"maxUs\":55"));
+        assert!(json.contains("\"rxProc\":{\"count\":1,\"sumUs\":8,\"maxUs\":8"));
+
+        m.set_local_outbound_grant(None);
+        assert_eq!(m.local_outbound_grant(), None);
+        assert!(m.to_json().contains("\"localOutboundGrant\":null"));
     }
 }
