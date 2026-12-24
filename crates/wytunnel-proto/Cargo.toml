@@ -1,0 +1,10 @@
+[package]
+name = "wytunnel-proto"
+version = "0.5.0"
+edition = "2024"
+authors = ["wyrtensi"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wyrtensi/wytunnel"
+description = "Pure-Rust cross-platform protocol primitives, codecs, and health summaries for WyTunnel"
+
+[dependencies]

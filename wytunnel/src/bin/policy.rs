@@ -448,7 +448,6 @@ fn render_bridge_script(
             "ip rule show pref {bh_pref} | grep -q 'blackhole' || {{ ip rule del pref {bh_pref} 2>/dev/null || true; ip rule add pref {bh_pref} fwmark 0x{tid:x}/0xffff blackhole; }}"
         );
     }
-    println!("if [[ \"${{WT_POLICY_STOP_AFTER:-}}\" == \"prepare\" ]]; then exit 0; fi");
 
     // Build complete atomic nftables ruleset.
     let mut nft = Vec::<String>::new();
@@ -807,11 +806,9 @@ fn render_bridge_script(
     println!("NFT_EOF");
     println!("sed -i \"s/__WT_REM_TTL__/${{REM_TTL}}/g\" \"${{NFT_TMP}}\"");
     println!("nft -c -f \"${{NFT_TMP}}\"");
-    println!("if [[ \"${{WT_POLICY_STOP_AFTER:-}}\" == \"validate\" ]]; then exit 0; fi");
 
     println!("# Stage 3: atomic nftables swap");
     println!("nft -f \"${{NFT_TMP}}\"");
-    println!("if [[ \"${{WT_POLICY_STOP_AFTER:-}}\" == \"commit\" ]]; then exit 0; fi");
 
     // Stage 4: Clean up ONLY obsolete ip rules inside our reserved pref range 2000..3899.
     println!("# Stage 4: remove obsolete reserved ip rules not referenced by current snapshot");

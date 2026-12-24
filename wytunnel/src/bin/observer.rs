@@ -8,7 +8,7 @@
 //! - `PathMonitor::record` result is checked before publishing any positive observation.
 //! - Supports per-path `pause_path` / `resume_path`, `stall_http` (testing consumer timer independence
 //!   during hung HTTP), and `rx_chan_drops` accounting.
-//! - Consumer uses [`Ref42Indicator`] (`reference42.py`): expected scope comes ONLY from a trusted
+//! - Consumer uses [`PathHealthIndicator`]: expected scope comes ONLY from a trusted
 //!   local binding file (`--bind-file`) or explicit CLI bootstrap — snapshots NEVER overwrite expected
 //!   scope. HTTP fetches run in a separate non-blocking task so a 500ms hung HTTP request NEVER delays
 //!   exact-deadline timer wakeups (`min(policy_until, ttl_at, guard_at, quality_until)`).
@@ -27,9 +27,9 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use wytunnel::l3::confidence::{
-    INDICATOR_DEADLINE_US, IndicatorKind, PathMonitor, PathScope, ProbeKind, Ref42Components,
-    Ref42Indicator, Ref42Kind, Ref42Quality, Ref42Scope, Ref42Snapshot, Ref42State,
-    monotonic_now_ns,
+    INDICATOR_DEADLINE_US, IndicatorKind, PathHealthComponents, PathHealthIndicator,
+    PathHealthKind, PathHealthQuality, PathHealthScope, PathHealthSnapshot, PathHealthState,
+    PathMonitor, PathScope, ProbeKind, monotonic_now_ns,
 };
 
 #[derive(Clone, Debug)]
@@ -43,7 +43,7 @@ struct PlanEntry {
 #[derive(Clone, Debug)]
 struct QualityState {
     rev: u64,
-    origin_scope: Option<Ref42Scope>,
+    origin_scope: Option<PathHealthScope>,
     measurement_id: String,
     source: String,
     started_us: u64,
@@ -543,7 +543,7 @@ async fn run_serve(matches: &clap::ArgMatches) -> io::Result<()> {
                                             (Some(r), Some(ob), Some(pb), Some(gn), Some(br), Some(qp))
                                                 if !r.is_empty() && !ob.is_empty() && !pb.is_empty() =>
                                             {
-                                                Some(Ref42Scope {
+                                                Some(PathHealthScope {
                                                     run: r.to_string(),
                                                     observer: ob.to_string(),
                                                     peer: pb.to_string(),
@@ -1180,8 +1180,8 @@ fn extract_json_token<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
 
 struct ParsedPathSnap {
     path: u16,
-    snap: Option<Ref42Snapshot>,
-    quality: Option<Ref42Quality>,
+    snap: Option<PathHealthSnapshot>,
+    quality: Option<PathHealthQuality>,
     quality_scope_missing: bool,
 }
 
@@ -1233,7 +1233,7 @@ fn parse_snapshot_response(
             "null" => None,
             v => Some(v.parse::<f64>().ok()?),
         };
-        let scope = Ref42Scope {
+        let scope = PathHealthScope {
             run,
             observer,
             peer,
@@ -1241,7 +1241,7 @@ fn parse_snapshot_response(
             binding,
             path,
         };
-        // Build Ref42Quality.scope STRICTLY from explicit q_* origin fields; NEVER copy `scope`!
+        // Build PathHealthQuality.scope STRICTLY from explicit q_* origin fields; NEVER copy `scope`!
         let (quality, quality_scope_missing) = if q_rev > 0 {
             let q_scope_opt = match (
                 extract_json_str(obj, "q_run"),
@@ -1254,7 +1254,7 @@ fn parse_snapshot_response(
                 (Some(qr), Some(qob), Some(qpb), Some(qg), Some(qb), Some(qp))
                     if !qr.is_empty() && !qob.is_empty() && !qpb.is_empty() =>
                 {
-                    Some(Ref42Scope {
+                    Some(PathHealthScope {
                         run: qr.to_string(),
                         observer: qob.to_string(),
                         peer: qpb.to_string(),
@@ -1267,7 +1267,7 @@ fn parse_snapshot_response(
             };
             match q_scope_opt {
                 Some(q_scope) => (
-                    Some(Ref42Quality {
+                    Some(PathHealthQuality {
                         scope: q_scope,
                         measurement_id: q_id,
                         is_measured: q_source_is_measured,
@@ -1294,15 +1294,15 @@ fn parse_snapshot_response(
             let age_us: u64 = age_tok.parse().ok()?;
             let kind_s = extract_json_str(obj, "kind")?;
             let kind = match kind_s {
-                "REPLIED" => Ref42Kind::Ok,
-                "NO_REPLY" => Ref42Kind::Timeout,
-                _ => Ref42Kind::Invalid,
+                "REPLIED" => PathHealthKind::Ok,
+                "NO_REPLY" => PathHealthKind::Timeout,
+                _ => PathHealthKind::Invalid,
             };
             let until_next_us = match extract_json_token(obj, "until_next_tx_us")? {
                 "null" => None,
                 v => Some(v.parse::<i64>().ok()?),
             };
-            Some(Ref42Snapshot {
+            Some(PathHealthSnapshot {
                 scope,
                 req: req_id,
                 pub_id,
@@ -1360,7 +1360,7 @@ async fn fetch_snapshot(
 fn parse_trusted_bind_bytes(
     raw: &[u8],
     expected_n_dirs: usize,
-) -> Option<Vec<(u64, Ref42Scope, u64)>> {
+) -> Option<Vec<(u64, PathHealthScope, u64)>> {
     let txt = std::str::from_utf8(raw).ok()?;
     let mut out = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -1383,7 +1383,7 @@ fn parse_trusted_bind_bytes(
         let policy_until_us: u64 = p[7].parse().ok()?;
         out.push((
             epoch,
-            Ref42Scope {
+            PathHealthScope {
                 run: p[2].to_string(),
                 observer: p[3].to_string(),
                 peer: p[4].to_string(),
@@ -1465,8 +1465,10 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     };
 
     // Initialize trusted local scopes (NEVER modified by incoming snapshots!)
-    let mut ind_guard: Vec<Ref42Indicator> = (0..n_dirs).map(|_| Ref42Indicator::new()).collect();
-    let mut ind_ttl: Vec<Ref42Indicator> = (0..n_dirs).map(|_| Ref42Indicator::new()).collect();
+    let mut ind_guard: Vec<PathHealthIndicator> =
+        (0..n_dirs).map(|_| PathHealthIndicator::new()).collect();
+    let mut ind_ttl: Vec<PathHealthIndicator> =
+        (0..n_dirs).map(|_| PathHealthIndicator::new()).collect();
     let mut last_bind_bytes: Option<Vec<u8>> = None;
 
     if let Some(ref bf) = bind_file {
@@ -1484,7 +1486,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         }
     } else {
         for d in 0..n_dirs {
-            let sc = Ref42Scope {
+            let sc = PathHealthScope {
                 run: run_id_arg.clone(),
                 observer: obs_boots
                     .get(d)
@@ -1534,14 +1536,14 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
         trigger: &'static str,
         reject_reason: String,
     }
-    let init_comp = Ref42Components {
-        overall: Ref42State::Unknown,
+    let init_comp = PathHealthComponents {
+        overall: PathHealthState::Unknown,
         policy_ok: false,
         avail_ok: false,
         quality_ok: false,
     };
-    let mut last_comp_guard: Vec<Ref42Components> = vec![init_comp; n_dirs];
-    let mut last_comp_ttl: Vec<Ref42Components> = vec![init_comp; n_dirs];
+    let mut last_comp_guard: Vec<PathHealthComponents> = vec![init_comp; n_dirs];
+    let mut last_comp_ttl: Vec<PathHealthComponents> = vec![init_comp; n_dirs];
     let mut decision_seq = 0u64;
     let mut req_rows: Vec<ReqRow> = Vec::new();
     let mut trans_rows: Vec<TransRow> = Vec::new();
@@ -1652,10 +1654,10 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
     let mut next_poll = t_start;
 
     let eval_all = |now_us: u64,
-                    ig: &mut [Ref42Indicator],
-                    it: &mut [Ref42Indicator],
-                    lg: &mut [Ref42Components],
-                    lt: &mut [Ref42Components],
+                    ig: &mut [PathHealthIndicator],
+                    it: &mut [PathHealthIndicator],
+                    lg: &mut [PathHealthComponents],
+                    lt: &mut [PathHealthComponents],
                     dseq: &mut u64,
                     trows: &mut Vec<TransRow>| {
         for d in 0..n_dirs {
@@ -1810,7 +1812,7 @@ async fn run_consume(matches: &clap::ArgMatches) -> io::Result<()> {
                 fetch_in_flight = false;
                 // Sample monotonic time on the main consumer task so cross-task scheduling
                 // jitter between fetch_task's recv_us and eval_all's now_us NEVER triggers a
-                // false clock-rollback denial inside Ref42Indicator::clock().
+                // false clock-rollback denial inside PathHealthIndicator::clock().
                 let apply_us = monotonic_now_ns() / 1000;
                 match res {
                     Ok((req_us, recv_us, nbytes, body)) => {
