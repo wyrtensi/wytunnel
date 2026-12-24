@@ -14,6 +14,9 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use wytunnel_proto::{
+    AvailabilityStatus, FreshnessStatus, PathStatusSummary, PolicyAuthStatus, QualityStatus,
+};
 
 /// Outcome kind of a finalized synthetic probe attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,24 +629,11 @@ impl DiagEventLogger {
     }
 }
 
-/// Lab 41 dual-horizon read-only indicator (1:1 Rust port of `reference41.py`).
-/// All durations are integer microseconds (`u64` / `i64`); remote clocks never enter this interface.
+/// Shared monotonic probe freshness TTL and reply deadline constants (microseconds).
 pub const INDICATOR_TTL_US: u64 = 3_000_000;
 pub const INDICATOR_DEADLINE_US: u64 = 250_000;
 
-/// Full identity binding for one logical path observation.
-/// Changing any field creates a distinct empty indicator state.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct IndicatorScope {
-    pub run: String,
-    pub observer_boot: String,
-    pub peer_boot: String,
-    pub generation: u64,
-    pub path: u16,
-    pub binding_revision: u64,
-}
-
-/// Finalized observation kind inside [`IndicatorSnapshot`].
+/// Finalized observation kind reported by the synthetic probe observer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndicatorKind {
     Replied,
@@ -679,232 +669,15 @@ impl IndicatorKind {
     }
 }
 
-/// Request-bound observation snapshot produced by a source and validated by a local adapter.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IndicatorSnapshot {
-    pub scope: IndicatorScope,
-    pub pub_id: u64,
-    pub seq: u64,
-    pub kind: IndicatorKind,
-    /// Upper bound on age since TX at snapshot creation (`None` = unknown/cached -> clears green).
-    pub age_us: Option<u64>,
-    /// Signed lower bound: next scheduled TX minus creation time (`None` -> immediate `AWAITING_UPDATE`).
-    pub until_next_tx_us: Option<i64>,
-    pub delta_ms: Option<f64>,
-    pub paired_complete: bool,
-    /// Lower bound of remaining quality-window validity at snapshot creation.
-    pub quality_left_us: Option<u64>,
-    /// Set exclusively by the local adapter after matching request nonce; never trusted from wire.
-    pub bound_to_request: bool,
-}
-
-/// Decision state emitted by [`DualHorizonIndicator::read`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IndicatorState {
-    Unknown,
-    PolicyUnverifiedOrDenied,
-    Stale,
-    NoReply,
-    Late,
-    AwaitingUpdate,
-    Incomplete,
-    WithinTarget,
-    OverTarget,
-}
-
-impl IndicatorState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unknown => "UNKNOWN",
-            Self::PolicyUnverifiedOrDenied => "POLICY_UNVERIFIED_OR_DENIED",
-            Self::Stale => "STALE",
-            Self::NoReply => "NO_REPLY",
-            Self::Late => "LATE",
-            Self::AwaitingUpdate => "AWAITING_UPDATE",
-            Self::Incomplete => "INCOMPLETE",
-            Self::WithinTarget => "WITHIN_TARGET",
-            Self::OverTarget => "OVER_TARGET",
-        }
-    }
-}
-
-/// Stateful read-only indicator implementing both early `AWAITING_UPDATE` guard and `3s` `STALE` TTL.
-#[derive(Clone, Debug)]
-pub struct DualHorizonIndicator {
-    scope: IndicatorScope,
-    sample: Option<IndicatorSnapshot>,
-    pub_id: Option<u64>,
-    seq: Option<u64>,
-    ttl_at_us: i128,
-    guard_at_us: i128,
-    quality_at_us: i128,
-    last_time_us: u64,
-    unusable: bool,
-}
-
-impl DualHorizonIndicator {
-    pub fn new(scope: IndicatorScope) -> Self {
-        Self {
-            scope,
-            sample: None,
-            pub_id: None,
-            seq: None,
-            ttl_at_us: 0,
-            guard_at_us: 0,
-            quality_at_us: 0,
-            last_time_us: 0,
-            unusable: false,
-        }
-    }
-
-    pub fn scope(&self) -> &IndicatorScope {
-        &self.scope
-    }
-
-    fn check_clock(&mut self, t_us: u64) -> bool {
-        if t_us < self.last_time_us {
-            self.unusable = true;
-            return false;
-        }
-        self.last_time_us = t_us;
-        !self.unusable
-    }
-
-    /// Ingests one finalized, locally request-bound snapshot.
-    /// Rejects scope mismatch, non-increasing `pub_id` or `seq`, unbound snapshots, or clock regression.
-    pub fn observe(
-        &mut self,
-        s: IndicatorSnapshot,
-        request_us: u64,
-        receive_us: u64,
-        error_us: u64,
-    ) -> bool {
-        if !self.check_clock(receive_us) {
-            return false;
-        }
-        if s.scope != self.scope {
-            return false;
-        }
-        if let Some(prev_pub) = self.pub_id
-            && s.pub_id <= prev_pub
-        {
-            return false;
-        }
-        if let Some(prev_seq) = self.seq
-            && s.seq <= prev_seq
-        {
-            return false;
-        }
-        if !s.bound_to_request || request_us > receive_us {
-            return false;
-        }
-        self.pub_id = Some(s.pub_id);
-        self.seq = Some(s.seq);
-        self.sample = None;
-
-        let Some(age_us) = s.age_us else {
-            return true; // Unknown/cached age explicitly clears green.
-        };
-        match s.kind {
-            IndicatorKind::Replied | IndicatorKind::NoReply | IndicatorKind::Late => {}
-            _ => return true, // Local skip / invalid explicitly clears green.
-        }
-        if s.kind == IndicatorKind::NoReply && age_us < INDICATOR_DEADLINE_US {
-            return true;
-        }
-        if s.kind == IndicatorKind::Late && age_us <= INDICATOR_DEADLINE_US {
-            return true;
-        }
-        let req = i128::from(request_us);
-        let err = i128::from(error_us);
-        let ttl_at = req + i128::from(INDICATOR_TTL_US) - i128::from(age_us) - err;
-        let guard_at = match s.until_next_tx_us {
-            Some(until_next) => {
-                let next_due =
-                    req + i128::from(until_next) + i128::from(INDICATOR_DEADLINE_US) - err;
-                ttl_at.min(next_due)
-            }
-            None => 0,
-        };
-        let quality_at = match s.quality_left_us {
-            Some(q_left) => req + i128::from(q_left) - err,
-            None => 0,
-        };
-        self.ttl_at_us = ttl_at;
-        self.guard_at_us = guard_at;
-        self.quality_at_us = quality_at;
-        self.sample = Some(s);
-        true
-    }
-
-    /// Evaluates current state at local monotonic `now_us` using BOTH early guard and 3s TTL.
-    pub fn read(
-        &mut self,
-        now_us: u64,
-        active_scope: &IndicatorScope,
-        allowed: bool,
-        policy_valid_until_us: u64,
-    ) -> IndicatorState {
-        self.read_with_mode(now_us, active_scope, allowed, policy_valid_until_us, true)
-    }
-
-    /// Evaluates current state with configurable `use_early_guard` (for shadow comparison of
-    /// `ttl_only` vs `next_due_or_ttl`).
-    pub fn read_with_mode(
-        &mut self,
-        now_us: u64,
-        active_scope: &IndicatorScope,
-        allowed: bool,
-        policy_valid_until_us: u64,
-        use_early_guard: bool,
-    ) -> IndicatorState {
-        if !self.check_clock(now_us) {
-            return IndicatorState::Unknown;
-        }
-        if active_scope != &self.scope || !allowed || now_us >= policy_valid_until_us {
-            return IndicatorState::PolicyUnverifiedOrDenied;
-        }
-        let Some(ref s) = self.sample else {
-            return IndicatorState::Unknown;
-        };
-        let now = i128::from(now_us);
-        if now >= self.ttl_at_us {
-            return IndicatorState::Stale;
-        }
-        match s.kind {
-            IndicatorKind::NoReply => return IndicatorState::NoReply,
-            IndicatorKind::Late => return IndicatorState::Late,
-            IndicatorKind::Replied => {}
-            _ => return IndicatorState::Unknown,
-        }
-        if use_early_guard && now >= self.guard_at_us {
-            return IndicatorState::AwaitingUpdate;
-        }
-        if !s.paired_complete || now >= self.quality_at_us {
-            return IndicatorState::Incomplete;
-        }
-        match s.delta_ms {
-            Some(d) if d.is_finite() => {
-                if d <= 2.0 {
-                    IndicatorState::WithinTarget
-                } else {
-                    IndicatorState::OverTarget
-                }
-            }
-            _ => IndicatorState::Incomplete,
-        }
-    }
-}
-
 impl Drop for DiagEventLogger {
     fn drop(&mut self) {
         self.flush();
     }
 }
 
-/// Trusted local scope for Lab 42 (`reference42.py` contract).
+/// Trusted local scope binding a path health observation to `(run, observer, peer, generation, binding, path)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Ref42Scope {
+pub struct PathHealthScope {
     pub run: String,
     pub observer: String,
     pub peer: String,
@@ -913,10 +686,10 @@ pub struct Ref42Scope {
     pub path: u16,
 }
 
-/// Independent quality measurement with verifiable provenance (`evidence43.py::quality_ok`).
+/// Independent quality measurement with verifiable provenance.
 #[derive(Clone, Debug)]
-pub struct Ref42Quality {
-    pub scope: Ref42Scope,
+pub struct PathHealthQuality {
+    pub scope: PathHealthScope,
     pub measurement_id: String,
     /// `true` = real paired idle/load measurement; `false` = synthetic control value (NEVER green!).
     pub is_measured: bool,
@@ -928,9 +701,9 @@ pub struct Ref42Quality {
     pub delta_ms: Option<f64>,
 }
 
-/// Probe outcome kind for `Ref42Indicator`.
+/// Probe outcome kind for [`PathHealthIndicator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ref42Kind {
+pub enum PathHealthKind {
     Ok,
     Timeout,
     Invalid,
@@ -938,19 +711,19 @@ pub enum Ref42Kind {
 
 /// Request-bound probe snapshot emitted by the observer.
 #[derive(Clone, Debug)]
-pub struct Ref42Snapshot {
-    pub scope: Ref42Scope,
+pub struct PathHealthSnapshot {
+    pub scope: PathHealthScope,
     pub req: u64,
     pub pub_id: u64,
     pub seq: u64,
     pub age_us: u64,
     pub until_next_us: Option<i64>,
-    pub kind: Ref42Kind,
+    pub kind: PathHealthKind,
 }
 
-/// Indicator output states (`reference42.py` contract).
+/// Indicator output states for [`PathHealthIndicator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ref42State {
+pub enum PathHealthState {
     Denied,
     Unknown,
     Stale,
@@ -961,7 +734,7 @@ pub enum Ref42State {
     OverTarget,
 }
 
-impl Ref42State {
+impl PathHealthState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Denied => "DENIED",
@@ -976,12 +749,12 @@ impl Ref42State {
     }
 }
 
-/// Separated condition components for one path evaluation (`NEXT.md` Section D).
+/// Separated condition components for one path evaluation.
 /// Technical availability (`avail_ok`), quality (`quality_ok`), and policy (`policy_ok`) are
 /// tracked independently so `OVER_TARGET` never masks technical availability transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ref42Components {
-    pub overall: Ref42State,
+pub struct PathHealthComponents {
+    pub overall: PathHealthState,
     pub policy_ok: bool,
     pub avail_ok: bool,
     pub quality_ok: bool,
@@ -991,18 +764,18 @@ pub struct Ref42Components {
 /// Active IDs are NEVER evicted while unexpired; exceeding this cap explicitly rejects new quality.
 pub const MAX_ACTIVE_SEEN_Q_IDS: usize = 64;
 
-/// Time-bounded indicator matching `reference42.py` in a single local monotonic clock domain.
+/// Time-bounded path health indicator operating in a single local monotonic clock domain.
 #[derive(Clone, Debug)]
-pub struct Ref42Indicator {
+pub struct PathHealthIndicator {
     epoch: i128,
-    scope: Option<Ref42Scope>,
+    scope: Option<PathHealthScope>,
     last_us: i128,
     req_high: i128,
     policy_until: u64,
     bound_since: u64,
     pending: std::collections::HashMap<u64, (u64, i128)>,
-    sample: Option<Ref42Snapshot>,
-    q: Option<Ref42Quality>,
+    sample: Option<PathHealthSnapshot>,
+    q: Option<PathHealthQuality>,
     /// Maps seen `measurement_id -> until_us` so replay is blocked throughout the record's full
     /// validity lifetime while expired entries (`until_us <= t`) are pruned to bound memory.
     seen_q_ids: std::collections::HashMap<String, u64>,
@@ -1014,13 +787,22 @@ pub struct Ref42Indicator {
     guard_us: i128,
 }
 
-impl Default for Ref42Indicator {
+/// Compatibility aliases for callers referencing the earlier `Ref42*` names.
+pub type Ref42Scope = PathHealthScope;
+pub type Ref42Quality = PathHealthQuality;
+pub type Ref42Kind = PathHealthKind;
+pub type Ref42Snapshot = PathHealthSnapshot;
+pub type Ref42State = PathHealthState;
+pub type Ref42Components = PathHealthComponents;
+pub type Ref42Indicator = PathHealthIndicator;
+
+impl Default for PathHealthIndicator {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Ref42Indicator {
+impl PathHealthIndicator {
     pub fn new() -> Self {
         Self {
             epoch: -1,
@@ -1054,7 +836,7 @@ impl Ref42Indicator {
     }
 
     /// Only the trusted local binding source may advance the authority epoch.
-    pub fn bind(&mut self, t: u64, epoch: u64, scope: Ref42Scope, policy_until: u64) -> bool {
+    pub fn bind(&mut self, t: u64, epoch: u64, scope: PathHealthScope, policy_until: u64) -> bool {
         if !self.clock(t) || i128::from(epoch) <= self.epoch {
             return false;
         }
@@ -1074,16 +856,16 @@ impl Ref42Indicator {
         true
     }
 
-    pub fn quality(&mut self, t: u64, q: Ref42Quality) -> bool {
+    pub fn quality(&mut self, t: u64, q: PathHealthQuality) -> bool {
         self.quality_checked(t, q).is_ok()
     }
 
-    /// Validates quality provenance strictly (`evidence43.py::quality_ok` contract):
+    /// Validates quality provenance strictly:
     /// - Same trusted `scope`, strictly increasing `rev`, non-empty unseen `measurement_id`
     ///   (re-delivery of an already-seen `measurement_id` is rejected and NEVER extends `until_us`).
     /// - `is_measured == true` required for admission (synthetic entries clear `self.q` -> `INCOMPLETE`).
     /// - `bound_since <= started_us < finished_us <= t < until_us`.
-    pub fn quality_checked(&mut self, t: u64, q: Ref42Quality) -> Result<(), &'static str> {
+    pub fn quality_checked(&mut self, t: u64, q: PathHealthQuality) -> Result<(), &'static str> {
         if !self.clock(t) {
             return Err("clock_rollback");
         }
@@ -1154,7 +936,7 @@ impl Ref42Indicator {
         true
     }
 
-    pub fn apply(&mut self, t: u64, expected_req: u64, s: Ref42Snapshot, err_us: u64) -> bool {
+    pub fn apply(&mut self, t: u64, expected_req: u64, s: PathHealthSnapshot, err_us: u64) -> bool {
         self.apply_checked(t, expected_req, s, err_us).is_ok()
     }
 
@@ -1162,7 +944,7 @@ impl Ref42Indicator {
         &mut self,
         t: u64,
         expected_req: u64,
-        s: Ref42Snapshot,
+        s: PathHealthSnapshot,
         err_us: u64,
     ) -> Result<(), &'static str> {
         if !self.clock(t) {
@@ -1195,7 +977,7 @@ impl Ref42Indicator {
         if i128::from(s.seq) <= self.seq_high {
             return Err("stale_seq");
         }
-        if s.kind == Ref42Kind::Timeout && s.age_us < INDICATOR_DEADLINE_US {
+        if s.kind == PathHealthKind::Timeout && s.age_us < INDICATOR_DEADLINE_US {
             return Err("timeout_too_early");
         }
         self.pending.remove(&expected_req);
@@ -1215,16 +997,16 @@ impl Ref42Indicator {
         Ok(())
     }
 
-    pub fn read(&mut self, t: u64) -> Ref42State {
+    pub fn read(&mut self, t: u64) -> PathHealthState {
         self.read_with_mode(t, true)
     }
 
     /// Evaluates overall state AND the three independent conditions (`policy_ok`, `avail_ok`,
     /// `quality_ok`) at monotonic timestamp `t`.
-    pub fn read_components(&mut self, t: u64, use_early_guard: bool) -> Ref42Components {
+    pub fn read_components(&mut self, t: u64, use_early_guard: bool) -> PathHealthComponents {
         let overall = self.read_with_mode(t, use_early_guard);
         if self.scope.is_none() {
-            return Ref42Components {
+            return PathHealthComponents {
                 overall,
                 policy_ok: false,
                 avail_ok: false,
@@ -1234,7 +1016,7 @@ impl Ref42Indicator {
         let now = i128::from(t);
         let policy_ok = t < self.policy_until;
         let avail_ok = self.sample.as_ref().is_some_and(|s| {
-            s.kind == Ref42Kind::Ok
+            s.kind == PathHealthKind::Ok
                 && now < self.ttl_us
                 && (!use_early_guard || now < self.guard_us)
         });
@@ -1244,7 +1026,7 @@ impl Ref42Indicator {
                 && q.is_measured
                 && q.delta_ms.is_some_and(|d| d.is_finite() && d <= 2.0)
         });
-        Ref42Components {
+        PathHealthComponents {
             overall,
             policy_ok,
             avail_ok,
@@ -1252,41 +1034,90 @@ impl Ref42Indicator {
         }
     }
 
-    pub fn read_with_mode(&mut self, t: u64, use_early_guard: bool) -> Ref42State {
+    /// Projects the current indicator state at monotonic timestamp `t` onto the cross-platform
+    /// 4-axis [`PathStatusSummary`] wire type.
+    pub fn read_status_summary(&mut self, t: u64, use_early_guard: bool) -> PathStatusSummary {
+        let _ = self.read_with_mode(t, use_early_guard);
+        let policy_auth = if self.scope.is_none() {
+            PolicyAuthStatus::Denied
+        } else if t >= self.policy_until {
+            PolicyAuthStatus::Expired
+        } else {
+            PolicyAuthStatus::Allowed
+        };
+        let now = i128::from(t);
+        let (availability, freshness) = match self.sample.as_ref() {
+            None => (AvailabilityStatus::Unknown, FreshnessStatus::Unknown),
+            Some(s) if s.kind == PathHealthKind::Invalid => {
+                (AvailabilityStatus::Unknown, FreshnessStatus::Unknown)
+            }
+            Some(s) => {
+                let avail = match s.kind {
+                    PathHealthKind::Ok => AvailabilityStatus::Replied,
+                    PathHealthKind::Timeout => AvailabilityStatus::NoReply,
+                    PathHealthKind::Invalid => AvailabilityStatus::Unknown,
+                };
+                let fresh = if now >= self.ttl_us {
+                    FreshnessStatus::Stale
+                } else if use_early_guard && now >= self.guard_us {
+                    FreshnessStatus::AwaitingUpdate
+                } else {
+                    FreshnessStatus::Fresh
+                };
+                (avail, fresh)
+            }
+        };
+        let quality = match self.q.as_ref() {
+            Some(q) if t < q.until_us && q.complete && q.is_measured => match q.delta_ms {
+                Some(d) if d.is_finite() && d <= 2.0 => QualityStatus::WithinTarget,
+                Some(d) if d.is_finite() => QualityStatus::OverTarget,
+                _ => QualityStatus::Incomplete,
+            },
+            _ => QualityStatus::Incomplete,
+        };
+        PathStatusSummary {
+            availability,
+            quality,
+            freshness,
+            policy_auth,
+        }
+    }
+
+    pub fn read_with_mode(&mut self, t: u64, use_early_guard: bool) -> PathHealthState {
         if !self.clock(t) || self.scope.is_none() || t >= self.policy_until {
-            return Ref42State::Denied;
+            return PathHealthState::Denied;
         }
         let Some(ref s) = self.sample else {
-            return Ref42State::Unknown;
+            return PathHealthState::Unknown;
         };
-        if s.kind == Ref42Kind::Invalid {
-            return Ref42State::Unknown;
+        if s.kind == PathHealthKind::Invalid {
+            return PathHealthState::Unknown;
         }
         let now = i128::from(t);
         if now >= self.ttl_us {
-            return Ref42State::Stale;
+            return PathHealthState::Stale;
         }
-        if s.kind == Ref42Kind::Timeout {
-            return Ref42State::NoReply;
+        if s.kind == PathHealthKind::Timeout {
+            return PathHealthState::NoReply;
         }
         if use_early_guard && now >= self.guard_us {
-            return Ref42State::AwaitingUpdate;
+            return PathHealthState::AwaitingUpdate;
         }
         let Some(ref q) = self.q else {
-            return Ref42State::Incomplete;
+            return PathHealthState::Incomplete;
         };
         if t >= q.until_us {
-            return Ref42State::Incomplete;
+            return PathHealthState::Incomplete;
         }
         match q.delta_ms {
             Some(d) if d.is_finite() => {
                 if d <= 2.0 {
-                    Ref42State::WithinTarget
+                    PathHealthState::WithinTarget
                 } else {
-                    Ref42State::OverTarget
+                    PathHealthState::OverTarget
                 }
             }
-            _ => Ref42State::Incomplete,
+            _ => PathHealthState::Incomplete,
         }
     }
 
@@ -1648,268 +1479,57 @@ mod tests {
         assert!(parse_diag_probe_tag(&pkt).is_none());
     }
 
-    fn base_ind_scope() -> IndicatorScope {
-        IndicatorScope {
-            run: "a".to_string(),
-            observer_boot: "clientA".to_string(),
-            peer_boot: "serverA".to_string(),
-            generation: 1,
-            path: 0,
-            binding_revision: 32,
-        }
-    }
-
-    fn base_ind_snap(scope: IndicatorScope) -> IndicatorSnapshot {
-        IndicatorSnapshot {
-            scope,
-            pub_id: 1,
-            seq: 1,
-            kind: IndicatorKind::Replied,
-            age_us: Some(50_000),
-            until_next_tx_us: Some(2_450_000),
-            delta_ms: Some(0.4),
-            paired_complete: true,
-            quality_left_us: Some(4_000_000),
-            bound_to_request: true,
-        }
-    }
-
     #[test]
-    fn lab41_contract_all_14_cases_match_reference41_py() {
-        let key = base_ind_scope();
-        let s = base_ind_snap(key.clone());
-
-        // 1. test_expiry_on_read
-        let mut v = DualHorizonIndicator::new(key.clone());
-        assert!(v.observe(s.clone(), 50_000, 100_000, 0));
-        assert_eq!(
-            v.read(2_749_999, &key, true, 6_000_000),
-            IndicatorState::WithinTarget
-        );
-        assert_eq!(
-            v.read(2_750_000, &key, true, 6_000_000),
-            IndicatorState::AwaitingUpdate
-        );
-        assert_eq!(
-            v.read(3_000_000, &key, true, 6_000_000),
-            IndicatorState::Stale
-        );
-
-        // 2. test_lag
-        let mut x = DualHorizonIndicator::new(key.clone());
-        assert!(x.observe(s.clone(), 50_000, 260_000, 20_000));
-        assert_eq!(
-            x.read(2_730_000, &key, true, 6_000_000),
-            IndicatorState::AwaitingUpdate
-        );
-
-        // 3. test_boot (every scope field change rejects & prevents green)
-        let mut v_boot = DualHorizonIndicator::new(key.clone());
-        assert!(v_boot.observe(s.clone(), 50_000, 100_000, 0));
-        let mut variants = Vec::new();
-        let mut k1 = key.clone();
-        k1.run = "b".to_string();
-        variants.push(k1);
-        let mut k2 = key.clone();
-        k2.generation = 2;
-        variants.push(k2);
-        let mut k3 = key.clone();
-        k3.path = 2;
-        variants.push(k3);
-        let mut k4 = key.clone();
-        k4.observer_boot = "clientB".to_string();
-        variants.push(k4);
-        let mut k5 = key.clone();
-        k5.peer_boot = "serverB".to_string();
-        variants.push(k5);
-        let mut k6 = key.clone();
-        k6.binding_revision = 33;
-        variants.push(k6);
-        for new_k in variants {
-            let mut s2 = s.clone();
-            s2.scope = new_k.clone();
-            s2.pub_id = 2;
-            s2.seq = 2;
-            assert!(!v_boot.observe(s2, 100_000, 150_000, 0));
-            assert_ne!(
-                v_boot.read(150_000, &new_k, true, 6_000_000),
-                IndicatorState::WithinTarget
-            );
-        }
-
-        // 4. test_cache (age_us = None -> UNKNOWN)
-        let mut v_cache = DualHorizonIndicator::new(key.clone());
-        assert!(v_cache.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_cache = s.clone();
-        s_cache.pub_id = 2;
-        s_cache.seq = 2;
-        s_cache.age_us = None;
-        assert!(v_cache.observe(s_cache, 110_000, 160_000, 0));
-        assert_eq!(
-            v_cache.read(160_000, &key, true, 6_000_000),
-            IndicatorState::Unknown
-        );
-
-        // 5. test_unbound
-        let mut v_unb = DualHorizonIndicator::new(key.clone());
-        assert!(v_unb.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_unb = s.clone();
-        s_unb.pub_id = 2;
-        s_unb.seq = 2;
-        s_unb.bound_to_request = false;
-        assert!(!v_unb.observe(s_unb, 100_000, 2_500_000, 0));
-        assert_eq!(
-            v_unb.read(3_000_000, &key, true, 6_000_000),
-            IndicatorState::Stale
-        );
-
-        // 6. test_reordered
-        let mut v_reord = DualHorizonIndicator::new(key.clone());
-        assert!(v_reord.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_p = s.clone();
-        s_p.pub_id = 2;
-        assert!(!v_reord.observe(s_p, 2_500_000, 2_600_000, 0));
-        let mut s_q = s.clone();
-        s_q.seq = 2;
-        assert!(!v_reord.observe(s_q, 2_500_000, 2_600_000, 0));
-        assert_eq!(
-            v_reord.read(2_750_000, &key, true, 6_000_000),
-            IndicatorState::AwaitingUpdate
-        );
-
-        // 7. test_timeout
-        let mut v_to = DualHorizonIndicator::new(key.clone());
-        assert!(v_to.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_to = s.clone();
-        s_to.pub_id = 2;
-        s_to.seq = 2;
-        s_to.kind = IndicatorKind::NoReply;
-        s_to.age_us = Some(250_000);
-        assert!(v_to.observe(s_to, 2_750_000, 2_770_000, 0));
-        let mut s_dup = s.clone();
-        s_dup.pub_id = 3;
-        s_dup.seq = 2;
-        assert!(!v_to.observe(s_dup, 2_770_000, 2_800_000, 0));
-        assert_eq!(
-            v_to.read(2_800_000, &key, true, 6_000_000),
-            IndicatorState::NoReply
-        );
-
-        // 8. test_local_skip
-        let mut v_skip = DualHorizonIndicator::new(key.clone());
-        assert!(v_skip.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_skip = s.clone();
-        s_skip.pub_id = 2;
-        s_skip.seq = 2;
-        s_skip.kind = IndicatorKind::MissedDeadline;
-        assert!(v_skip.observe(s_skip, 2_500_000, 2_510_000, 0));
-        assert_eq!(
-            v_skip.read(2_510_000, &key, true, 6_000_000),
-            IndicatorState::Unknown
-        );
-
-        // 9. test_policy
-        let mut v_pol = DualHorizonIndicator::new(key.clone());
-        assert!(v_pol.observe(s.clone(), 50_000, 100_000, 0));
-        assert_eq!(
-            v_pol.read(100_000, &key, false, 6_000_000),
-            IndicatorState::PolicyUnverifiedOrDenied
-        );
-        assert_eq!(
-            v_pol.read(150_000, &key, true, 150_000),
-            IndicatorState::PolicyUnverifiedOrDenied
-        );
-
-        // 10. test_quality
-        let mut v_q = DualHorizonIndicator::new(key.clone());
-        assert!(v_q.observe(s.clone(), 50_000, 100_000, 0));
-        let cases = [
-            {
-                let mut t = s.clone();
-                t.paired_complete = false;
-                t
+    fn path_health_promoted_types_and_status_summary_wire_roundtrip() {
+        let sc = PathHealthScope {
+            run: "prod-run".into(),
+            observer: "obs0".into(),
+            peer: "peer0".into(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let mut ind = PathHealthIndicator::new();
+        assert!(ind.bind(1_000, 1, sc.clone(), 50_000_000));
+        assert!(ind.quality(
+            2_000,
+            PathHealthQuality {
+                scope: sc.clone(),
+                measurement_id: "m-prod-1".into(),
+                is_measured: true,
+                rev: 1,
+                started_us: 1_100,
+                finished_us: 1_500,
+                until_us: 5_000_000,
+                complete: true,
+                delta_ms: Some(0.5),
             },
-            {
-                let mut t = s.clone();
-                t.delta_ms = Some(f64::INFINITY);
-                t
+        ));
+        assert!(ind.request(10_000, 1));
+        assert!(ind.apply(
+            11_000,
+            1,
+            PathHealthSnapshot {
+                scope: sc,
+                req: 1,
+                pub_id: 1,
+                seq: 1,
+                age_us: 40_000,
+                until_next_us: Some(2_460_000),
+                kind: PathHealthKind::Ok,
             },
-            {
-                let mut t = s.clone();
-                t.delta_ms = None;
-                t
-            },
-            {
-                let mut t = s.clone();
-                t.quality_left_us = Some(25_000);
-                t
-            },
-        ];
-        for (j, mut cs) in cases.into_iter().enumerate() {
-            cs.pub_id = 2 + j as u64;
-            cs.seq = 2 + j as u64;
-            assert!(v_q.observe(cs, 150_000, 200_000, 0));
-            assert_eq!(
-                v_q.read(200_000, &key, true, 6_000_000),
-                IndicatorState::Incomplete
-            );
-        }
-
-        // 11. test_missing_next
-        let mut v_mn = DualHorizonIndicator::new(key.clone());
-        assert!(v_mn.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_mn = s.clone();
-        s_mn.pub_id = 2;
-        s_mn.seq = 2;
-        s_mn.until_next_tx_us = None;
-        assert!(v_mn.observe(s_mn, 100_000, 125_000, 0));
+            5_000,
+        ));
+        let summary = ind.read_status_summary(12_000, true);
+        assert!(summary.is_healthy());
         assert_eq!(
-            v_mn.read(125_000, &key, true, 6_000_000),
-            IndicatorState::AwaitingUpdate
+            PathStatusSummary::decode(&summary.encode()).unwrap(),
+            summary
         );
-
-        // 12. test_clock_rollback
-        let mut v_rb = DualHorizonIndicator::new(key.clone());
-        assert!(v_rb.observe(s.clone(), 50_000, 100_000, 0));
-        assert_eq!(
-            v_rb.read(200_000, &key, true, 6_000_000),
-            IndicatorState::WithinTarget
-        );
-        assert_eq!(
-            v_rb.read(120_000, &key, true, 6_000_000),
-            IndicatorState::Unknown
-        );
-        assert_eq!(
-            v_rb.read(250_000, &key, true, 6_000_000),
-            IndicatorState::Unknown
-        );
-
-        // 13. test_bad_quality
-        let mut v_bq = DualHorizonIndicator::new(key.clone());
-        assert!(v_bq.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_bq = s.clone();
-        s_bq.pub_id = 2;
-        s_bq.seq = 2;
-        s_bq.delta_ms = Some(2.1);
-        assert!(v_bq.observe(s_bq, 100_000, 125_000, 0));
-        assert_eq!(
-            v_bq.read(125_000, &key, true, 6_000_000),
-            IndicatorState::OverTarget
-        );
-
-        // 14. test_unexpected_deadline
-        let mut v_ud = DualHorizonIndicator::new(key.clone());
-        assert!(v_ud.observe(s.clone(), 50_000, 100_000, 0));
-        let mut s_ud = s.clone();
-        s_ud.pub_id = 2;
-        s_ud.seq = 2;
-        s_ud.kind = IndicatorKind::NoReply;
-        s_ud.age_us = Some(5_000);
-        assert!(v_ud.observe(s_ud, 100_000, 125_000, 0));
-        assert_eq!(
-            v_ud.read(125_000, &key, true, 6_000_000),
-            IndicatorState::Unknown
-        );
+        // Policy expiry reflects independently on policy_auth axis.
+        let expired = ind.read_status_summary(50_000_000, true);
+        assert_eq!(expired.policy_auth, PolicyAuthStatus::Expired);
+        assert!(!expired.is_healthy());
     }
 
     #[test]

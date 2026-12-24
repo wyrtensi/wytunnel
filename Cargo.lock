@@ -1470,6 +1470,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "wytunnel-faketcp",
+ "wytunnel-proto",
 ]
 
 [[package]]
@@ -1485,6 +1486,10 @@ dependencies = [
  "rand",
  "tokio",
 ]
+
+[[package]]
+name = "wytunnel-proto"
+version = "0.5.0"
 
 [[package]]
 name = "zerocopy"
