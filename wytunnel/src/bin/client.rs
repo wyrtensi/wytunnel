@@ -250,14 +250,11 @@ async fn main() -> io::Result<()> {
     if let Some(l3_cfg) = l3_cfg {
         let peer_ip = transport_cfg
             .peer_ip
-            .or_else(|| match remote_addr {
-                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
-                _ => None,
-            })
+            .or_else(|| remote_addr.map(|a| a.ip()))
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "L3 mode requires --peer-ip <IPV4>",
+                    "L3 mode requires --peer-ip <IP>",
                 )
             })?;
         let metrics = Metrics::new("client", "l3", false, None, 1);
@@ -339,22 +336,16 @@ async fn main() -> io::Result<()> {
     if !transport_cfg.needs_tun() {
         let peer_ip = transport_cfg
             .peer_ip
-            .or_else(|| match remote_addr {
-                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
-                _ => None,
-            })
+            .or_else(|| remote_addr.map(|a| a.ip()))
             .or_else(|| {
-                allowed_peers.as_ref().and_then(|set| {
-                    set.iter().find_map(|ip| match ip {
-                        IpAddr::V4(v4) => Some(*v4),
-                        IpAddr::V6(_) => None,
-                    })
-                })
+                allowed_peers
+                    .as_ref()
+                    .and_then(|set| set.iter().next().copied())
             })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "raw/asymmetric transport requires --peer-ip <IPV4> or an IPv4 --remote",
+                    "raw/asymmetric transport requires --peer-ip <IP> or --remote",
                 )
             })?;
         let metrics = Metrics::new("client", "pool", false, fec_config, 1);
@@ -483,22 +474,16 @@ async fn main() -> io::Result<()> {
     if transport_cfg.uses_coordinator() {
         let peer_ip = transport_cfg
             .peer_ip
-            .or_else(|| match remote_addr {
-                Some(SocketAddr::V4(v4)) => Some(*v4.ip()),
-                _ => None,
-            })
+            .or_else(|| remote_addr.map(|a| a.ip()))
             .or_else(|| {
-                allowed_peers.as_ref().and_then(|set| {
-                    set.iter().find_map(|ip| match ip {
-                        IpAddr::V4(v4) => Some(*v4),
-                        IpAddr::V6(_) => None,
-                    })
-                })
+                allowed_peers
+                    .as_ref()
+                    .and_then(|set| set.iter().next().copied())
             })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "symmetric FakeTCP with raw fallbacks requires --peer-ip <IPV4> or an IPv4 --remote",
+                    "symmetric FakeTCP with raw fallbacks requires --peer-ip <IP> or --remote",
                 )
             })?;
         let initially_paused = transport_cfg.tx_primary != TransportKind::Faketcp;

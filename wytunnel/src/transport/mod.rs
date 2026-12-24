@@ -7,7 +7,7 @@ pub mod raw;
 use crate::transport::crypto::PskMaterial;
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// Wire transport protocol identifier.
@@ -245,8 +245,8 @@ pub struct TransportConfig {
     pub fallback_probe_interval: Duration,
     pub cipher: CipherMode,
     pub psk: Option<PskMaterial>,
-    pub peer_ip: Option<Ipv4Addr>,
-    pub bind_ip: Option<Ipv4Addr>,
+    pub peer_ip: Option<IpAddr>,
+    pub bind_ip: Option<IpAddr>,
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_port: Option<u16>,
 }
@@ -395,10 +395,10 @@ impl TransportConfig {
         let peer_ip = matches
             .get_one::<String>("peer_ip")
             .map(|s| {
-                s.parse::<Ipv4Addr>().map_err(|_| {
+                s.parse::<IpAddr>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("invalid --peer-ip IPv4 address: {s}"),
+                        format!("invalid --peer-ip IP address: {s}"),
                     )
                 })
             })
@@ -407,14 +407,23 @@ impl TransportConfig {
         let bind_ip = matches
             .get_one::<String>("bind_ip")
             .map(|s| {
-                s.parse::<Ipv4Addr>().map_err(|_| {
+                s.parse::<IpAddr>().map_err(|_| {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
-                        format!("invalid --bind-ip IPv4 address: {s}"),
+                        format!("invalid --bind-ip IP address: {s}"),
                     )
                 })
             })
             .transpose()?;
+
+        if let (Some(p), Some(b)) = (peer_ip, bind_ip)
+            && p.is_ipv4() != b.is_ipv4()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--peer-ip ({p}) and --bind-ip ({b}) must use the same IP family"),
+            ));
+        }
 
         let raw_fwmark = matches.get_one::<u32>("raw_fwmark").copied();
         let uni_tcp_port = matches.get_one::<u16>("uni_tcp_port").copied();

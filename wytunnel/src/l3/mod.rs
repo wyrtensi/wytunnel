@@ -639,7 +639,7 @@ mod tests {
             fallback_probe_interval: Duration::from_secs(60),
             cipher: CipherMode::ChaCha20Poly1305,
             psk: Some(PskMaterial::from_bytes([0x55; 32])),
-            peer_ip: Some(Ipv4Addr::LOCALHOST),
+            peer_ip: Some(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)),
             bind_ip: None,
             raw_fwmark: None,
             uni_tcp_port: None,

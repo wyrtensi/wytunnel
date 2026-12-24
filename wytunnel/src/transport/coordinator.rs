@@ -13,7 +13,7 @@ use log::{debug, info, trace, warn};
 use rand::RngCore;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -425,8 +425,8 @@ pub struct CoordinatorConfig {
     pub symmetric_faketcp: bool,
     pub cipher: CipherMode,
     pub psk: PskMaterial,
-    pub peer_ip: Ipv4Addr,
-    pub bind_ip: Option<Ipv4Addr>,
+    pub peer_ip: IpAddr,
+    pub bind_ip: Option<IpAddr>,
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_dst_port: u16,
     pub uni_tcp_listen_port: u16,
@@ -1421,8 +1421,8 @@ mod tests {
             symmetric_faketcp: false,
             cipher: CipherMode::ChaCha20Poly1305,
             psk: psk.clone(),
-            peer_ip: Ipv4Addr::LOCALHOST,
-            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
             raw_fwmark: None,
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
@@ -1436,8 +1436,8 @@ mod tests {
         let probe_raw = RawRxSocket::open(
             TransportKind::Esp,
             &RawSocketConfig {
-                peer_ip: Ipv4Addr::LOCALHOST,
-                bind_ip: Some(Ipv4Addr::LOCALHOST),
+                peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
                 raw_fwmark: None,
                 uni_tcp_dst_port: 0,
                 uni_tcp_listen_port: 0,
@@ -1791,7 +1791,7 @@ mod tests {
             symmetric_faketcp: true,
             cipher: CipherMode::ChaCha20Poly1305,
             psk: PskMaterial::from_bytes([0x11; 32]),
-            peer_ip: Ipv4Addr::LOCALHOST,
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             bind_ip: None,
             raw_fwmark: None,
             udp_fwmark: None,

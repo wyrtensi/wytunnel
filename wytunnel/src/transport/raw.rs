@@ -5,13 +5,14 @@ use log::warn;
 use rand::Rng;
 use socket2::{Domain, Protocol, SockAddr, SockFilter, Socket, Type};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::io::unix::AsyncFd;
 
 pub const IPPROTO_ESP: i32 = 50;
 pub const IPPROTO_L2TP: i32 = 115;
+pub const IPV6_HDR_LEN: usize = 40;
 const RX_BATCH: usize = 64;
 const RX_SLOT_LEN: usize = 2048;
 const RAW_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
@@ -21,8 +22,8 @@ const TCP_FLAG_PSH_ACK: u8 = 0x18;
 
 #[derive(Clone, Debug)]
 pub struct RawSocketConfig {
-    pub peer_ip: Ipv4Addr,
-    pub bind_ip: Option<Ipv4Addr>,
+    pub peer_ip: IpAddr,
+    pub bind_ip: Option<IpAddr>,
     pub raw_fwmark: Option<u32>,
     /// Destination TCP port for outbound `uni_faketcp`.
     pub uni_tcp_dst_port: u16,
@@ -260,6 +261,41 @@ pub fn build_rx_bpf_filter(
     filter
 }
 
+/// Builds a classic BPF filter for `AF_INET6 SOCK_RAW` where Linux delivers the transport
+/// payload starting at offset 0 (outer IPv6 header already stripped by `rawv6_rcv`).
+/// Peer IPv6 source matching is additionally enforced via `sockaddr_in6` `msg_name` in `recv_batch`.
+pub fn build_rx_bpf_filter_v6(kind: TransportKind, rx_keys: &DirectionalKeys) -> Vec<SockFilter> {
+    let op = |code: u32, jt: u8, jf: u8, k: u32| SockFilter::new(code as u16, jt, jf, k);
+    let mut checks: Vec<(u32, u32)> = Vec::new();
+    match kind {
+        TransportKind::Esp => {
+            checks.push((0, rx_keys.esp_spi));
+        }
+        TransportKind::L2tpv3 => {
+            checks.push((0, rx_keys.l2tp_sid));
+            checks.push((4, (rx_keys.l2tp_cookie >> 32) as u32));
+            checks.push((8, rx_keys.l2tp_cookie as u32));
+        }
+        TransportKind::Faketcp => {
+            return vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)];
+        }
+    }
+    let mut filter = Vec::with_capacity(2 * checks.len() + 2);
+    for (i, &(off, expected)) in checks.iter().enumerate() {
+        filter.push(op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, off));
+        let to_drop = (2 * (checks.len() - 1 - i) + 1) as u8;
+        filter.push(op(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            to_drop,
+            expected,
+        ));
+    }
+    filter.push(op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX));
+    filter.push(op(libc::BPF_RET | libc::BPF_K, 0, 0, 0));
+    filter
+}
+
 /// Detects the kernel-selected local source IPv4 used to reach `peer_ip`,
 /// honoring `raw_fwmark` (`SO_MARK`) when configured so policy routing selects the matching source IP.
 pub fn detect_local_ipv4(peer_ip: Ipv4Addr, raw_fwmark: Option<u32>) -> io::Result<Ipv4Addr> {
@@ -334,9 +370,9 @@ fn raise_raw_sndbuf(sock: &Socket) {
 pub struct RawTxSocket {
     kind: TransportKind,
     sock: Socket,
-    peer_ip: Ipv4Addr,
+    peer_ip: IpAddr,
     peer_sockaddr: SockAddr,
-    src_ip: Ipv4Addr,
+    src_ip_v4: Ipv4Addr,
     uni_src_port: u16,
     uni_dst_port: u16,
     uni_tcp_seq: AtomicU32,
@@ -346,12 +382,30 @@ pub struct RawTxSocket {
 
 impl RawTxSocket {
     pub fn open(kind: TransportKind, cfg: &RawSocketConfig) -> io::Result<Self> {
+        if cfg.peer_ip.is_ipv6() && matches!(kind, TransportKind::Faketcp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uni_faketcp raw carrier supports IPv4 only; use esp or l2tpv3 for outer IPv6",
+            ));
+        }
+        if let Some(b) = cfg.bind_ip
+            && b.is_ipv4() != cfg.peer_ip.is_ipv4()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "raw socket bind_ip and peer_ip must use the same IP family",
+            ));
+        }
+        let domain = match cfg.peer_ip {
+            IpAddr::V4(_) => Domain::IPV4,
+            IpAddr::V6(_) => Domain::IPV6,
+        };
         let proto = match kind {
             TransportKind::Esp => Protocol::from(IPPROTO_ESP),
             TransportKind::L2tpv3 => Protocol::from(IPPROTO_L2TP),
             TransportKind::Faketcp => Protocol::from(libc::IPPROTO_RAW),
         };
-        let sock = Socket::new(Domain::IPV4, Type::RAW, Some(proto))?;
+        let sock = Socket::new(domain, Type::RAW, Some(proto))?;
         sock.set_cloexec(true)?;
         if let Err(e) = sock.attach_filter(&build_drop_all_bpf_filter()) {
             warn!(
@@ -363,18 +417,21 @@ impl RawTxSocket {
         if let Some(mark) = cfg.raw_fwmark {
             sock.set_mark(mark)?;
         }
-        let src_ip = match cfg.bind_ip {
-            Some(ip) => ip,
-            None => match detect_local_ipv4(cfg.peer_ip, cfg.raw_fwmark) {
-                Ok(ip) if !ip.is_unspecified() => ip,
-                Ok(_) | Err(_) if matches!(kind, TransportKind::Faketcp) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrNotAvailable,
-                        "unable to detect local IPv4 source address for uni_faketcp (set --bind-ip)",
-                    ));
-                }
-                Ok(_) | Err(_) => Ipv4Addr::UNSPECIFIED,
+        let src_ip_v4 = match cfg.peer_ip {
+            IpAddr::V4(peer_v4) => match cfg.bind_ip {
+                Some(IpAddr::V4(ip)) => ip,
+                _ => match detect_local_ipv4(peer_v4, cfg.raw_fwmark) {
+                    Ok(ip) if !ip.is_unspecified() => ip,
+                    Ok(_) | Err(_) if matches!(kind, TransportKind::Faketcp) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "unable to detect local IPv4 source address for uni_faketcp (set --bind-ip)",
+                        ));
+                    }
+                    Ok(_) | Err(_) => Ipv4Addr::UNSPECIFIED,
+                },
             },
+            IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
         };
         if matches!(kind, TransportKind::Faketcp) {
             let one: libc::c_int = 1;
@@ -391,19 +448,26 @@ impl RawTxSocket {
                 return Err(io::Error::last_os_error());
             }
         } else if let Some(bind_ip) = cfg.bind_ip {
-            sock.bind(&SockAddr::from(SocketAddrV4::new(bind_ip, 0)))?;
+            let bind_sa = match bind_ip {
+                IpAddr::V4(v4) => SockAddr::from(SocketAddrV4::new(v4, 0)),
+                IpAddr::V6(v6) => SockAddr::from(SocketAddrV6::new(v6, 0, 0, 0)),
+            };
+            sock.bind(&bind_sa)?;
         }
         let mut rng = rand::rng();
         let uni_src_port = rng.random_range(40000..=60000);
         let uni_seq: u32 = rng.random();
         let uni_ack: u32 = rng.random();
-        let peer_sockaddr = SockAddr::from(SocketAddrV4::new(cfg.peer_ip, 0));
+        let peer_sockaddr = match cfg.peer_ip {
+            IpAddr::V4(v4) => SockAddr::from(SocketAddrV4::new(v4, 0)),
+            IpAddr::V6(v6) => SockAddr::from(SocketAddrV6::new(v6, 0, 0, 0)),
+        };
         Ok(Self {
             kind,
             sock,
             peer_ip: cfg.peer_ip,
             peer_sockaddr,
-            src_ip,
+            src_ip_v4,
             uni_src_port,
             uni_dst_port: cfg.uni_tcp_dst_port,
             uni_tcp_seq: AtomicU32::new(uni_seq),
@@ -417,10 +481,13 @@ impl RawTxSocket {
         if !matches!(self.kind, TransportKind::Faketcp) {
             return Ok(0);
         }
+        let IpAddr::V4(peer_v4) = self.peer_ip else {
+            return Ok(0);
+        };
         let seq = self.uni_tcp_seq.fetch_add(1, Ordering::Relaxed);
         let Some(pkt) = build_uni_faketcp_ipv4_packet(
-            self.src_ip,
-            self.peer_ip,
+            self.src_ip_v4,
+            peer_v4,
             self.uni_src_port,
             self.uni_dst_port,
             seq,
@@ -436,12 +503,16 @@ impl RawTxSocket {
     pub fn send_packet(&self, payload: &[u8]) -> io::Result<usize> {
         match self.kind {
             TransportKind::Esp | TransportKind::L2tpv3 => {
-                if IPV4_HDR_LEN + payload.len() > OUTER_MTU_MAX {
+                let outer_hdr_len = match self.peer_ip {
+                    IpAddr::V4(_) => IPV4_HDR_LEN,
+                    IpAddr::V6(_) => IPV6_HDR_LEN,
+                };
+                if outer_hdr_len + payload.len() > OUTER_MTU_MAX {
                     let count = self.oversized_drops.fetch_add(1, Ordering::Relaxed) + 1;
                     warn!(
                         "Dropping oversized {:?} packet ({} bytes > {} MTU, drops={})",
                         self.kind,
-                        IPV4_HDR_LEN + payload.len(),
+                        outer_hdr_len + payload.len(),
                         OUTER_MTU_MAX,
                         count
                     );
@@ -450,12 +521,15 @@ impl RawTxSocket {
                 self.sock.send_to(payload, &self.peer_sockaddr)
             }
             TransportKind::Faketcp => {
+                let IpAddr::V4(peer_v4) = self.peer_ip else {
+                    return Ok(0);
+                };
                 let seq = self
                     .uni_tcp_seq
                     .fetch_add(payload.len().max(1) as u32, Ordering::Relaxed);
                 let Some(pkt) = build_uni_faketcp_ipv4_packet(
-                    self.src_ip,
-                    self.peer_ip,
+                    self.src_ip_v4,
+                    peer_v4,
                     self.uni_src_port,
                     self.uni_dst_port,
                     seq,
@@ -484,23 +558,36 @@ impl RawTxSocket {
 pub struct RawRxSocket {
     kind: TransportKind,
     inner: AsyncFd<Socket>,
-    peer_ip: Ipv4Addr,
+    peer_ip: IpAddr,
     uni_listen_port: u16,
     bufs: Vec<u8>,
 }
 
 impl RawRxSocket {
     pub fn open(kind: TransportKind, cfg: &RawSocketConfig) -> io::Result<Self> {
+        if cfg.peer_ip.is_ipv6() && matches!(kind, TransportKind::Faketcp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "uni_faketcp raw carrier supports IPv4 only; use esp or l2tpv3 for outer IPv6",
+            ));
+        }
+        let domain = match cfg.peer_ip {
+            IpAddr::V4(_) => Domain::IPV4,
+            IpAddr::V6(_) => Domain::IPV6,
+        };
         let proto = match kind {
             TransportKind::Esp => Protocol::from(IPPROTO_ESP),
             TransportKind::L2tpv3 => Protocol::from(IPPROTO_L2TP),
             TransportKind::Faketcp => Protocol::TCP,
         };
-        let sock = Socket::new(Domain::IPV4, Type::RAW, Some(proto))?;
+        let sock = Socket::new(domain, Type::RAW, Some(proto))?;
         sock.set_cloexec(true)?;
         sock.set_nonblocking(true)?;
         raise_raw_rcvbuf(&sock);
-        let filter = build_rx_bpf_filter(kind, cfg.peer_ip, cfg.uni_tcp_listen_port, &cfg.rx_keys);
+        let filter = match cfg.peer_ip {
+            IpAddr::V4(v4) => build_rx_bpf_filter(kind, v4, cfg.uni_tcp_listen_port, &cfg.rx_keys),
+            IpAddr::V6(_) => build_rx_bpf_filter_v6(kind, &cfg.rx_keys),
+        };
         sock.attach_filter(&filter)?;
         // SAFETY: `sock` owns its file descriptor exclusively for the lifetime of `AsyncFd`.
         let inner = unsafe { AsyncFd::register(sock) }?;
@@ -513,8 +600,8 @@ impl RawRxSocket {
         })
     }
 
-    /// Receives up to `RX_BATCH` raw packets via `recvmmsg`, strips IPv4 (and TCP for `uni_faketcp`),
-    /// and pushes the transport-level payloads into `out`.
+    /// Receives up to `RX_BATCH` raw packets via `recvmmsg`, strips IPv4 (and TCP for `uni_faketcp`)
+    /// or verifies `sockaddr_in6` peer address for `AF_INET6 SOCK_RAW`, and pushes transport payloads into `out`.
     pub async fn recv_batch(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<usize> {
         out.clear();
         loop {
@@ -523,18 +610,26 @@ impl RawRxSocket {
             let res = guard.try_io(|_| {
                 let mut iov: [libc::iovec; RX_BATCH] = unsafe { std::mem::zeroed() };
                 let mut msgs: [libc::mmsghdr; RX_BATCH] = unsafe { std::mem::zeroed() };
-                for ((slot, iov), msg) in self
+                let mut addrs6: [libc::sockaddr_in6; RX_BATCH] = unsafe { std::mem::zeroed() };
+                let is_v6 = self.peer_ip.is_ipv6();
+                for (idx, ((slot, iov), msg)) in self
                     .bufs
                     .as_chunks_mut::<RX_SLOT_LEN>()
                     .0
                     .iter_mut()
                     .zip(iov.iter_mut())
                     .zip(msgs.iter_mut())
+                    .enumerate()
                 {
                     iov.iov_base = slot.as_mut_ptr().cast();
                     iov.iov_len = RX_SLOT_LEN;
                     msg.msg_hdr.msg_iov = iov;
                     msg.msg_hdr.msg_iovlen = 1;
+                    if is_v6 {
+                        msg.msg_hdr.msg_name = (&mut addrs6[idx] as *mut libc::sockaddr_in6).cast();
+                        msg.msg_hdr.msg_namelen =
+                            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                    }
                 }
                 let n = unsafe {
                     libc::recvmmsg(
@@ -552,12 +647,26 @@ impl RawRxSocket {
                 for (i, msg) in msgs[..count].iter().enumerate() {
                     let len = (msg.msg_len as usize).min(RX_SLOT_LEN);
                     let raw = &self.bufs[i * RX_SLOT_LEN..i * RX_SLOT_LEN + len];
-                    let extracted = match self.kind {
-                        TransportKind::Esp | TransportKind::L2tpv3 => {
-                            strip_ipv4_header(raw, self.peer_ip)
-                        }
-                        TransportKind::Faketcp => {
-                            parse_uni_faketcp_ipv4_packet(raw, self.peer_ip, self.uni_listen_port)
+                    let extracted = match self.peer_ip {
+                        IpAddr::V4(peer_v4) => match self.kind {
+                            TransportKind::Esp | TransportKind::L2tpv3 => {
+                                strip_ipv4_header(raw, peer_v4)
+                            }
+                            TransportKind::Faketcp => {
+                                parse_uni_faketcp_ipv4_packet(raw, peer_v4, self.uni_listen_port)
+                            }
+                        },
+                        IpAddr::V6(peer_v6) => {
+                            let sa = &addrs6[i];
+                            let src = Ipv6Addr::from(sa.sin6_addr.s6_addr);
+                            if sa.sin6_family == libc::AF_INET6 as libc::sa_family_t
+                                && src == peer_v6
+                                && !raw.is_empty()
+                            {
+                                Some(raw)
+                            } else {
+                                None
+                            }
                         }
                     };
                     if let Some(payload) = extracted {
@@ -639,8 +748,8 @@ mod tests {
         let psk = PskMaterial::from_bytes([0x77; 32]);
         let dir = psk.for_direction(Direction::ClientToServer).clone();
         let cfg = RawSocketConfig {
-            peer_ip: Ipv4Addr::LOCALHOST,
-            bind_ip: Some(Ipv4Addr::LOCALHOST),
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             raw_fwmark: None,
             uni_tcp_dst_port: 45123,
             uni_tcp_listen_port: 45123,
@@ -725,5 +834,75 @@ mod tests {
         assert_eq!(raw.jt, 0);
         assert_eq!(raw.jf, 0);
         assert_eq!(raw.k, 0);
+    }
+
+    #[tokio::test]
+    async fn raw_socket_ipv6_loopback_roundtrip_esp_and_l2tpv3() {
+        let psk = PskMaterial::from_bytes([0x88; 32]);
+        let dir = psk.for_direction(Direction::ClientToServer).clone();
+        let cfg = RawSocketConfig {
+            peer_ip: IpAddr::V6(Ipv6Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            rx_keys: dir.clone(),
+        };
+
+        // uni_faketcp MUST fail closed over IPv6 outer carrier.
+        assert!(RawTxSocket::open(TransportKind::Faketcp, &cfg).is_err());
+        assert!(RawRxSocket::open(TransportKind::Faketcp, &cfg).is_err());
+
+        for kind in [TransportKind::Esp, TransportKind::L2tpv3] {
+            let rx = match RawRxSocket::open(kind, &cfg) {
+                Ok(s) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::AddrNotAvailable
+                            | io::ErrorKind::Unsupported
+                    ) =>
+                {
+                    return;
+                }
+                Err(e) => panic!("open v6 rx {kind:?}: {e}"),
+            };
+            let tx = match RawTxSocket::open(kind, &cfg) {
+                Ok(s) => s,
+                Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => return,
+                Err(e) => panic!("open v6 tx {kind:?}: {e}"),
+            };
+
+            // Oversized outer IPv6 packet (40 + 1461 = 1501 > 1500) must drop cleanly.
+            let over_v6 = vec![0x22; OUTER_MTU_MAX - IPV6_HDR_LEN + 1];
+            assert_eq!(tx.send_packet(&over_v6).expect("oversized v6 send"), 0);
+            assert_eq!(tx.oversized_drops(), 1);
+
+            let mut wire = Vec::new();
+            match kind {
+                TransportKind::Esp => {
+                    wire.extend_from_slice(&dir.esp_spi.to_be_bytes());
+                    wire.extend_from_slice(&1u32.to_be_bytes());
+                }
+                TransportKind::L2tpv3 => {
+                    wire.extend_from_slice(&dir.l2tp_sid.to_be_bytes());
+                    wire.extend_from_slice(&dir.l2tp_cookie.to_be_bytes());
+                    wire.extend_from_slice(&1u32.to_be_bytes());
+                }
+                TransportKind::Faketcp => unreachable!(),
+            }
+            wire.extend_from_slice(b"loopback-v6-ok");
+
+            let mut rx = rx;
+            tx.send_packet(&wire).expect("send v6 packet");
+            let mut batch = Vec::new();
+            let got = tokio::time::timeout(Duration::from_secs(1), rx.recv_batch(&mut batch))
+                .await
+                .expect("recv v6 timeout")
+                .expect("recv v6 ok");
+            assert!(got >= 1);
+            assert!(batch.iter().any(|p| p == &wire));
+        }
     }
 }
