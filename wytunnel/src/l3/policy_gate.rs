@@ -227,6 +227,20 @@ impl PolicyAuditStream {
         path_id: Option<u16>,
         outcome: PolicyDecisionOutcome,
     ) -> u64 {
+        self.record_decision_with_meta(event, id, path_id, outcome, "", 0, 4)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_decision_with_meta(
+        &self,
+        event: &str,
+        id: u64,
+        path_id: Option<u16>,
+        outcome: PolicyDecisionOutcome,
+        exit_id: &str,
+        grant_generation: u64,
+        inner_family: u8,
+    ) -> u64 {
         let Ok(mut g) = self.inner.lock() else {
             return 0;
         };
@@ -241,12 +255,15 @@ impl PolicyAuditStream {
         }
         let path_json = path_id.map_or_else(|| "null".to_string(), |p| p.to_string());
         let line = format!(
-            "{{\"event\":\"{}\",\"run\":\"{}\",\"id\":{},\"path\":{},\"policy_rev\":{},\"reason\":\"{}\",\"decision_epoch_sec\":{},\"expires_at\":{},\"mono_ns\":{}}}",
+            "{{\"event\":\"{}\",\"run\":\"{}\",\"id\":{},\"path\":{},\"policy_rev\":{},\"grant_gen\":{},\"inner_family\":{},\"exit_id\":\"{}\",\"reason\":\"{}\",\"decision_epoch_sec\":{},\"expires_at\":{},\"mono_ns\":{}}}",
             escape_json_str(event),
             escape_json_str(&g.run_id),
             id,
             path_json,
             outcome.policy_version,
+            grant_generation,
+            inner_family,
+            escape_json_str(exit_id),
             escape_json_str(outcome.reason),
             outcome.decision_epoch_sec,
             outcome.expires_at,
@@ -951,7 +968,7 @@ impl<T> LivePolicyTxGate<T> {
         let mut cancelled = Vec::new();
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let active_ver = self.holder.active_version();
-        let snap = self.holder.snapshot();
+        let snap_res = self.holder.snapshot_checked();
         for q in self.user_queues.values_mut() {
             let mut kept = VecDeque::with_capacity(q.len());
             while let Some(item) = q.pop_front() {
@@ -971,8 +988,8 @@ impl<T> LivePolicyTxGate<T> {
                     ));
                     continue;
                 }
-                let check_res = match snap {
-                    Some(s) => verify_queued_packet_context(
+                let check_res = match snap_res {
+                    Ok(s) => verify_queued_packet_context(
                         s,
                         &item.ctx,
                         &item.grant,
@@ -981,7 +998,7 @@ impl<T> LivePolicyTxGate<T> {
                         self.expected_public_ip,
                         now_sec,
                     ),
-                    None => Err("policy_unavailable"),
+                    Err(reason) => Err(reason),
                 };
                 if let Err(reason) = check_res {
                     self.total_packets -= 1;
@@ -1022,6 +1039,8 @@ impl<T> LivePolicyTxGate<T> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         let active_ver = self.holder.active_version();
         let snap = match self.holder.snapshot_checked() {
@@ -1146,6 +1165,8 @@ impl<T> LivePolicyTxGate<T> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let active_ver = self.holder.active_version();
@@ -1171,8 +1192,8 @@ impl<T> LivePolicyTxGate<T> {
                     continue;
                 }
                 self.metrics.inc_dp_queue_policy_rechecked();
-                let check_res = match self.holder.snapshot() {
-                    Some(s) => verify_queued_packet_context(
+                let check_res = match self.holder.snapshot_checked() {
+                    Ok(s) => verify_queued_packet_context(
                         s,
                         &item.ctx,
                         &item.grant,
@@ -1181,7 +1202,7 @@ impl<T> LivePolicyTxGate<T> {
                         self.expected_public_ip,
                         now_sec,
                     ),
-                    None => Err("policy_unavailable"),
+                    Err(reason) => Err(reason),
                 };
                 if let Err(reason) = check_res {
                     self.metrics.inc_dp_queue_cancelled();
@@ -1246,6 +1267,8 @@ impl<T> LivePolicyTxGate<T> {
         if self.holder.reload_if_changed(pre_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         let now_inst = now_inst_fn();
         let now_sec = now_sec_fn();
@@ -1265,19 +1288,22 @@ impl<T> LivePolicyTxGate<T> {
             ));
         }
         self.metrics.inc_dp_queue_policy_rechecked();
-        let Some(snap) = self.holder.snapshot() else {
-            self.metrics.inc_dp_queue_cancelled();
-            self.metrics.inc_l3_policy_drops();
-            return Err((
-                PendingReleaseDenied::PolicyRevokedOrChanged,
-                PolicyDecisionOutcome {
-                    allowed: false,
-                    policy_version: active_ver,
-                    reason: "policy_unavailable",
-                    decision_epoch_sec: now_sec,
-                    expires_at: grant.expires_at,
-                },
-            ));
+        let snap = match self.holder.snapshot_checked() {
+            Ok(s) => s,
+            Err(reason) => {
+                self.metrics.inc_dp_queue_cancelled();
+                self.metrics.inc_l3_policy_drops();
+                return Err((
+                    PendingReleaseDenied::PolicyRevokedOrChanged,
+                    PolicyDecisionOutcome {
+                        allowed: false,
+                        policy_version: active_ver,
+                        reason,
+                        decision_epoch_sec: now_sec,
+                        expires_at: grant.expires_at,
+                    },
+                ));
+            }
         };
         if now_sec >= grant.expires_at || now_sec >= snap.expires_at {
             self.metrics.inc_dp_queue_cancelled();
@@ -1326,6 +1352,14 @@ impl<T> LivePolicyTxGate<T> {
 
     pub fn policy_revision(&self) -> u64 {
         self.holder.revision
+    }
+
+    pub fn exit_id(&self) -> &str {
+        &self.exit_id
+    }
+
+    pub fn min_grant_generation(&self) -> u64 {
+        self.holder.snapshot().map_or(0, |s| s.min_grant_generation)
     }
 
     pub fn len(&self) -> usize {
@@ -1410,6 +1444,8 @@ impl LiveEgressVerifier {
         if self.holder.reload_if_changed(pre_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
+        } else {
+            self.holder.sync_hwm_floor();
         }
         let now_sec = now_sec_fn();
         let active_ver = self.holder.active_version();
@@ -1496,6 +1532,14 @@ impl LiveEgressVerifier {
 
     pub fn confirmed_hwm_version(&self) -> u64 {
         self.holder.confirmed_hwm_version()
+    }
+
+    pub fn exit_id(&self) -> &str {
+        &self.exit_id
+    }
+
+    pub fn min_grant_generation(&self) -> u64 {
+        self.holder.snapshot().map_or(0, |s| s.min_grant_generation)
     }
 }
 
@@ -3082,6 +3126,116 @@ mod tests {
             .reauthorize_pending_release(&grant_alice, &qctx, enq_at, || now, || t0)
             .unwrap_err();
         assert_eq!(err.1.reason, "flow_revoked");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab46_expiry_boundary_minus1_zero_plus1_and_queued_hwm_supersession() {
+        let dir = std::env::temp_dir().join(format!(
+            "wytunnel-lab46-boundary-{}-{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let state_dir = dir.join("state");
+        let ip_de = Ipv4Addr::new(192, 0, 2, 30);
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=exit-A bridge=br-1 node=n-1 country=NL ip={ip_de} if=wl46 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             key id=k-a user=u-a client_ip=10.246.0.1 revoked=false grant_gen=1\n\
+             rule key=k-a match=default action=pin_ip:exit-A\n"
+        );
+        fs::write(&pol_path, &pol).unwrap();
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path.clone(),
+            state_dir: Some(state_dir.clone()),
+            init_state: true,
+            exit_id: "exit-A".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip_de),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let mut ver =
+            LiveEgressVerifier::open(&cfg, Metrics::new("server", "l3", false, None, 1)).unwrap();
+        let ctx = ctx_tcp(
+            Ipv4Addr::new(10, 246, 0, 1),
+            Ipv4Addr::new(198, 51, 100, 10),
+            443,
+        );
+        let t0 = Instant::now();
+
+        // Exact expiry boundary -1 / 0 / +1 on BOTH TX gate and egress verifier.
+        assert!(gate.enqueue(ctx, 128, 1, exp - 1, t0).is_ok());
+        let (_p, grant, qctx, enq_at, _) = gate.dequeue_next_with_grant(exp - 1, t0).unwrap();
+        assert!(
+            gate.reauthorize_pending_release(&grant, &qctx, enq_at, || exp - 1, || t0)
+                .is_ok()
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(&grant, &qctx, enq_at, || exp, || t0)
+                .unwrap_err()
+                .1
+                .reason,
+            "policy_expired"
+        );
+        assert_eq!(
+            gate.reauthorize_pending_release(&grant, &qctx, enq_at, || exp + 1, || t0)
+                .unwrap_err()
+                .1
+                .reason,
+            "policy_expired"
+        );
+        assert!(ver.verify_inbound_release(&ctx, exp - 1).allowed);
+        assert!(ver.recheck_fresh_before_write(&ctx, exp - 1).is_ok());
+        assert_eq!(
+            ver.verify_inbound_release(&ctx, exp).reason,
+            "policy_expired"
+        );
+        assert_eq!(
+            ver.recheck_fresh_before_write(&ctx, exp),
+            Err("policy_expired")
+        );
+        assert_eq!(
+            ver.verify_inbound_release(&ctx, exp + 1).reason,
+            "policy_expired"
+        );
+
+        // Enqueue valid packet at exp-1, then advance shared HWM floor to v2 via sibling verifier
+        // while keeping gate's policy file unreadable/stale -> queued release MUST fail closed
+        // with policy_superseded_by_hwm!
+        assert!(gate.enqueue(ctx, 128, 2, exp - 1, t0).is_ok());
+        let pol_v2_path = dir.join("policy_v2.txt");
+        fs::write(&pol_v2_path, pol.replace("version=1", "version=2")).unwrap();
+        let mut sibling_cfg = cfg.clone();
+        sibling_cfg.policy_path = pol_v2_path;
+        sibling_cfg.init_state = false;
+        let _sibling =
+            LiveEgressVerifier::open(&sibling_cfg, Metrics::new("server", "l3", false, None, 1))
+                .unwrap();
+        // Now gate reloads unchanged v1 file, syncs HWM=2, and MUST cancel queued item!
+        let mut drops = Vec::new();
+        assert!(
+            gate.dequeue_next_with_grant_and_drops(exp - 1, t0, &mut drops)
+                .is_none()
+        );
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].1.reason, "policy_superseded_by_hwm");
+        assert_eq!(
+            gate.reauthorize_pending_release(&grant, &qctx, enq_at, || exp - 1, || t0)
+                .unwrap_err()
+                .1
+                .reason,
+            "policy_superseded_by_hwm"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

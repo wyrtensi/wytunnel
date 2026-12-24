@@ -378,7 +378,25 @@ impl<S: L3RawSource> L3TunIo<S> {
             } else {
                 None
             };
-            stream.record_decision(event, u64::from(tag.seq), path, outcome);
+            let exit_id = self.tx_gate.as_ref().map_or("", |g| g.exit_id());
+            let grant_gen = self
+                .tx_gate
+                .as_ref()
+                .map_or(0, |g| g.min_grant_generation());
+            let inner_family = if !pkt.is_empty() && (pkt[0] >> 4) == 6 {
+                6
+            } else {
+                4
+            };
+            stream.record_decision_with_meta(
+                event,
+                u64::from(tag.seq),
+                path,
+                outcome,
+                exit_id,
+                grant_gen,
+                inner_family,
+            );
         }
     }
 
@@ -613,11 +631,22 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         let mut expires_at = 0u64;
         if let Some(ref mut verifier) = self.egress_verifier {
             let outcome = verifier.verify_inbound_release_with_clock(&ctx, || (self.epoch_clock)());
+            let ver_exit_id = verifier.exit_id().to_string();
+            let ver_grant_gen = verifier.min_grant_generation();
+            let inner_family = if ctx.is_ipv6 { 6 } else { 4 };
             decision_epoch_sec = outcome.decision_epoch_sec;
             expires_at = outcome.expires_at;
             if !outcome.allowed {
                 if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
-                    stream.record_decision("deny", u64::from(tag.seq), None, outcome);
+                    stream.record_decision_with_meta(
+                        "deny",
+                        u64::from(tag.seq),
+                        None,
+                        outcome,
+                        &ver_exit_id,
+                        ver_grant_gen,
+                        inner_family,
+                    );
                     stream.flush();
                 }
                 self.metrics.inc_l3_policy_drops();
@@ -625,11 +654,14 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             }
             // Buffer decision in memory WITHOUT blocking flush before `try_write_raw_packet`!
             if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
-                decision_mono_ns = stream.record_decision(
+                decision_mono_ns = stream.record_decision_with_meta(
                     "allow",
                     u64::from(tag.seq),
                     Some(self.audit_path_id),
                     outcome,
+                    &ver_exit_id,
+                    ver_grant_gen,
+                    inner_family,
                 );
             }
             // Final pre-write freshness & authorization re-check right at TUN syscall entry!
@@ -643,7 +675,15 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     expires_at,
                 };
                 if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
-                    stream.record_decision("deny", u64::from(tag.seq), None, deny_out);
+                    stream.record_decision_with_meta(
+                        "deny",
+                        u64::from(tag.seq),
+                        None,
+                        deny_out,
+                        &ver_exit_id,
+                        ver_grant_gen,
+                        inner_family,
+                    );
                     stream.flush();
                 }
                 self.metrics.inc_egress_rejected();
