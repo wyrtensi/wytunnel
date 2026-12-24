@@ -971,6 +971,10 @@ pub struct Ref42Components {
     pub quality_ok: bool,
 }
 
+/// Hard cap on simultaneously active (unexpired) tracked quality measurement IDs per path.
+/// Active IDs are NEVER evicted while unexpired; exceeding this cap explicitly rejects new quality.
+pub const MAX_ACTIVE_SEEN_Q_IDS: usize = 64;
+
 /// Time-bounded indicator matching `reference42.py` in a single local monotonic clock domain.
 #[derive(Clone, Debug)]
 pub struct Ref42Indicator {
@@ -986,6 +990,7 @@ pub struct Ref42Indicator {
     /// Maps seen `measurement_id -> until_us` so replay is blocked throughout the record's full
     /// validity lifetime while expired entries (`until_us <= t`) are pruned to bound memory.
     seen_q_ids: std::collections::HashMap<String, u64>,
+    max_seen_q_ids: usize,
     qrev: i128,
     pub_high: i128,
     seq_high: i128,
@@ -1012,6 +1017,7 @@ impl Ref42Indicator {
             sample: None,
             q: None,
             seen_q_ids: std::collections::HashMap::new(),
+            max_seen_q_ids: MAX_ACTIVE_SEEN_Q_IDS,
             qrev: -1,
             pub_high: -1,
             seq_high: -1,
@@ -1095,6 +1101,11 @@ impl Ref42Indicator {
             && t < q.until_us
             && q.delta_ms.is_some_and(f64::is_finite);
         if valid {
+            if self.seen_q_ids.len() >= self.max_seen_q_ids {
+                // Hard memory cap: NEVER evict unexpired replay protection; reject new quality!
+                self.q = None;
+                return Err("seen_q_ids_capacity_exceeded");
+            }
             self.seen_q_ids.insert(q.measurement_id.clone(), q.until_us);
             self.q = Some(q);
             Ok(())
@@ -2366,5 +2377,156 @@ mod tests {
             ),
             Err("scope_mismatch")
         );
+    }
+
+    #[test]
+    fn lab45_origin() {
+        let sc = Ref42Scope {
+            run: "r45".into(),
+            observer: "obs0".into(),
+            peer: "peer0".into(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let mut ind = Ref42Indicator::new();
+        assert!(ind.bind(1_000, 1, sc.clone(), 50_000_000));
+        let res = ind.quality_checked(
+            2_000,
+            Ref42Quality {
+                scope: Ref42Scope { path: 1, ..sc },
+                measurement_id: "m-wrong-path".into(),
+                is_measured: true,
+                rev: 1,
+                started_us: 1_100,
+                finished_us: 1_500,
+                until_us: 5_000_000,
+                complete: true,
+                delta_ms: Some(0.4),
+            },
+        );
+        assert_eq!(
+            res,
+            Err("scope_mismatch"),
+            "LAB45_ASSERT_ORIGIN: mismatched quality origin scope must be rejected"
+        );
+    }
+
+    #[test]
+    fn lab45_repeat() {
+        let sc = Ref42Scope {
+            run: "r45".into(),
+            observer: "obs0".into(),
+            peer: "peer0".into(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let mut ind = Ref42Indicator::new();
+        assert!(ind.bind(1_000, 1, sc.clone(), 50_000_000));
+        assert!(
+            ind.quality_checked(
+                2_000,
+                Ref42Quality {
+                    scope: sc.clone(),
+                    measurement_id: "m-dup-1".into(),
+                    is_measured: true,
+                    rev: 1,
+                    started_us: 1_100,
+                    finished_us: 1_500,
+                    until_us: 10_000,
+                    complete: true,
+                    delta_ms: Some(0.4),
+                }
+            )
+            .is_ok()
+        );
+        let res = ind.quality_checked(
+            5_000,
+            Ref42Quality {
+                scope: sc,
+                measurement_id: "m-dup-1".into(),
+                is_measured: true,
+                rev: 2,
+                started_us: 1_100,
+                finished_us: 1_500,
+                until_us: 99_000,
+                complete: true,
+                delta_ms: Some(0.4),
+            },
+        );
+        assert_eq!(
+            res,
+            Err("duplicate_measurement_id"),
+            "LAB45_ASSERT_REPEAT: duplicate active measurement_id must be rejected"
+        );
+    }
+
+    #[test]
+    fn lab45_seen_q_ids_hard_cap_preserves_replay_protection() {
+        let sc = Ref42Scope {
+            run: "r45".into(),
+            observer: "obs0".into(),
+            peer: "peer0".into(),
+            generation: 1,
+            binding: 1,
+            path: 0,
+        };
+        let mut ind = Ref42Indicator::new();
+        assert!(ind.bind(1_000, 1, sc.clone(), 50_000_000));
+        // Admit MAX_ACTIVE_SEEN_Q_IDS simultaneous unexpired measurement IDs
+        for i in 0..MAX_ACTIVE_SEEN_Q_IDS {
+            let res = ind.quality_checked(
+                2_000 + i as u64,
+                Ref42Quality {
+                    scope: sc.clone(),
+                    measurement_id: format!("active-{i}"),
+                    is_measured: true,
+                    rev: 1 + i as u64,
+                    started_us: 1_100,
+                    finished_us: 1_500,
+                    until_us: 10_000_000,
+                    complete: true,
+                    delta_ms: Some(0.3),
+                },
+            );
+            assert!(res.is_ok(), "active #{i} must be admitted");
+        }
+        assert_eq!(ind.seen_quality_ids_len(), MAX_ACTIVE_SEEN_Q_IDS);
+
+        // Next brand-new ID while all 64 are still unexpired -> MUST be rejected explicitly!
+        let over = ind.quality_checked(
+            5_000,
+            Ref42Quality {
+                scope: sc.clone(),
+                measurement_id: "active-overflow".into(),
+                is_measured: true,
+                rev: 999,
+                started_us: 1_100,
+                finished_us: 1_500,
+                until_us: 10_000_000,
+                complete: true,
+                delta_ms: Some(0.3),
+            },
+        );
+        assert_eq!(over, Err("seen_q_ids_capacity_exceeded"));
+        assert_eq!(ind.seen_quality_ids_len(), MAX_ACTIVE_SEEN_Q_IDS);
+
+        // Existing active ID #0 MUST STILL be protected from replay (zero eviction!)
+        let replay0 = ind.quality_checked(
+            5_001,
+            Ref42Quality {
+                scope: sc,
+                measurement_id: "active-0".into(),
+                is_measured: true,
+                rev: 1000,
+                started_us: 1_100,
+                finished_us: 1_500,
+                until_us: 10_000_000,
+                complete: true,
+                delta_ms: Some(0.3),
+            },
+        );
+        assert_eq!(replay0, Err("duplicate_measurement_id"));
     }
 }

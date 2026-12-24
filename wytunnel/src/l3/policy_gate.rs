@@ -120,6 +120,8 @@ pub struct PolicyAuditConfig {
     pub writes_source: String,
 }
 
+const MAX_AUDIT_PENDING: usize = 4096;
+
 struct AuditWriterInner {
     writer: BufWriter<File>,
     run_id: String,
@@ -127,10 +129,14 @@ struct AuditWriterInner {
     dropped: u64,
     errors: u64,
     last_mono_ns: u64,
+    pending: VecDeque<String>,
+    max_pending: usize,
     closed: bool,
 }
 
 /// Append-only single-process JSONL audit stream (`open`, data records, `close`).
+/// Recording pushes into a bounded in-memory buffer so blocking file flush NEVER sits between
+/// policy authorization and `try_write_raw_packet`; overflow increments `dropped`.
 pub struct PolicyAuditStream {
     inner: Mutex<AuditWriterInner>,
 }
@@ -141,6 +147,16 @@ fn escape_json_str(s: &str) -> String {
 
 impl PolicyAuditStream {
     pub fn open(path: &Path, role: &str, source: &str, run_id: &str) -> io::Result<Self> {
+        Self::open_with_capacity(path, role, source, run_id, MAX_AUDIT_PENDING)
+    }
+
+    pub fn open_with_capacity(
+        path: &Path,
+        role: &str,
+        source: &str,
+        run_id: &str,
+        max_pending: usize,
+    ) -> io::Result<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -170,9 +186,38 @@ impl PolicyAuditStream {
                 dropped: 0,
                 errors: 0,
                 last_mono_ns: mono_ns,
+                pending: VecDeque::with_capacity(max_pending.min(256)),
+                max_pending: max_pending.max(1),
                 closed: false,
             }),
         })
+    }
+
+    fn drain_locked(g: &mut AuditWriterInner) {
+        while let Some(line) = g.pending.pop_front() {
+            if writeln!(g.writer, "{line}").is_ok() {
+                g.rows += 1;
+            } else {
+                g.errors += 1;
+                g.dropped += 1;
+            }
+        }
+        if g.writer.flush().is_err() {
+            g.errors += 1;
+        }
+    }
+
+    /// Flushes all buffered audit lines to disk outside the decision->write critical window.
+    pub fn flush(&self) {
+        if let Ok(mut g) = self.inner.lock() {
+            Self::drain_locked(&mut g);
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64, u64) {
+        self.inner
+            .lock()
+            .map_or((0, 0, 1), |g| (g.rows, g.dropped, g.errors))
     }
 
     pub fn record_decision(
@@ -190,6 +235,10 @@ impl PolicyAuditStream {
         }
         let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
         g.last_mono_ns = mono_ns;
+        if g.pending.len() >= g.max_pending {
+            g.dropped += 1;
+            return mono_ns;
+        }
         let path_json = path_id.map_or_else(|| "null".to_string(), |p| p.to_string());
         let line = format!(
             "{{\"event\":\"{}\",\"run\":\"{}\",\"id\":{},\"path\":{},\"policy_rev\":{},\"reason\":\"{}\",\"decision_epoch_sec\":{},\"expires_at\":{},\"mono_ns\":{}}}",
@@ -203,12 +252,7 @@ impl PolicyAuditStream {
             outcome.expires_at,
             mono_ns,
         );
-        if writeln!(g.writer, "{line}").is_ok() && g.writer.flush().is_ok() {
-            g.rows += 1;
-        } else {
-            g.errors += 1;
-            g.dropped += 1;
-        }
+        g.pending.push_back(line);
         mono_ns
     }
 
@@ -220,6 +264,7 @@ impl PolicyAuditStream {
         bytes: usize,
         expected_bytes: usize,
         decision_mono_ns: u64,
+        pre_write_mono_ns: u64,
         decision_epoch_sec: u64,
         write_epoch_sec: u64,
         expires_at: u64,
@@ -232,28 +277,28 @@ impl PolicyAuditStream {
         }
         let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
         g.last_mono_ns = mono_ns;
+        if g.pending.len() >= g.max_pending {
+            g.dropped += 1;
+            return;
+        }
         let boundary_crossed =
             expires_at > 0 && decision_epoch_sec < expires_at && write_epoch_sec >= expires_at;
         let line = format!(
-            "{{\"event\":\"tun_write_ok\",\"run\":\"{}\",\"id\":{},\"path\":{},\"bytes\":{},\"expected_bytes\":{},\"decision_mono_ns\":{},\"decision_epoch_sec\":{},\"write_epoch_sec\":{},\"expires_at\":{},\"boundary_crossed\":{},\"mono_ns\":{}}}",
+            "{{\"event\":\"tun_write_ok\",\"run\":\"{}\",\"id\":{},\"path\":{},\"bytes\":{},\"expected_bytes\":{},\"decision_mono_ns\":{},\"pre_write_mono_ns\":{},\"decision_epoch_sec\":{},\"write_epoch_sec\":{},\"expires_at\":{},\"boundary_crossed\":{},\"mono_ns\":{}}}",
             escape_json_str(&g.run_id),
             id,
             path_id,
             bytes,
             expected_bytes,
             decision_mono_ns,
+            pre_write_mono_ns,
             decision_epoch_sec,
             write_epoch_sec,
             expires_at,
             boundary_crossed,
             mono_ns,
         );
-        if writeln!(g.writer, "{line}").is_ok() && g.writer.flush().is_ok() {
-            g.rows += 1;
-        } else {
-            g.errors += 1;
-            g.dropped += 1;
-        }
+        g.pending.push_back(line);
     }
 
     pub fn close(&self) {
@@ -263,6 +308,7 @@ impl PolicyAuditStream {
         if g.closed {
             return;
         }
+        Self::drain_locked(&mut g);
         g.closed = true;
         let mono_ns = monotonic_now_ns().max(g.last_mono_ns);
         g.last_mono_ns = mono_ns;
@@ -579,6 +625,9 @@ impl HotPolicyHolder {
     }
 
     /// Reads and validates `policy.hwm` and `policy.hwm.init` while holding `LOCK_EX`.
+    /// If `policy.hwm` already exists while `policy.hwm.init` is still `v1:pending` (or missing,
+    /// e.g. after a crash between HWM rename and init-marker commit), repairs `policy.hwm.init`
+    /// durably to `v1:committed` before returning so any subsequent HWM loss is detected.
     fn read_locked_hwm_state(
         &self,
         allow_init_create: bool,
@@ -589,6 +638,20 @@ impl HotPolicyHolder {
         if hwm_exists {
             let text = fs::read_to_string(&self.hwm_path).map_err(|_| "hwm_read_failed")?;
             let rec = HwmRecord::parse(&text)?;
+            let marker_committed = init_exists
+                && fs::read_to_string(&self.init_marker_path)
+                    .ok()
+                    .is_some_and(|m| m.trim() == "v1:committed");
+            if !marker_committed {
+                atomic_write_durable(
+                    &self.state_dir,
+                    &self.init_marker_path,
+                    b"v1:committed\n",
+                    #[cfg(test)]
+                    None,
+                )
+                .map_err(|_| "init_commit_repair_failed")?;
+            }
             return Ok(Some(rec));
         }
 
@@ -618,7 +681,8 @@ impl HotPolicyHolder {
     }
 
     /// Reads confirmed disk HWM under lock so sibling processes observe new persisted minimums
-    /// in `/status` without modifying their active snapshot until a newer policy is loaded.
+    /// immediately; if disk HWM exceeds the active snapshot version, releases fail closed
+    /// (`policy_superseded_by_hwm`) until the process loads a valid snapshot `>= hwm_version`.
     fn sync_hwm_floor(&mut self) {
         if !self.state_dir.exists() {
             return;
@@ -647,12 +711,21 @@ impl HotPolicyHolder {
     fn reload_if_changed(&mut self, now_sec: u64) -> io::Result<bool> {
         let raw = match fs::read(&self.path) {
             Ok(b) => b,
-            Err(_) => return Ok(false),
+            Err(_) => {
+                self.sync_hwm_floor();
+                return Ok(false);
+            }
         };
         if self.snapshot.is_some()
             && self.state_ok
             && self.last_bytes.as_deref() == Some(raw.as_slice())
         {
+            // Fast check for sibling HWM floor advancement without taking flock on idle steady state.
+            let disk_hwm_line = fs::read_to_string(&self.hwm_path).ok();
+            let expected_line = self.hwm.as_ref().map(HwmRecord::format_line);
+            if disk_hwm_line != expected_line {
+                self.sync_hwm_floor();
+            }
             return Ok(false);
         }
         let Ok(text) = std::str::from_utf8(&raw) else {
@@ -765,8 +838,22 @@ impl HotPolicyHolder {
         Ok(true)
     }
 
+    fn confirmed_hwm_version(&self) -> u64 {
+        self.hwm.as_ref().map_or(0, |r| r.version)
+    }
+
+    fn snapshot_checked(&self) -> Result<&RoutingPolicySnapshot, &'static str> {
+        let Some(snap) = self.snapshot.as_deref() else {
+            return Err("policy_unavailable");
+        };
+        if snap.version < self.confirmed_hwm_version() {
+            return Err("policy_superseded_by_hwm");
+        }
+        Ok(snap)
+    }
+
     fn snapshot(&self) -> Option<&RoutingPolicySnapshot> {
-        self.snapshot.as_deref()
+        self.snapshot_checked().ok()
     }
 
     fn active_version(&self) -> u64 {
@@ -775,7 +862,7 @@ impl HotPolicyHolder {
 
     #[cfg(test)]
     fn hwm_version(&self) -> u64 {
-        self.hwm.as_ref().map_or(0, |r| r.version)
+        self.confirmed_hwm_version()
     }
 
     #[cfg(test)]
@@ -937,15 +1024,18 @@ impl<T> LivePolicyTxGate<T> {
                 .set_l3_policy_version(self.holder.active_version());
         }
         let active_ver = self.holder.active_version();
-        let Some(snap) = self.holder.snapshot() else {
-            self.metrics.inc_dp_queue_drop_policy();
-            return Err(PolicyDecisionOutcome {
-                allowed: false,
-                policy_version: active_ver,
-                reason: "policy_unavailable",
-                decision_epoch_sec: now_sec,
-                expires_at: 0,
-            });
+        let snap = match self.holder.snapshot_checked() {
+            Ok(s) => s,
+            Err(reason) => {
+                self.metrics.inc_dp_queue_drop_policy();
+                return Err(PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: active_ver,
+                    reason,
+                    decision_epoch_sec: now_sec,
+                    expires_at: 0,
+                });
+            }
         };
         let (key, ep) = match resolve_packet_and_exit(
             snap,
@@ -1303,20 +1393,38 @@ impl LiveEgressVerifier {
         ctx: &PacketRouteContext,
         now_sec: u64,
     ) -> PolicyDecisionOutcome {
-        if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
+        self.verify_inbound_release_with_clock(ctx, || now_sec)
+    }
+
+    /// Same as [`verify_inbound_release`], re-sampling `now_sec_fn()` AFTER `reload_if_changed`
+    /// so a slow policy read can NEVER authorize using a stale pre-read timestamp.
+    pub fn verify_inbound_release_with_clock<FSec>(
+        &mut self,
+        ctx: &PacketRouteContext,
+        now_sec_fn: FSec,
+    ) -> PolicyDecisionOutcome
+    where
+        FSec: Fn() -> u64,
+    {
+        let pre_sec = now_sec_fn();
+        if self.holder.reload_if_changed(pre_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
         }
+        let now_sec = now_sec_fn();
         let active_ver = self.holder.active_version();
-        let Some(snap) = self.holder.snapshot() else {
-            self.metrics.inc_egress_rejected();
-            return PolicyDecisionOutcome {
-                allowed: false,
-                policy_version: active_ver,
-                reason: "policy_unavailable",
-                decision_epoch_sec: now_sec,
-                expires_at: 0,
-            };
+        let snap = match self.holder.snapshot_checked() {
+            Ok(s) => s,
+            Err(reason) => {
+                self.metrics.inc_egress_rejected();
+                return PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: active_ver,
+                    reason,
+                    decision_epoch_sec: now_sec,
+                    expires_at: 0,
+                };
+            }
         };
         let (key, ep) = match resolve_packet_and_exit(
             snap,
@@ -1362,6 +1470,32 @@ impl LiveEgressVerifier {
                 }
             }
         }
+    }
+
+    /// Final in-memory freshness and authorization re-check right at the entry of `try_write_raw_packet`
+    /// so any delay between initial decision and TUN write cannot release an expired or superseded packet.
+    pub fn recheck_fresh_before_write(
+        &self,
+        ctx: &PacketRouteContext,
+        now_sec: u64,
+    ) -> Result<(), &'static str> {
+        let snap = self.holder.snapshot_checked()?;
+        let (key, ep) = resolve_packet_and_exit(
+            snap,
+            ctx,
+            &self.exit_id,
+            self.expected_action,
+            self.expected_public_ip,
+            now_sec,
+        )?;
+        let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
+        let grant = build_grant(snap, key, ep);
+        snap.verify_egress_release(&grant, expected_ip, now_sec)
+            .map_err(PolicyDropReason::as_str)
+    }
+
+    pub fn confirmed_hwm_version(&self) -> u64 {
+        self.holder.confirmed_hwm_version()
     }
 }
 
@@ -1431,12 +1565,19 @@ fn resolve_packet_and_exit<'a>(
     let Some(ep) = snap.exits.get(exit_id) else {
         return Err(PolicyDropReason::PinnedExitUnavailable.as_str());
     };
-    let Some(key) = snap
+    let active_keys: Vec<&ClientKey> = snap
         .keys
         .values()
-        .find(|k| !k.revoked && k.client_ip == ctx.client_ip)
-        .or_else(|| snap.keys.values().find(|k| k.client_ip == ctx.client_ip))
-    else {
+        .filter(|k| !k.revoked && k.client_ip == ctx.client_ip)
+        .collect();
+    if active_keys.len() > 1 {
+        return Err("ambiguous_client_ip");
+    }
+    let key = if let Some(&k) = active_keys.first() {
+        k
+    } else if let Some(k) = snap.keys.values().find(|k| k.client_ip == ctx.client_ip) {
+        k
+    } else {
         return Err(PolicyDropReason::UnknownOrRevokedKey.as_str());
     };
     let decision = snap.resolve(&RouteQuery {
@@ -2367,6 +2508,580 @@ mod tests {
             assert_eq!(check_v7.hwm_version(), 8);
             assert_eq!(check_v7.active_version(), 0);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab45_action() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_act_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip_br = Ipv4Addr::new(192, 0, 2, 10);
+        let pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=same-exit bridge=br-1 node=br-1 country=RU ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
+             scope level=global id=* allow_countries=RU allow_local_bridge=true\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_local:same-exit\n"
+        );
+        fs::write(&pol_path, pol).unwrap();
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: None,
+            init_state: true,
+            exit_id: "same-exit".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip_br),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let res = gate.enqueue(
+            ctx_tcp(
+                Ipv4Addr::new(10, 240, 0, 2),
+                Ipv4Addr::new(198, 18, 1, 55),
+                443,
+            ),
+            100,
+            1,
+            now,
+            Instant::now(),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            res.is_err() && res.unwrap_err().reason == "action_mismatch",
+            "LAB45_ASSERT_ACTION: ForwardL3 gate must reject LocalBridge even on identical exit_id"
+        );
+    }
+
+    #[test]
+    fn lab45_destination() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_dst_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip_de = Ipv4Addr::new(198, 51, 100, 1);
+        let pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=tcp:198.18.0.10/32:8443 action=drop\n\
+             rule key=alice-k match=default action=pin_ip:de-1a\n"
+        );
+        fs::write(&pol_path, pol).unwrap();
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: None,
+            init_state: true,
+            exit_id: "de-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip_de),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(198, 18, 0, 10);
+        assert!(
+            gate.enqueue(ctx_tcp(alice, dst, 443), 100, 1, now, Instant::now())
+                .is_ok()
+        );
+        let dropped = gate.enqueue(ctx_tcp(alice, dst, 8443), 100, 2, now, Instant::now());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            dropped.is_err(),
+            "LAB45_ASSERT_DESTINATION: real dst_ip/dport rule tcp:198.18.0.10/32:8443 must deny"
+        );
+    }
+
+    #[test]
+    fn lab45_exit_reason() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_exit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        // Same public_ip, node_id, bridge_id, country, tunnel_if — ONLY exit_id differs (de-1a vs de-1b)!
+        // That guarantees disabling `resolved_exit != exit_id` would actually ADMIT the packet!
+        let ip_shared = Ipv4Addr::new(198, 51, 100, 1);
+        let pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_shared} if=wl3c0 status=healthy geo=verified\n\
+             exit id=de-1b bridge=br-1 node=de-1 country=DE ip={ip_shared} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:de-1b\n"
+        );
+        fs::write(&pol_path, pol).unwrap();
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: None,
+            init_state: true,
+            exit_id: "de-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip_shared),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let res = gate.enqueue(
+            ctx_tcp(
+                Ipv4Addr::new(10, 240, 0, 2),
+                Ipv4Addr::new(198, 18, 0, 10),
+                443,
+            ),
+            100,
+            1,
+            now,
+            Instant::now(),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            res.is_err() && res.unwrap_err().reason == "exit_mismatch",
+            "LAB45_ASSERT_EXIT_REASON: mismatched exit_id must be denied with exit_mismatch"
+        );
+    }
+
+    #[test]
+    fn lab45_pending() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_pend_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip_de = Ipv4Addr::new(198, 51, 100, 1);
+        let pol1 = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:de-1a\n"
+        );
+        fs::write(&pol_path, &pol1).unwrap();
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path.clone(),
+            state_dir: None,
+            init_state: true,
+            exit_id: "de-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip_de),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let t0 = Instant::now();
+        let ctx = ctx_tcp(
+            Ipv4Addr::new(10, 240, 0, 2),
+            Ipv4Addr::new(198, 18, 0, 10),
+            443,
+        );
+        assert!(gate.enqueue(ctx, 100, 1, now, t0).is_ok());
+        let (_p, grant, qctx, enq_at, _) = gate.dequeue_next_with_grant(now, t0).unwrap();
+
+        let pol2 = pol1
+            .replace("version=1", "version=2")
+            .replace("revoked=false", "revoked=true");
+        fs::write(&pol_path, pol2).unwrap();
+        let res = gate.reauthorize_pending_release(&grant, &qctx, enq_at, || now, || t0);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            res.is_err(),
+            "LAB45_ASSERT_PENDING: pending packet must be denied on pre-release re-authorization after revocation"
+        );
+    }
+
+    #[test]
+    fn lab45_persist() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_pers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let state_dir = dir.join("state");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        write_test_policy(&pol_path, 1, false, ip1);
+        let mut h = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir),
+            true,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h.active_version(), 1);
+        write_test_policy(&pol_path, 2, false, ip1);
+        h.persist_hook = Some(Arc::new(|stage| {
+            if stage == PersistHookStage::BeforeRename {
+                Err(io::Error::other("injected_persist_failure"))
+            } else {
+                Ok(())
+            }
+        }));
+        let changed = h.reload_if_changed(now).unwrap();
+        let active = h.active_version();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            !changed && active == 1,
+            "LAB45_ASSERT_PERSIST: failed HWM persist must never activate unpersisted snapshot"
+        );
+    }
+
+    #[test]
+    fn lab45_two_writers() {
+        use std::sync::Barrier;
+        let dir = std::env::temp_dir().join(format!("wt_l45_2w_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let ip2 = Ipv4Addr::new(203, 0, 113, 22);
+        let now = now_epoch_sec();
+
+        for order in [0u8, 1u8] {
+            let pol_init = dir.join(format!("init_{order}.txt"));
+            let pol_v7 = dir.join(format!("v7_{order}.txt"));
+            let pol_v8 = dir.join(format!("v8_{order}.txt"));
+            write_test_policy(&pol_init, 6, false, ip1);
+            write_test_policy(&pol_v7, 7, false, ip1);
+            write_test_policy(&pol_v8, 8, false, ip2);
+
+            let state_dir = dir.join(format!("state_{order}"));
+            let _seed = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(state_dir.clone()),
+                true,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+
+            let mut h_first = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(state_dir.clone()),
+                false,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            let mut h_second = HotPolicyHolder::open(
+                pol_init.clone(),
+                Some(state_dir.clone()),
+                false,
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            if order == 0 {
+                h_first.path = pol_v7.clone();
+                h_second.path = pol_v8.clone();
+            } else {
+                h_first.path = pol_v8.clone();
+                h_second.path = pol_v7.clone();
+            }
+            let bar = Arc::new(Barrier::new(2));
+            let b_hook = bar.clone();
+            h_first.persist_hook = Some(Arc::new(move |stage| {
+                if stage == PersistHookStage::AfterLockRead {
+                    b_hook.wait();
+                }
+                Ok(())
+            }));
+            let t1 = std::thread::spawn(move || {
+                let c = h_first.reload_if_changed(now).unwrap();
+                (c, h_first.active_version(), h_first.hwm_version())
+            });
+            bar.wait();
+            let t2 = std::thread::spawn(move || {
+                let c = h_second.reload_if_changed(now).unwrap();
+                let snap_superseded = h_second.snapshot_checked().err();
+                (
+                    c,
+                    h_second.active_version(),
+                    h_second.hwm_version(),
+                    snap_superseded,
+                )
+            });
+            let r1 = t1.join().unwrap();
+            let r2 = t2.join().unwrap();
+            if order == 0 {
+                assert_eq!(
+                    r1,
+                    (true, 7, 7),
+                    "LAB45_ASSERT_TWO_WRITERS: order 0 first writer"
+                );
+                assert_eq!(
+                    r2,
+                    (true, 8, 8, None),
+                    "LAB45_ASSERT_TWO_WRITERS: order 0 second writer"
+                );
+            } else {
+                assert_eq!(
+                    r1,
+                    (true, 8, 8),
+                    "LAB45_ASSERT_TWO_WRITERS: order 1 v8 writer"
+                );
+                assert_eq!(
+                    r2,
+                    (false, 6, 8, Some("policy_superseded_by_hwm")),
+                    "LAB45_ASSERT_TWO_WRITERS: order 1 v7 writer must re-read v8 under lock and supersede active v6"
+                );
+            }
+            // Active reader still on v6 MUST NOT release once v8 is confirmed on disk!
+            let mut reader = LivePolicyTxGate::<u32>::open(
+                &LivePolicyConfig {
+                    policy_path: pol_init.clone(),
+                    state_dir: Some(state_dir.clone()),
+                    init_state: false,
+                    exit_id: "nl-1a".into(),
+                    expected_action: ExpectedRouteAction::ForwardL3,
+                    expected_public_ip: Some(ip1),
+                    queue_limits: PolicyQueueLimits::default(),
+                    audit: None,
+                },
+                Metrics::new("client", "l3", false, None, 1),
+            )
+            .unwrap();
+            let enq = reader.enqueue(
+                ctx_udp(
+                    Ipv4Addr::new(10, 240, 0, 2),
+                    Ipv4Addr::new(198, 51, 100, 10),
+                    443,
+                ),
+                100,
+                1,
+                now,
+                Instant::now(),
+            );
+            assert!(
+                enq.is_err(),
+                "LAB45_ASSERT_TWO_WRITERS: old v6 reader must not release after v8 confirmed"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab45_hwm_recovery_matrix() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let state_dir = dir.join("state");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        write_test_policy(&pol_path, 1, false, ip1);
+
+        // 1) Clean first start -> committed v1
+        let h1 = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            true,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h1.active_version(), 1);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("policy.hwm.init"))
+                .unwrap()
+                .trim(),
+            "v1:committed"
+        );
+
+        // 2) Simulate crash between policy.hwm write and init_marker commit: revert marker to v1:pending
+        //    while valid policy.hwm exists -> restart MUST load v1 AND repair marker to v1:committed!
+        fs::write(state_dir.join("policy.hwm.init"), "v1:pending\n").unwrap();
+        let h2 = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            false,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h2.active_version(), 1);
+        assert_eq!(h2.hwm_version(), 1);
+        assert_eq!(
+            fs::read_to_string(state_dir.join("policy.hwm.init"))
+                .unwrap()
+                .trim(),
+            "v1:committed",
+            "restart must repair pending marker to committed when valid HWM exists"
+        );
+
+        // 3) Now delete policy.hwm AFTER marker repair -> loss MUST be detected -> fail closed even with init_state=true!
+        fs::remove_file(state_dir.join("policy.hwm")).unwrap();
+        let h3 = HotPolicyHolder::open(
+            pol_path.clone(),
+            Some(state_dir.clone()),
+            true,
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(h3.active_version(), 0);
+        assert_eq!(h3.last_state_error(), Some("missing_hwm_state"));
+
+        // 4) Sibling advances HWM from v6 to v8 -> active v6 LiveEgressVerifier IMMEDIATELY refuses release!
+        let sib_dir = dir.join("sib_state");
+        let pol_v6 = dir.join("pol_v6.txt");
+        let pol_v8 = dir.join("pol_v8.txt");
+        write_test_policy(&pol_v6, 6, false, ip1);
+        write_test_policy(&pol_v8, 8, false, ip1);
+        let cfg_v6 = LivePolicyConfig {
+            policy_path: pol_v6.clone(),
+            state_dir: Some(sib_dir.clone()),
+            init_state: true,
+            exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut ver_v6 =
+            LiveEgressVerifier::open(&cfg_v6, Metrics::new("server", "l3", false, None, 1))
+                .unwrap();
+        let pkt_ctx = ctx_udp(
+            Ipv4Addr::new(10, 240, 0, 2),
+            Ipv4Addr::new(198, 51, 100, 10),
+            443,
+        );
+        assert!(ver_v6.verify_inbound_release(&pkt_ctx, now).allowed);
+
+        // Sibling process commits v8 into shared sib_dir!
+        let _sib_v8 = HotPolicyHolder::open(
+            pol_v8.clone(),
+            Some(sib_dir.clone()),
+            false,
+            Metrics::new("server", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert_eq!(_sib_v8.hwm_version(), 8);
+
+        // Active v6 verifier checks same packet -> immediately sees HWM=8 > active=6 -> DENIED (policy_superseded_by_hwm)!
+        let out = ver_v6.verify_inbound_release(&pkt_ctx, now);
+        assert!(!out.allowed);
+        assert_eq!(out.reason, "policy_superseded_by_hwm");
+        assert_eq!(out.policy_version, 6);
+        assert_eq!(ver_v6.confirmed_hwm_version(), 8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab45_ambiguous_client_ip_dest_country_and_user_switch() {
+        let dir = std::env::temp_dir().join(format!("wt_l45_a6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip_de = Ipv4Addr::new(198, 51, 100, 1);
+
+        // 1) Duplicate active client_ip across two keys -> rejected at publish AND in resolve_packet_and_exit!
+        let dup_pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             key id=mallory-k user=mallory client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:de-1a\n\
+             rule key=mallory-k match=default action=pin_ip:de-1a\n"
+        );
+        let snap_dup = RoutingPolicySnapshot::parse_str(&dup_pol).unwrap();
+        assert!(snap_dup.validate_for_publish().is_err());
+        let ctx = ctx_tcp(
+            Ipv4Addr::new(10, 240, 0, 2),
+            Ipv4Addr::new(198, 18, 0, 10),
+            443,
+        );
+        assert_eq!(
+            resolve_packet_and_exit(
+                &snap_dup,
+                &ctx,
+                "de-1a",
+                ExpectedRouteAction::ForwardL3,
+                Some(ip_de),
+                now
+            ),
+            Err("ambiguous_client_ip")
+        );
+
+        // 2) Destination country vs exit country: rule requires country:RU without geo_cidrs -> rejected!
+        let missing_geo_pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=country:RU action=pin_ip:de-1a\n"
+        );
+        let pol_path = dir.join("missing_geo.txt");
+        fs::write(&pol_path, &missing_geo_pol).unwrap();
+        let mut g_miss = LivePolicyTxGate::<u32>::open(
+            &LivePolicyConfig {
+                policy_path: pol_path,
+                state_dir: Some(dir.join("s_miss")),
+                init_state: true,
+                exit_id: "de-1a".into(),
+                expected_action: ExpectedRouteAction::ForwardL3,
+                expected_public_ip: Some(ip_de),
+                queue_limits: PolicyQueueLimits::default(),
+                audit: None,
+            },
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        assert!(g_miss.enqueue(ctx, 100, 1, now, Instant::now()).is_err());
+
+        // 3) User switch on same client_ip while packet is waiting -> denied (flow_revoked)!
+        let sw_path = dir.join("switch.txt");
+        let pol_alice = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:de-1a\n"
+        );
+        fs::write(&sw_path, &pol_alice).unwrap();
+        let mut g_sw = LivePolicyTxGate::<u32>::open(
+            &LivePolicyConfig {
+                policy_path: sw_path.clone(),
+                state_dir: Some(dir.join("s_sw")),
+                init_state: true,
+                exit_id: "de-1a".into(),
+                expected_action: ExpectedRouteAction::ForwardL3,
+                expected_public_ip: Some(ip_de),
+                queue_limits: PolicyQueueLimits::default(),
+                audit: None,
+            },
+            Metrics::new("client", "l3", false, None, 1),
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        assert!(g_sw.enqueue(ctx, 100, 1, now, t0).is_ok());
+        let (_p, grant_alice, qctx, enq_at, _) = g_sw.dequeue_next_with_grant(now, t0).unwrap();
+
+        // v2 reassigns 10.240.0.2 to bob!
+        let pol_bob = format!(
+            "meta version=2 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=DE\n\
+             key id=bob-k user=bob client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             rule key=bob-k match=default action=pin_ip:de-1a\n"
+        );
+        fs::write(&sw_path, pol_bob).unwrap();
+        let err = g_sw
+            .reauthorize_pending_release(&grant_alice, &qctx, enq_at, || now, || t0)
+            .unwrap_err();
+        assert_eq!(err.1.reason, "flow_revoked");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,7 @@
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
 use crate::l3::RustPacerConfig;
-use crate::l3::confidence::parse_diag_probe_tag;
+use crate::l3::confidence::{monotonic_now_ns, parse_diag_probe_tag};
 use crate::l3::policy::QueuedPacketGrant;
 use crate::l3::policy_gate::{
     LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, PacketRouteContext, PolicyAuditStream,
@@ -587,7 +587,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         }
     }
 
-    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, now_sec: u64) -> bool {
+    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
         let check_src = matches!(self.role, L3Role::Server);
         let info = match validate_ipv4_packet(&payload, self.mtu, &self.cidr_policy, check_src) {
             Ok(i) => i,
@@ -607,28 +607,52 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         } else {
             None
         };
+        let ctx = PacketRouteContext::from_validated(&info);
         let mut decision_mono_ns = 0u64;
-        let mut decision_epoch_sec = now_sec;
+        let mut decision_epoch_sec = (self.epoch_clock)();
         let mut expires_at = 0u64;
         if let Some(ref mut verifier) = self.egress_verifier {
-            let ctx = PacketRouteContext::from_validated(&info);
-            let outcome = verifier.verify_inbound_release(&ctx, now_sec);
+            let outcome = verifier.verify_inbound_release_with_clock(&ctx, || (self.epoch_clock)());
             decision_epoch_sec = outcome.decision_epoch_sec;
             expires_at = outcome.expires_at;
-            if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
-                let (ev, path) = if outcome.allowed {
-                    ("allow", Some(self.audit_path_id))
-                } else {
-                    ("deny", None)
-                };
-                decision_mono_ns = stream.record_decision(ev, u64::from(tag.seq), path, outcome);
-            }
             if !outcome.allowed {
+                if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
+                    stream.record_decision("deny", u64::from(tag.seq), None, outcome);
+                    stream.flush();
+                }
+                self.metrics.inc_l3_policy_drops();
+                return false;
+            }
+            // Buffer decision in memory WITHOUT blocking flush before `try_write_raw_packet`!
+            if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
+                decision_mono_ns = stream.record_decision(
+                    "allow",
+                    u64::from(tag.seq),
+                    Some(self.audit_path_id),
+                    outcome,
+                );
+            }
+            // Final pre-write freshness & authorization re-check right at TUN syscall entry!
+            let pre_write_sec = (self.epoch_clock)();
+            if let Err(reason) = verifier.recheck_fresh_before_write(&ctx, pre_write_sec) {
+                let deny_out = PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: outcome.policy_version,
+                    reason,
+                    decision_epoch_sec: pre_write_sec,
+                    expires_at,
+                };
+                if let (Some(stream), Some(tag)) = (self.audit_decisions.as_ref(), tag_opt) {
+                    stream.record_decision("deny", u64::from(tag.seq), None, deny_out);
+                    stream.flush();
+                }
+                self.metrics.inc_egress_rejected();
                 self.metrics.inc_l3_policy_drops();
                 return false;
             }
         }
-        match self.try_write_raw_packet(&payload[..info.total_len]) {
+        let pre_write_mono_ns = monotonic_now_ns();
+        let res = match self.try_write_raw_packet(&payload[..info.total_len]) {
             Ok(written) if written == info.total_len => {
                 if let (Some(stream), Some(tag)) = (self.audit_writes.as_ref(), tag_opt) {
                     let write_epoch_sec = (self.epoch_clock)();
@@ -638,6 +662,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                         written,
                         info.total_len,
                         decision_mono_ns,
+                        pre_write_mono_ns,
                         decision_epoch_sec,
                         write_epoch_sec,
                         expires_at,
@@ -657,11 +682,25 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 );
                 false
             }
+        };
+        // Flush buffered audit streams AFTER try_write_raw_packet returns (never between check & write!).
+        if let Some(ref stream) = self.audit_decisions {
+            stream.flush();
         }
+        if let Some(ref stream) = self.audit_writes {
+            stream.flush();
+        }
+        res
     }
 
     fn on_reap_tick(&mut self, now_sec: u64) {
         self.metrics.flush_diag();
+        if let Some(ref stream) = self.audit_decisions {
+            stream.flush();
+        }
+        if let Some(ref stream) = self.audit_writes {
+            stream.flush();
+        }
         if let Some(ref mut gate) = self.tx_gate {
             let cancelled = gate.refresh_and_purge_collecting(now_sec, Instant::now());
             for (dpkt, outcome) in cancelled {
@@ -1371,6 +1410,131 @@ mod tests {
         assert!(!wr_txt.contains("\"id\":3,"));
         assert!(wr_txt.contains("\"id\":4,") && wr_txt.contains("\"boundary_crossed\":true"));
         assert!(wr_txt.contains("\"rows\":2,\"complete\":true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lab45_pre_write_freshness_and_nonblocking_audit() {
+        use crate::l3::policy_gate::{
+            ExpectedRouteAction, PolicyAuditConfig, PolicyAuditStream, PolicyQueueLimits,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct CountingWriteSource {
+            writes: Arc<AtomicU64>,
+        }
+        impl L3RawSource for CountingWriteSource {
+            async fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+            fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(pkt.len())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("wt_l45_prewr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let dec_path = dir.join("dec.jsonl");
+        let wr_path = dir.join("wr.jsonl");
+
+        let base_sec = now_epoch_sec();
+        let exp_at = base_sec + 10;
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        write_lab41_policy(&pol_path, 1, base_sec - 10, exp_at, false, 1, ip1);
+
+        // Clock ticks:
+        // Call 1 (initial decision_epoch_sec) = exp_at - 1
+        // Call 2 (pre_sec before reload)      = exp_at - 1
+        // Call 3 (post-reload verify)         = exp_at - 1 (decision allows!)
+        // Call 4 (pre-write final recheck!)   = exp_at     (EXPIRED right before try_write_raw_packet -> MUST ABORT!)
+        let call_idx = Arc::new(AtomicU64::new(0));
+        let writes = Arc::new(AtomicU64::new(0));
+        let metrics = Metrics::new("server", "l3", false, None, 1);
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: Some(dir.join("state")),
+            init_state: true,
+            exit_id: "nl-1a".to_string(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: Some(PolicyAuditConfig {
+                run_id: "R45".to_string(),
+                path_id: 0,
+                decisions_path: Some(dec_path.clone()),
+                decisions_source: "srv-dec".to_string(),
+                writes_path: Some(wr_path.clone()),
+                writes_source: "srv-wr".to_string(),
+            }),
+        };
+        let verifier = LiveEgressVerifier::open(&cfg, metrics.clone()).unwrap();
+        let dec_stream = PolicyAuditStream::open(&dec_path, "decisions", "srv-dec", "R45").unwrap();
+        let wr_stream = PolicyAuditStream::open(&wr_path, "writes", "srv-wr", "R45").unwrap();
+        let ci = call_idx.clone();
+        let mut tun = L3TunIo {
+            name: "wl45_srv".to_string(),
+            source: CountingWriteSource {
+                writes: writes.clone(),
+            },
+            role: L3Role::Server,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: None,
+            egress_verifier: Some(verifier),
+            audit_path_id: 0,
+            audit_decisions: Some(dec_stream),
+            audit_writes: Some(wr_stream),
+            rust_pacer: None,
+            pending_paced: None,
+            epoch_clock: Arc::new(move || {
+                let k = ci.fetch_add(1, Ordering::Relaxed);
+                if k >= 3 { exp_at } else { exp_at - 1 }
+            }),
+        };
+
+        let mut pkt = make_ipv4_udp_pkt(
+            Ipv4Addr::new(10, 240, 0, 2),
+            Ipv4Addr::new(198, 51, 100, 10),
+            7,
+            64,
+        );
+        pkt[24..26].copy_from_slice(&44u16.to_be_bytes());
+        pkt[28..32].copy_from_slice(b"W41P");
+        pkt[40..44].copy_from_slice(&7u32.to_be_bytes());
+
+        // Even though caller passed stale `exp_at - 1`, pre-write check sees `exp_at` -> ABORTED before try_write_packet!
+        assert!(!tun.deliver_inbound(1, pkt, exp_at - 1).await);
+        assert_eq!(
+            writes.load(Ordering::Relaxed),
+            0,
+            "try_write_packet must NOT be called after expiry"
+        );
+        tun.shutdown();
+
+        // Also test bounded non-blocking audit stream overflow drops accounting!
+        let ov_path = dir.join("ov.jsonl");
+        let ov_stream =
+            PolicyAuditStream::open_with_capacity(&ov_path, "decisions", "ov", "R45", 2).unwrap();
+        let out_ok = PolicyDecisionOutcome {
+            allowed: true,
+            policy_version: 1,
+            reason: "ok",
+            decision_epoch_sec: base_sec,
+            expires_at: exp_at,
+        };
+        ov_stream.record_decision("allow", 1, Some(0), out_ok);
+        ov_stream.record_decision("allow", 2, Some(0), out_ok);
+        ov_stream.record_decision("allow", 3, Some(0), out_ok); // overflows capacity=2 -> dropped!
+        ov_stream.flush();
+        assert_eq!(ov_stream.stats(), (2, 1, 0));
+        ov_stream.close();
 
         let _ = std::fs::remove_dir_all(&dir);
     }
