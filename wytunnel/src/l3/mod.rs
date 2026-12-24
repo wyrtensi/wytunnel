@@ -643,6 +643,7 @@ mod tests {
             bind_ip: None,
             raw_fwmark: None,
             uni_tcp_port: None,
+            udp_port: 4500,
         }
     }
 

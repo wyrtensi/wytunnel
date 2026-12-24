@@ -230,6 +230,9 @@ pub fn build_rx_bpf_filter(
                 u32::from(listen_port),
             ));
         }
+        TransportKind::Udp => {
+            return vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)];
+        }
     }
 
     // Total instructions: 2 (src_ip check) + 1 (load IHL into X) + 2*checks.len() + 2 (accept/drop)
@@ -276,7 +279,7 @@ pub fn build_rx_bpf_filter_v6(kind: TransportKind, rx_keys: &DirectionalKeys) ->
             checks.push((4, (rx_keys.l2tp_cookie >> 32) as u32));
             checks.push((8, rx_keys.l2tp_cookie as u32));
         }
-        TransportKind::Faketcp => {
+        TransportKind::Faketcp | TransportKind::Udp => {
             return vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)];
         }
     }
@@ -382,6 +385,12 @@ pub struct RawTxSocket {
 
 impl RawTxSocket {
     pub fn open(kind: TransportKind, cfg: &RawSocketConfig) -> io::Result<Self> {
+        if matches!(kind, TransportKind::Udp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp transport uses UdpObfsTransport, not raw sockets",
+            ));
+        }
         if cfg.peer_ip.is_ipv6() && matches!(kind, TransportKind::Faketcp) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -404,9 +413,11 @@ impl RawTxSocket {
             TransportKind::Esp => Protocol::from(IPPROTO_ESP),
             TransportKind::L2tpv3 => Protocol::from(IPPROTO_L2TP),
             TransportKind::Faketcp => Protocol::from(libc::IPPROTO_RAW),
+            TransportKind::Udp => unreachable!(),
         };
         let sock = Socket::new(domain, Type::RAW, Some(proto))?;
         sock.set_cloexec(true)?;
+        sock.set_nonblocking(true)?;
         if let Err(e) = sock.attach_filter(&build_drop_all_bpf_filter()) {
             warn!(
                 "Failed to attach drop-all BPF filter on raw TX {:?} socket: {e}",
@@ -547,6 +558,7 @@ impl RawTxSocket {
                 };
                 self.sock.send_to(&pkt, &self.peer_sockaddr)
             }
+            TransportKind::Udp => Ok(0),
         }
     }
 
@@ -565,6 +577,12 @@ pub struct RawRxSocket {
 
 impl RawRxSocket {
     pub fn open(kind: TransportKind, cfg: &RawSocketConfig) -> io::Result<Self> {
+        if matches!(kind, TransportKind::Udp) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "udp transport uses UdpObfsTransport, not raw sockets",
+            ));
+        }
         if cfg.peer_ip.is_ipv6() && matches!(kind, TransportKind::Faketcp) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -579,6 +597,7 @@ impl RawRxSocket {
             TransportKind::Esp => Protocol::from(IPPROTO_ESP),
             TransportKind::L2tpv3 => Protocol::from(IPPROTO_L2TP),
             TransportKind::Faketcp => Protocol::TCP,
+            TransportKind::Udp => unreachable!(),
         };
         let sock = Socket::new(domain, Type::RAW, Some(proto))?;
         sock.set_cloexec(true)?;
@@ -655,6 +674,7 @@ impl RawRxSocket {
                             TransportKind::Faketcp => {
                                 parse_uni_faketcp_ipv4_packet(raw, peer_v4, self.uni_listen_port)
                             }
+                            TransportKind::Udp => None,
                         },
                         IpAddr::V6(peer_v6) => {
                             let sa = &addrs6[i];
@@ -767,6 +787,11 @@ mod tests {
                 Err(e) => panic!("open rx {kind:?}: {e}"),
             };
             let tx = RawTxSocket::open(kind, &cfg).expect("open tx");
+            let flags = unsafe { libc::fcntl(tx.sock.as_raw_fd(), libc::F_GETFL) };
+            assert!(
+                flags >= 0 && (flags & libc::O_NONBLOCK) != 0,
+                "RawTxSocket for {kind:?} must be O_NONBLOCK"
+            );
 
             // Oversized payload must drop cleanly and increment counter.
             let huge = vec![0x11; OUTER_MTU_MAX];
@@ -784,7 +809,7 @@ mod tests {
                     wire.extend_from_slice(&dir.l2tp_cookie.to_be_bytes());
                     wire.extend_from_slice(&1u32.to_be_bytes());
                 }
-                TransportKind::Faketcp => {
+                TransportKind::Faketcp | TransportKind::Udp => {
                     wire.extend_from_slice(&dir.utcp_tag.to_be_bytes());
                     wire.extend_from_slice(&1u32.to_be_bytes());
                 }
@@ -890,7 +915,7 @@ mod tests {
                     wire.extend_from_slice(&dir.l2tp_cookie.to_be_bytes());
                     wire.extend_from_slice(&1u32.to_be_bytes());
                 }
-                TransportKind::Faketcp => unreachable!(),
+                TransportKind::Faketcp | TransportKind::Udp => unreachable!(),
             }
             wire.extend_from_slice(b"loopback-v6-ok");
 

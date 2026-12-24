@@ -3,6 +3,7 @@ pub mod coordinator;
 pub mod crypto;
 pub mod packet_io;
 pub mod raw;
+pub mod udp_obfs;
 
 use crate::transport::crypto::PskMaterial;
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
@@ -18,6 +19,7 @@ pub enum TransportKind {
     Faketcp = 0,
     Esp = 1,
     L2tpv3 = 2,
+    Udp = 3,
 }
 
 impl TransportKind {
@@ -26,6 +28,7 @@ impl TransportKind {
             Self::Faketcp => "faketcp",
             Self::Esp => "esp",
             Self::L2tpv3 => "l2tpv3",
+            Self::Udp => "udp",
         }
     }
 
@@ -38,6 +41,7 @@ impl TransportKind {
             0 => Some(Self::Faketcp),
             1 => Some(Self::Esp),
             2 => Some(Self::L2tpv3),
+            3 => Some(Self::Udp),
             _ => None,
         }
     }
@@ -47,6 +51,7 @@ impl TransportKind {
             "faketcp" => Some(Self::Faketcp),
             "esp" => Some(Self::Esp),
             "l2tpv3" => Some(Self::L2tpv3),
+            "udp" | "udp-obfs" => Some(Self::Udp),
             _ => None,
         }
     }
@@ -110,26 +115,26 @@ impl Direction {
 }
 
 /// CLI arguments configuring wire transport selection, fallbacks, PSK, and raw socket options.
-pub fn args() -> [Arg; 16] {
+pub fn args() -> [Arg; 17] {
     [
         Arg::new("transport")
             .long("transport")
             .required(false)
             .value_name("MODE")
-            .value_parser(["faketcp", "esp", "l2tpv3"])
-            .help("Shorthand setting both TX and RX primary wire transport (faketcp|esp|l2tpv3)"),
+            .value_parser(["faketcp", "esp", "l2tpv3", "udp", "udp-obfs"])
+            .help("Shorthand setting both TX and RX primary wire transport (faketcp|esp|l2tpv3|udp)"),
         Arg::new("tx_transport")
             .long("tx-transport")
             .required(false)
             .value_name("MODE")
-            .value_parser(["faketcp", "esp", "l2tpv3"])
-            .help("Primary outbound (TX) wire transport (faketcp|esp|l2tpv3)"),
+            .value_parser(["faketcp", "esp", "l2tpv3", "udp", "udp-obfs"])
+            .help("Primary outbound (TX) wire transport (faketcp|esp|l2tpv3|udp)"),
         Arg::new("rx_transport")
             .long("rx-transport")
             .required(false)
             .value_name("MODE")
-            .value_parser(["faketcp", "esp", "l2tpv3"])
-            .help("Primary inbound (RX) wire transport (faketcp|esp|l2tpv3)"),
+            .value_parser(["faketcp", "esp", "l2tpv3", "udp", "udp-obfs"])
+            .help("Primary inbound (RX) wire transport (faketcp|esp|l2tpv3|udp)"),
         Arg::new("fallback_transport")
             .long("fallback-transport")
             .required(false)
@@ -206,6 +211,13 @@ pub fn args() -> [Arg; 16] {
             .value_name("MARK")
             .value_parser(parse_u32_mark)
             .help("Optional Linux SO_MARK (decimal or 0x hex) applied to outer raw sockets for policy routing"),
+        Arg::new("udp_port")
+            .long("udp-port")
+            .required(false)
+            .value_name("PORT")
+            .value_parser(value_parser!(u16).range(1..=65535))
+            .default_value("4500")
+            .help("UDP port for unprivileged udp/udp-obfs transport (default: 4500)"),
     ]
 }
 
@@ -249,6 +261,7 @@ pub struct TransportConfig {
     pub bind_ip: Option<IpAddr>,
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_port: Option<u16>,
+    pub udp_port: u16,
 }
 
 impl TransportConfig {
@@ -270,6 +283,15 @@ impl TransportConfig {
     pub fn symmetric_faketcp(&self) -> bool {
         self.tx_candidates().contains(&TransportKind::Faketcp)
             && self.rx_candidates().contains(&TransportKind::Faketcp)
+    }
+
+    /// True iff any configured TX or RX transport requires raw sockets (`esp`, `l2tpv3`, or unidirectional `faketcp`).
+    pub fn uses_raw_sockets(&self) -> bool {
+        let sym = self.symmetric_faketcp();
+        self.tx_candidates()
+            .into_iter()
+            .chain(self.rx_candidates())
+            .any(|k| k.is_raw() || (k == TransportKind::Faketcp && !sym))
     }
 
     /// True iff a TUN device is required (either legacy pure FakeTCP or symmetric FakeTCP + fallbacks).
@@ -427,6 +449,7 @@ impl TransportConfig {
 
         let raw_fwmark = matches.get_one::<u32>("raw_fwmark").copied();
         let uni_tcp_port = matches.get_one::<u16>("uni_tcp_port").copied();
+        let udp_port = *matches.get_one::<u16>("udp_port").unwrap_or(&4500);
 
         let cfg = Self {
             tx_primary,
@@ -442,13 +465,14 @@ impl TransportConfig {
             bind_ip,
             raw_fwmark,
             uni_tcp_port,
+            udp_port,
         };
 
         if cfg.uses_coordinator() {
             if cfg.psk.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "--psk or --psk-file is required when using esp, l2tpv3, asymmetric FakeTCP, or fallbacks",
+                    "--psk or --psk-file is required when using esp, l2tpv3, udp, asymmetric FakeTCP, or fallbacks",
                 ));
             }
             if cfg.symmetric_faketcp() && pool_size == 0 {
@@ -615,5 +639,50 @@ mod tests {
         let cfg = TransportConfig::from_matches(&m, 0).unwrap();
         assert_eq!(cfg.fallback_delay, Duration::from_secs(300));
         assert_eq!(cfg.raw_fwmark, Some(201));
+    }
+
+    #[test]
+    fn parses_unprivileged_udp_and_udp_obfs_alias_with_port() {
+        assert_eq!(TransportKind::Udp.as_u8(), 3);
+        assert_eq!(TransportKind::from_u8(3), Some(TransportKind::Udp));
+        assert_eq!(TransportKind::Udp.as_str(), "udp");
+        assert!(!TransportKind::Udp.is_raw());
+        assert_eq!(TransportKind::parse_str("udp"), Some(TransportKind::Udp));
+        assert_eq!(
+            TransportKind::parse_str("udp-obfs"),
+            Some(TransportKind::Udp)
+        );
+
+        let m_default = test_cmd()
+            .try_get_matches_from(["test", "--transport", "udp", "--psk", HEX_PSK])
+            .unwrap();
+        let cfg = TransportConfig::from_matches(&m_default, 0).unwrap();
+        assert_eq!(cfg.tx_primary, TransportKind::Udp);
+        assert_eq!(cfg.rx_primary, TransportKind::Udp);
+        assert_eq!(cfg.udp_port, 4500);
+        assert!(!cfg.needs_tun());
+        assert!(!cfg.uses_raw_sockets());
+        assert!(cfg.uses_coordinator());
+
+        let m_alias = test_cmd()
+            .try_get_matches_from([
+                "test",
+                "--transport",
+                "udp-obfs",
+                "--udp-port",
+                "5500",
+                "--psk",
+                HEX_PSK,
+            ])
+            .unwrap();
+        let cfg_alias = TransportConfig::from_matches(&m_alias, 0).unwrap();
+        assert_eq!(cfg_alias.tx_primary, TransportKind::Udp);
+        assert_eq!(cfg_alias.rx_primary, TransportKind::Udp);
+        assert_eq!(cfg_alias.udp_port, 5500);
+
+        let m_no_psk = test_cmd()
+            .try_get_matches_from(["test", "--transport", "udp"])
+            .unwrap();
+        assert!(TransportConfig::from_matches(&m_no_psk, 0).is_err());
     }
 }
