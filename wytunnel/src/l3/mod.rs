@@ -17,12 +17,14 @@ use crate::l3::policy_gate::{
     ExpectedRouteAction, LivePolicyConfig, PolicyAuditConfig, PolicyQueueLimits,
     validate_policy_path,
 };
-use crate::l3::validate::{DEFAULT_L3_MTU, Ipv4Cidr, L3CidrPolicy, MAX_L3_MTU, MIN_L3_MTU};
+use crate::l3::validate::{
+    DEFAULT_L3_MTU, Ipv4Cidr, Ipv6Cidr, L3CidrPolicy, L3CidrPolicy6, MAX_L3_MTU, MIN_L3_MTU,
+};
 use crate::transport::{CipherMode, TransportConfig, TransportKind};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
 use log::warn;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 /// Observation-mode configuration for the Lab 36/37 bridge budget observer.
@@ -48,8 +50,11 @@ pub struct L3Config {
     pub tun_name: String,
     pub local_ip: Ipv4Addr,
     pub peer_ip: Ipv4Addr,
+    pub local_ip6: Option<Ipv6Addr>,
+    pub peer_ip6: Option<Ipv6Addr>,
     pub mtu: usize,
     pub cidr_policy: L3CidrPolicy,
+    pub cidr_policy6: L3CidrPolicy6,
     pub live_policy: Option<LivePolicyConfig>,
     pub budget_observe: Option<BudgetObserveConfig>,
     pub rust_pacer: Option<RustPacerConfig>,
@@ -57,7 +62,7 @@ pub struct L3Config {
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 29] {
+pub fn args() -> [Arg; 34] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -74,6 +79,32 @@ pub fn args() -> [Arg; 29] {
             .required(false)
             .value_name("IPV4")
             .help("Peer point-to-point IPv4 address assigned to the dedicated L3 TUN interface"),
+        Arg::new("l3_local6")
+            .long("l3-local6")
+            .required(false)
+            .value_name("IPV6")
+            .help("Optional local IPv6 /128 address assigned to the dedicated L3 TUN interface"),
+        Arg::new("l3_peer6")
+            .long("l3-peer6")
+            .required(false)
+            .value_name("IPV6")
+            .help("Optional peer point-to-point IPv6 /128 address assigned to the dedicated L3 TUN interface"),
+        Arg::new("l3_allow_cidr6")
+            .long("l3-allow-cidr6")
+            .required(false)
+            .action(ArgAction::Append)
+            .value_name("CIDR6")
+            .help("Restrict inner IPv6 L3 traffic to exact allowed IPv6 CIDR(s) (defaults to DenyAll)"),
+        Arg::new("l3_allow_all6")
+            .long("l3-allow-all6")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Explicitly allow all valid inner IPv6 packets on the L3 TUN"),
+        Arg::new("l3_policy_public_ip6")
+            .long("l3-policy-public-ip6")
+            .required(false)
+            .value_name("IPV6")
+            .help("Expected factual exit public IPv6 /128 checked by verify_egress_release_v6 on the exit node"),
         Arg::new("l3_mtu")
             .long("l3-mtu")
             .required(false)
@@ -283,6 +314,58 @@ impl L3Config {
                 )
             })?;
 
+        let local_ip6: Option<Ipv6Addr> = matches
+            .get_one::<String>("l3_local6")
+            .map(|s| {
+                s.parse::<Ipv6Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid --l3-local6 IPv6 address",
+                    )
+                })
+            })
+            .transpose()?;
+        let peer_ip6: Option<Ipv6Addr> = matches
+            .get_one::<String>("l3_peer6")
+            .map(|s| {
+                s.parse::<Ipv6Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid --l3-peer6 IPv6 address",
+                    )
+                })
+            })
+            .transpose()?;
+        if local_ip6.is_some() != peer_ip6.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--l3-local6 and --l3-peer6 must either both be set or both be omitted",
+            ));
+        }
+
+        let allow_all6 = matches.get_flag("l3_allow_all6");
+        let mut allow_cidrs6 = Vec::new();
+        if let Some(vals) = matches.get_many::<String>("l3_allow_cidr6") {
+            for raw in vals {
+                for item in raw.split(',').filter(|s| !s.trim().is_empty()) {
+                    allow_cidrs6.push(Ipv6Cidr::parse(item)?);
+                }
+            }
+        }
+        if allow_all6 && !allow_cidrs6.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--l3-allow-all6 cannot be combined with --l3-allow-cidr6",
+            ));
+        }
+        let cidr_policy6 = if allow_all6 {
+            L3CidrPolicy6::AllowAll
+        } else if !allow_cidrs6.is_empty() {
+            L3CidrPolicy6::AllowList(allow_cidrs6)
+        } else {
+            L3CidrPolicy6::DenyAll
+        };
+
         let mtu = matches
             .get_one::<u16>("l3_mtu")
             .map(|&v| usize::from(v))
@@ -338,6 +421,15 @@ impl L3Config {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "invalid --l3-policy-public-ip IPv4 address",
+                    )
+                })?),
+                None => None,
+            };
+            let expected_public_ip6 = match matches.get_one::<String>("l3_policy_public_ip6") {
+                Some(raw) => Some(raw.parse::<Ipv6Addr>().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid --l3-policy-public-ip6 IPv6 address",
                     )
                 })?),
                 None => None,
@@ -401,6 +493,7 @@ impl L3Config {
                 exit_id,
                 expected_action,
                 expected_public_ip,
+                expected_public_ip6,
                 queue_limits: limits,
                 audit,
             })
@@ -472,8 +565,11 @@ impl L3Config {
             tun_name: tun_name.clone(),
             local_ip,
             peer_ip,
+            local_ip6,
+            peer_ip6,
             mtu,
             cidr_policy,
+            cidr_policy6,
             live_policy,
             budget_observe,
             rust_pacer,

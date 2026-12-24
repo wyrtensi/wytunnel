@@ -11,15 +11,18 @@
 use crate::l3::confidence::monotonic_now_ns;
 use crate::l3::policy::{
     ClientKey, ExitEndpoint, PolicyDropReason, QueuedPacketGrant, RouteDecision, RouteQuery,
-    RoutingPolicySnapshot,
+    RouteQueryV6, RoutingPolicySnapshot,
 };
-use crate::l3::validate::{L3CidrPolicy, L3DropReason, L3PacketInfo, validate_ipv4_packet};
+use crate::l3::validate::{
+    L3CidrPolicy, L3CidrPolicy6, L3DropReason, L3IpPacketInfo, L3PacketInfo, validate_ip_packet,
+    validate_ipv4_packet,
+};
 use crate::metrics::Metrics;
 use blake2::{Blake2s256, Digest};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,14 +68,16 @@ impl ExpectedRouteAction {
     }
 }
 
-/// Real packet routing context extracted strictly from a validated IPv4 packet header.
+/// Real packet routing context extracted strictly from a validated IPv4 or IPv6 packet header.
 /// Never fabricates UDP, port 0, country, or destination IP when missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketRouteContext {
     pub client_ip: Ipv4Addr,
     pub dst_ip: Ipv4Addr,
+    pub client_ip6: Option<Ipv6Addr>,
+    pub dst_ip6: Option<Ipv6Addr>,
     pub proto: u8,
-    /// `Some(dport)` for TCP (6) and UDP (17); `None` for portless protocols (e.g. ICMP = 1).
+    /// `Some(dport)` for TCP (6) and UDP (17); `None` for portless protocols (e.g. ICMP = 1, ICMPv6 = 58).
     pub dport: Option<u16>,
     pub is_ipv6: bool,
 }
@@ -83,18 +88,63 @@ impl PacketRouteContext {
         Self {
             client_ip: info.src,
             dst_ip: info.dst,
+            client_ip6: None,
+            dst_ip6: None,
             proto: info.proto,
             dport: info.dport,
             is_ipv6: false,
         }
     }
 
-    /// Parses raw L3 packet bytes into a verified [`PacketRouteContext`].
-    /// Explicitly distinguishes IPv6 (`NonIpv4`), fragments (`Fragment`), truncated IPv4/TCP/UDP
-    /// headers (`InvalidHeader`), and portless IPv4 protocols (`dport: None`, e.g. ICMP).
+    /// Builds routing context directly from a validated dual-stack [`L3IpPacketInfo`].
+    pub const fn from_validated_ip(info: &L3IpPacketInfo) -> Self {
+        match (info.src, info.dst) {
+            (IpAddr::V4(s4), IpAddr::V4(d4)) => Self {
+                client_ip: s4,
+                dst_ip: d4,
+                client_ip6: None,
+                dst_ip6: None,
+                proto: info.proto,
+                dport: info.dport,
+                is_ipv6: false,
+            },
+            (IpAddr::V6(s6), IpAddr::V6(d6)) => Self {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                dst_ip: Ipv4Addr::UNSPECIFIED,
+                client_ip6: Some(s6),
+                dst_ip6: Some(d6),
+                proto: info.proto,
+                dport: info.dport,
+                is_ipv6: true,
+            },
+            _ => Self {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                dst_ip: Ipv4Addr::UNSPECIFIED,
+                client_ip6: None,
+                dst_ip6: None,
+                proto: info.proto,
+                dport: info.dport,
+                is_ipv6: info.is_ipv6,
+            },
+        }
+    }
+
+    /// Parses raw L3 IPv4 packet bytes into a verified [`PacketRouteContext`].
     pub fn parse_raw_packet(pkt: &[u8], max_mtu: usize) -> Result<Self, L3DropReason> {
         let info = validate_ipv4_packet(pkt, max_mtu, &L3CidrPolicy::AllowAll, true)?;
         Ok(Self::from_validated(&info))
+    }
+
+    /// Parses raw dual-stack L3 IPv4/IPv6 packet bytes into a verified [`PacketRouteContext`].
+    pub fn parse_raw_ip_packet(pkt: &[u8], max_mtu: usize) -> Result<Self, L3DropReason> {
+        let info = validate_ip_packet(
+            pkt,
+            max_mtu,
+            &L3CidrPolicy::AllowAll,
+            &L3CidrPolicy6::AllowAll,
+            true,
+        )?;
+        Ok(Self::from_validated_ip(&info))
     }
 }
 
@@ -380,6 +430,7 @@ pub struct LivePolicyConfig {
     pub exit_id: String,
     pub expected_action: ExpectedRouteAction,
     pub expected_public_ip: Option<Ipv4Addr>,
+    pub expected_public_ip6: Option<Ipv6Addr>,
     pub queue_limits: PolicyQueueLimits,
     pub audit: Option<PolicyAuditConfig>,
 }
@@ -911,6 +962,7 @@ pub struct LivePolicyTxGate<T> {
     exit_id: String,
     expected_action: ExpectedRouteAction,
     expected_public_ip: Option<Ipv4Addr>,
+    expected_public_ip6: Option<Ipv6Addr>,
     limits: PolicyQueueLimits,
     metrics: Arc<Metrics>,
     /// Per-user queues so socket count cannot starve other users sharing the same direction.
@@ -934,6 +986,7 @@ impl<T> LivePolicyTxGate<T> {
             exit_id: cfg.exit_id.clone(),
             expected_action: cfg.expected_action,
             expected_public_ip: cfg.expected_public_ip,
+            expected_public_ip6: cfg.expected_public_ip6,
             limits: cfg.queue_limits,
             metrics,
             user_queues: HashMap::new(),
@@ -996,6 +1049,7 @@ impl<T> LivePolicyTxGate<T> {
                         &self.exit_id,
                         self.expected_action,
                         self.expected_public_ip,
+                        self.expected_public_ip6,
                         now_sec,
                     ),
                     Err(reason) => Err(reason),
@@ -1062,6 +1116,7 @@ impl<T> LivePolicyTxGate<T> {
             &self.exit_id,
             self.expected_action,
             self.expected_public_ip,
+            self.expected_public_ip6,
             now_sec,
         ) {
             Ok(v) => v,
@@ -1076,7 +1131,7 @@ impl<T> LivePolicyTxGate<T> {
                 });
             }
         };
-        let grant = build_grant(snap, key, ep);
+        let grant = build_grant(snap, key, ep, ctx.is_ipv6);
         if let Err(reason) = snap.verify_queued_grant(&grant, now_sec) {
             self.metrics.inc_dp_queue_drop_policy();
             return Err(PolicyDecisionOutcome {
@@ -1200,6 +1255,7 @@ impl<T> LivePolicyTxGate<T> {
                         &self.exit_id,
                         self.expected_action,
                         self.expected_public_ip,
+                        self.expected_public_ip6,
                         now_sec,
                     ),
                     Err(reason) => Err(reason),
@@ -1326,6 +1382,7 @@ impl<T> LivePolicyTxGate<T> {
             &self.exit_id,
             self.expected_action,
             self.expected_public_ip,
+            self.expected_public_ip6,
             now_sec,
         ) {
             self.metrics.inc_dp_queue_cancelled();
@@ -1382,6 +1439,7 @@ pub struct LiveEgressVerifier {
     exit_id: String,
     expected_action: ExpectedRouteAction,
     expected_public_ip: Option<Ipv4Addr>,
+    expected_public_ip6: Option<Ipv6Addr>,
     metrics: Arc<Metrics>,
 }
 
@@ -1399,6 +1457,7 @@ impl LiveEgressVerifier {
             exit_id: cfg.exit_id.clone(),
             expected_action: cfg.expected_action,
             expected_public_ip: cfg.expected_public_ip,
+            expected_public_ip6: cfg.expected_public_ip6,
             metrics,
         })
     }
@@ -1468,6 +1527,7 @@ impl LiveEgressVerifier {
             &self.exit_id,
             self.expected_action,
             self.expected_public_ip,
+            self.expected_public_ip6,
             now_sec,
         ) {
             Ok(v) => v,
@@ -1482,9 +1542,17 @@ impl LiveEgressVerifier {
                 };
             }
         };
-        let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
-        let grant = build_grant(snap, key, ep);
-        match snap.verify_egress_release(&grant, expected_ip, now_sec) {
+        let grant = build_grant(snap, key, ep, ctx.is_ipv6);
+        let check_res = if ctx.is_ipv6 {
+            match self.expected_public_ip6.or(ep.public_ip6) {
+                Some(exp6) => snap.verify_egress_release_v6(&grant, exp6, now_sec),
+                None => Err(PolicyDropReason::Ipv6Blocked),
+            }
+        } else {
+            let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
+            snap.verify_egress_release(&grant, expected_ip, now_sec)
+        };
+        match check_res {
             Ok(()) => {
                 self.metrics.inc_egress_verified();
                 PolicyDecisionOutcome {
@@ -1522,12 +1590,22 @@ impl LiveEgressVerifier {
             &self.exit_id,
             self.expected_action,
             self.expected_public_ip,
+            self.expected_public_ip6,
             now_sec,
         )?;
-        let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
-        let grant = build_grant(snap, key, ep);
-        snap.verify_egress_release(&grant, expected_ip, now_sec)
-            .map_err(PolicyDropReason::as_str)
+        let grant = build_grant(snap, key, ep, ctx.is_ipv6);
+        if ctx.is_ipv6 {
+            let exp6 = self
+                .expected_public_ip6
+                .or(ep.public_ip6)
+                .ok_or_else(|| PolicyDropReason::Ipv6Blocked.as_str())?;
+            snap.verify_egress_release_v6(&grant, exp6, now_sec)
+                .map_err(PolicyDropReason::as_str)
+        } else {
+            let expected_ip = self.expected_public_ip.unwrap_or(ep.public_ip);
+            snap.verify_egress_release(&grant, expected_ip, now_sec)
+                .map_err(PolicyDropReason::as_str)
+        }
     }
 
     pub fn confirmed_hwm_version(&self) -> u64 {
@@ -1543,6 +1621,7 @@ impl LiveEgressVerifier {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_queued_packet_context(
     snap: &RoutingPolicySnapshot,
     ctx: &PacketRouteContext,
@@ -1550,6 +1629,7 @@ fn verify_queued_packet_context(
     exit_id: &str,
     expected_action: ExpectedRouteAction,
     expected_public_ip: Option<Ipv4Addr>,
+    expected_public_ip6: Option<Ipv6Addr>,
     now_sec: u64,
 ) -> Result<(), &'static str> {
     if now_sec >= grant.expires_at || now_sec >= snap.expires_at {
@@ -1561,16 +1641,19 @@ fn verify_queued_packet_context(
         exit_id,
         expected_action,
         expected_public_ip,
+        expected_public_ip6,
         now_sec,
     )?;
     if key.key_id != grant.key_id
         || key.user_id != grant.user_id
         || key.client_ip != grant.client_ip
+        || (grant.is_ipv6 && key.client_ip6 != grant.client_ip6)
     {
         return Err(PolicyDropReason::FlowRevoked.as_str());
     }
     if ep.exit_id != grant.exit_id
         || ep.public_ip != grant.public_ip
+        || (grant.is_ipv6 && ep.public_ip6 != grant.public_ip6)
         || ep.country != grant.country
         || ep.node_id != grant.node_id
         || ep.bridge_id != grant.bridge_id
@@ -1582,22 +1665,18 @@ fn verify_queued_packet_context(
         .map_err(PolicyDropReason::as_str)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_packet_and_exit<'a>(
     snap: &'a RoutingPolicySnapshot,
     ctx: &PacketRouteContext,
     exit_id: &str,
     expected_action: ExpectedRouteAction,
     expected_public_ip: Option<Ipv4Addr>,
+    expected_public_ip6: Option<Ipv6Addr>,
     now_sec: u64,
 ) -> Result<(&'a ClientKey, &'a ExitEndpoint), &'static str> {
     if now_sec >= snap.expires_at {
         return Err(PolicyDropReason::PolicyExpired.as_str());
-    }
-    if ctx.is_ipv6 {
-        return Err(PolicyDropReason::Ipv6Blocked.as_str());
-    }
-    if ctx.client_ip.is_unspecified() || ctx.dst_ip.is_unspecified() {
-        return Err("unspecified_ip");
     }
     // Distinguish port-bearing protocols (TCP/UDP) with missing/truncated ports from portless protocols.
     if matches!(ctx.proto, 6 | 17) && ctx.dport.is_none() {
@@ -1609,30 +1688,67 @@ fn resolve_packet_and_exit<'a>(
     let Some(ep) = snap.exits.get(exit_id) else {
         return Err(PolicyDropReason::PinnedExitUnavailable.as_str());
     };
-    let active_keys: Vec<&ClientKey> = snap
-        .keys
-        .values()
-        .filter(|k| !k.revoked && k.client_ip == ctx.client_ip)
-        .collect();
-    if active_keys.len() > 1 {
-        return Err("ambiguous_client_ip");
-    }
-    let key = if let Some(&k) = active_keys.first() {
-        k
-    } else if let Some(k) = snap.keys.values().find(|k| k.client_ip == ctx.client_ip) {
-        k
+    let (key, decision) = if ctx.is_ipv6 {
+        let (Some(c6), Some(d6)) = (ctx.client_ip6, ctx.dst_ip6) else {
+            return Err(PolicyDropReason::Ipv6Blocked.as_str());
+        };
+        if c6.is_unspecified() || c6.is_multicast() || d6.is_unspecified() {
+            return Err("unspecified_ip");
+        }
+        let active_keys: Vec<&ClientKey> = snap
+            .keys
+            .values()
+            .filter(|k| !k.revoked && k.client_ip6 == Some(c6))
+            .collect();
+        if active_keys.len() > 1 {
+            return Err("ambiguous_client_ip");
+        }
+        let key = if let Some(&k) = active_keys.first() {
+            k
+        } else if let Some(k) = snap.keys.values().find(|k| k.client_ip6 == Some(c6)) {
+            k
+        } else {
+            return Err(PolicyDropReason::UnknownOrRevokedKey.as_str());
+        };
+        let dec = snap.resolve_v6(&RouteQueryV6 {
+            key_id: &key.key_id,
+            dst_ip6: d6,
+            dst_country: None,
+            proto: ctx.proto,
+            dport: ctx.dport.unwrap_or(0),
+            now_epoch_sec: now_sec,
+        });
+        (key, dec)
     } else {
-        return Err(PolicyDropReason::UnknownOrRevokedKey.as_str());
+        if ctx.client_ip.is_unspecified() || ctx.dst_ip.is_unspecified() {
+            return Err("unspecified_ip");
+        }
+        let active_keys: Vec<&ClientKey> = snap
+            .keys
+            .values()
+            .filter(|k| !k.revoked && k.client_ip == ctx.client_ip)
+            .collect();
+        if active_keys.len() > 1 {
+            return Err("ambiguous_client_ip");
+        }
+        let key = if let Some(&k) = active_keys.first() {
+            k
+        } else if let Some(k) = snap.keys.values().find(|k| k.client_ip == ctx.client_ip) {
+            k
+        } else {
+            return Err(PolicyDropReason::UnknownOrRevokedKey.as_str());
+        };
+        let dec = snap.resolve(&RouteQuery {
+            key_id: &key.key_id,
+            dst_ip: Some(ctx.dst_ip),
+            dst_country: None,
+            proto: ctx.proto,
+            dport: ctx.dport.unwrap_or(0),
+            is_ipv6: false,
+            now_epoch_sec: now_sec,
+        });
+        (key, dec)
     };
-    let decision = snap.resolve(&RouteQuery {
-        key_id: &key.key_id,
-        dst_ip: Some(ctx.dst_ip),
-        dst_country: None,
-        proto: ctx.proto,
-        dport: ctx.dport.unwrap_or(0),
-        is_ipv6: ctx.is_ipv6,
-        now_epoch_sec: now_sec,
-    });
     match (expected_action, decision) {
         (
             ExpectedRouteAction::ForwardL3,
@@ -1660,7 +1776,16 @@ fn resolve_packet_and_exit<'a>(
             {
                 return Err(PolicyDropReason::ExitBindingChanged.as_str());
             }
-            if let Some(exp_ip) = expected_public_ip
+            if ctx.is_ipv6 {
+                let Some(p6) = ep.public_ip6 else {
+                    return Err(PolicyDropReason::Ipv6Blocked.as_str());
+                };
+                if let Some(exp6) = expected_public_ip6
+                    && p6 != exp6
+                {
+                    return Err(PolicyDropReason::ExitBindingChanged.as_str());
+                }
+            } else if let Some(exp_ip) = expected_public_ip
                 && public_ip != exp_ip
             {
                 return Err(PolicyDropReason::ExitBindingChanged.as_str());
@@ -1691,7 +1816,16 @@ fn resolve_packet_and_exit<'a>(
             {
                 return Err(PolicyDropReason::ExitBindingChanged.as_str());
             }
-            if let Some(exp_ip) = expected_public_ip
+            if ctx.is_ipv6 {
+                let Some(p6) = ep.public_ip6 else {
+                    return Err(PolicyDropReason::Ipv6Blocked.as_str());
+                };
+                if let Some(exp6) = expected_public_ip6
+                    && p6 != exp6
+                {
+                    return Err(PolicyDropReason::ExitBindingChanged.as_str());
+                }
+            } else if let Some(exp_ip) = expected_public_ip
                 && public_ip != exp_ip
             {
                 return Err(PolicyDropReason::ExitBindingChanged.as_str());
@@ -1710,16 +1844,20 @@ fn build_grant(
     snap: &RoutingPolicySnapshot,
     key: &ClientKey,
     ep: &ExitEndpoint,
+    is_ipv6: bool,
 ) -> QueuedPacketGrant {
     QueuedPacketGrant {
         key_id: key.key_id.clone(),
         user_id: key.user_id.clone(),
         client_ip: key.client_ip,
+        client_ip6: key.client_ip6,
         bridge_id: ep.bridge_id.clone(),
         node_id: ep.node_id.clone(),
         exit_id: ep.exit_id.clone(),
         tunnel_if: ep.tunnel_if.clone(),
         public_ip: ep.public_ip,
+        public_ip6: ep.public_ip6,
+        is_ipv6,
         country: ep.country.clone(),
         grant_generation: snap.effective_grant_generation(key, ep),
         expires_at: snap.expires_at,
@@ -1775,6 +1913,8 @@ mod tests {
         PacketRouteContext {
             client_ip,
             dst_ip,
+            client_ip6: None,
+            dst_ip6: None,
             proto: 17,
             dport: Some(dport),
             is_ipv6: false,
@@ -1785,6 +1925,8 @@ mod tests {
         PacketRouteContext {
             client_ip,
             dst_ip,
+            client_ip6: None,
+            dst_ip6: None,
             proto: 6,
             dport: Some(dport),
             is_ipv6: false,
@@ -1808,6 +1950,7 @@ mod tests {
             exit_id: "nl-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits {
                 max_packets: 4,
                 max_bytes: 5000,
@@ -1933,6 +2076,7 @@ mod tests {
             exit_id: "nl-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -2063,6 +2207,7 @@ mod tests {
                 exit_id: exit_id.into(),
                 expected_action: action,
                 expected_public_ip: Some(ip),
+                expected_public_ip6: None,
                 queue_limits: PolicyQueueLimits::default(),
                 audit: None,
             };
@@ -2197,6 +2342,8 @@ mod tests {
         let icmp_ctx = PacketRouteContext {
             client_ip: alice,
             dst_ip: same_ip,
+            client_ip6: None,
+            dst_ip6: None,
             proto: 1,
             dport: None,
             is_ipv6: false,
@@ -2205,6 +2352,8 @@ mod tests {
         let trunc_tcp_ctx = PacketRouteContext {
             client_ip: alice,
             dst_ip: same_ip,
+            client_ip6: None,
+            dst_ip6: None,
             proto: 6,
             dport: None,
             is_ipv6: false,
@@ -2216,6 +2365,8 @@ mod tests {
         let ipv6_ctx = PacketRouteContext {
             client_ip: alice,
             dst_ip: same_ip,
+            client_ip6: None,
+            dst_ip6: None,
             proto: 17,
             dport: Some(443),
             is_ipv6: true,
@@ -2580,6 +2731,7 @@ mod tests {
             exit_id: "same-exit".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip_br),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -2629,6 +2781,7 @@ mod tests {
             exit_id: "de-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip_de),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -2676,6 +2829,7 @@ mod tests {
             exit_id: "de-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip_shared),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -2724,6 +2878,7 @@ mod tests {
             exit_id: "de-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip_de),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -2891,6 +3046,7 @@ mod tests {
                     exit_id: "nl-1a".into(),
                     expected_action: ExpectedRouteAction::ForwardL3,
                     expected_public_ip: Some(ip1),
+                    expected_public_ip6: None,
                     queue_limits: PolicyQueueLimits::default(),
                     audit: None,
                 },
@@ -2988,6 +3144,7 @@ mod tests {
             exit_id: "nl-1a".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -3054,6 +3211,7 @@ mod tests {
                 "de-1a",
                 ExpectedRouteAction::ForwardL3,
                 Some(ip_de),
+                None,
                 now
             ),
             Err("ambiguous_client_ip")
@@ -3077,6 +3235,7 @@ mod tests {
                 exit_id: "de-1a".into(),
                 expected_action: ExpectedRouteAction::ForwardL3,
                 expected_public_ip: Some(ip_de),
+                expected_public_ip6: None,
                 queue_limits: PolicyQueueLimits::default(),
                 audit: None,
             },
@@ -3103,6 +3262,7 @@ mod tests {
                 exit_id: "de-1a".into(),
                 expected_action: ExpectedRouteAction::ForwardL3,
                 expected_public_ip: Some(ip_de),
+                expected_public_ip6: None,
                 queue_limits: PolicyQueueLimits::default(),
                 audit: None,
             },
@@ -3158,6 +3318,7 @@ mod tests {
             exit_id: "exit-A".into(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip_de),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: None,
         };
@@ -3235,6 +3396,131 @@ mod tests {
                 .1
                 .reason,
             "policy_superseded_by_hwm"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lab46_ipv6_exact_128_v4_strict_dual_required_and_exit_ip6_binding() {
+        let dir = std::env::temp_dir().join(format!(
+            "wytunnel-lab46-ipv6-gate-{}-{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy_v6.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip4_exit = Ipv4Addr::new(192, 0, 2, 30);
+        let ip6_exit: Ipv6Addr = "2001:db8:100::30".parse().unwrap();
+        let ip6_exit_sibling: Ipv6Addr = "2001:db8:100::31".parse().unwrap();
+        let alice_ip6: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
+        let alice_sib_ip6: Ipv6Addr = "2001:db8:10::2".parse().unwrap();
+        let bob_ip6: Ipv6Addr = "2001:db8:10::9".parse().unwrap();
+        let dst_ip6: Ipv6Addr = "2001:db8:200::10".parse().unwrap();
+
+        let pol = format!(
+            "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=exit-A bridge=br-1 node=n-1 country=NL ip={ip4_exit} ip6={ip6_exit} if=wl46 status=healthy geo=verified\n\
+             exit id=exit-v4only bridge=br-1 node=n-1 country=NL ip=192.0.2.31 if=wl46b status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             scope level=key id=alice-k allow_ipv6=true\n\
+             scope level=key id=bob-k deny_ipv6=true\n\
+             key id=alice-k user=alice client_ip=10.246.0.1 client_ip6={alice_ip6} revoked=false grant_gen=1\n\
+             key id=bob-k user=bob client_ip=10.246.0.2 client_ip6={bob_ip6} revoked=false grant_gen=1\n\
+             rule key=alice-k match=udp6:2001:db8:200::10/128:443 action=pin_ip:exit-A\n\
+             rule key=alice-k match=dns6:2001:db8:200::53/128 action=pin_ip:exit-A\n\
+             rule key=bob-k match=default action=pin_ip:exit-A\n"
+        );
+        fs::write(&pol_path, &pol).unwrap();
+
+        let cfg_ok = LivePolicyConfig {
+            policy_path: pol_path.clone(),
+            state_dir: Some(dir.join("s_ok")),
+            init_state: true,
+            exit_id: "exit-A".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip4_exit),
+            expected_public_ip6: Some(ip6_exit),
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<u32>::open(&cfg_ok, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let mut ver =
+            LiveEgressVerifier::open(&cfg_ok, Metrics::new("server", "l3", false, None, 1))
+                .unwrap();
+
+        let ctx_v6 =
+            |c6: Ipv6Addr, d6: Ipv6Addr, proto: u8, dport: Option<u16>| PacketRouteContext {
+                client_ip: Ipv4Addr::UNSPECIFIED,
+                dst_ip: Ipv4Addr::UNSPECIFIED,
+                client_ip6: Some(c6),
+                dst_ip6: Some(d6),
+                proto,
+                dport,
+                is_ipv6: true,
+            };
+        let t0 = Instant::now();
+
+        // 1) Exact /128 client + dst + port + exact /128 exit IPv6 -> ALLOWED on both bridge & exit!
+        let ok_ctx = ctx_v6(alice_ip6, dst_ip6, 17, Some(443));
+        assert!(gate.enqueue(ok_ctx, 128, 1, now, t0).is_ok());
+        assert!(ver.verify_inbound_release(&ok_ctx, now).allowed);
+
+        // 2) DNS6 exact match allowed; non-matching port denied!
+        let dns6_ctx = ctx_v6(alice_ip6, "2001:db8:200::53".parse().unwrap(), 17, Some(53));
+        assert!(ver.verify_inbound_release(&dns6_ctx, now).allowed);
+        let wrong_port = ctx_v6(alice_ip6, dst_ip6, 17, Some(80));
+        assert_eq!(
+            ver.verify_inbound_release(&wrong_port, now).reason,
+            "no_matching_rule"
+        );
+
+        // 3) Sibling /128 client in the SAME /64 -> DENIED (never widens /128 to /64)!
+        let sib_ctx = ctx_v6(alice_sib_ip6, dst_ip6, 17, Some(443));
+        assert_eq!(
+            ver.verify_inbound_release(&sib_ctx, now).reason,
+            "unknown_or_revoked_key"
+        );
+
+        // 4) V4_STRICT user (bob deny_ipv6=true) -> DENIED with ipv6_blocked even for IPv6 literals!
+        let bob_ctx = ctx_v6(bob_ip6, dst_ip6, 17, Some(443));
+        assert_eq!(
+            ver.verify_inbound_release(&bob_ctx, now).reason,
+            "ipv6_blocked"
+        );
+
+        // 5) Exit verifier configured with sibling /128 public_ip6 -> DENIED with exit_binding_changed!
+        let mut cfg_wrong_ip6 = cfg_ok.clone();
+        cfg_wrong_ip6.state_dir = Some(dir.join("s_wrong_ip6"));
+        cfg_wrong_ip6.expected_public_ip6 = Some(ip6_exit_sibling);
+        let mut ver_wrong =
+            LiveEgressVerifier::open(&cfg_wrong_ip6, Metrics::new("server", "l3", false, None, 1))
+                .unwrap();
+        assert_eq!(
+            ver_wrong.verify_inbound_release(&ok_ctx, now).reason,
+            "exit_binding_changed"
+        );
+
+        // 6) Exit without public_ip6 cannot serve inner IPv6 -> ipv6_blocked!
+        let pol_no_v6_exit = pol.replace("pin_ip:exit-A", "pin_ip:exit-v4only");
+        let p2 = dir.join("policy_no_v6_exit.txt");
+        fs::write(&p2, pol_no_v6_exit).unwrap();
+        let mut cfg_no_v6 = cfg_ok;
+        cfg_no_v6.policy_path = p2;
+        cfg_no_v6.state_dir = Some(dir.join("s_nov6"));
+        cfg_no_v6.exit_id = "exit-v4only".into();
+        cfg_no_v6.expected_public_ip = Some(Ipv4Addr::new(192, 0, 2, 31));
+        cfg_no_v6.expected_public_ip6 = None;
+        let mut ver_nov6 =
+            LiveEgressVerifier::open(&cfg_no_v6, Metrics::new("server", "l3", false, None, 1))
+                .unwrap();
+        assert_eq!(
+            ver_nov6.verify_inbound_release(&ok_ctx, now).reason,
+            "ipv6_blocked"
         );
 
         let _ = fs::remove_dir_all(&dir);

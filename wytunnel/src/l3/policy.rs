@@ -22,11 +22,11 @@
 //! - Anti-rollback offline cache rejects stale delayed snapshots from a returning control plane;
 //!   rollbacks must be published under a strictly newer `version`.
 
-use crate::l3::validate::Ipv4Cidr;
+use crate::l3::validate::{Ipv4Cidr, Ipv6Cidr};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 /// Operational health of an exit endpoint.
@@ -54,6 +54,8 @@ pub struct ExitEndpoint {
     pub bridge_id: String,
     pub tunnel_if: String,
     pub public_ip: Ipv4Addr,
+    /// Optional exact `/128` public IPv6 egress address bound to this exit.
+    pub public_ip6: Option<Ipv6Addr>,
     /// ISO 3166-1 alpha-2 uppercase country code or `"UNKNOWN"`.
     pub country: String,
     pub geo_source: String,
@@ -235,6 +237,8 @@ pub struct ClientKey {
     pub user_id: String,
     pub groups: Vec<String>,
     pub client_ip: Ipv4Addr,
+    /// Optional exact `/128` internal IPv6 address bound to this device/key (never widened to `/64`).
+    pub client_ip6: Option<Ipv6Addr>,
     pub revoked: bool,
     /// Monotonically increasing permission generation for this key (default 1).
     /// Bumping `grant_generation` revokes all existing flows and queued packets from prior generations.
@@ -250,10 +254,20 @@ pub enum DestMatcher {
         proto: u8,
         dport: u16,
     },
+    /// Exact protocol + destination port + IPv6 CIDR matcher (e.g. `tcp6:2001:db8:200::10/128:443`).
+    CidrProtoPort6 {
+        cidr: Ipv6Cidr,
+        proto: u8,
+        dport: u16,
+    },
     /// Explicit DNS traffic matcher (port 53), optionally scoped to a specific resolver CIDR.
     Dns(Option<Ipv4Cidr>),
+    /// Explicit IPv6 DNS traffic matcher (port 53), optionally scoped to a specific IPv6 resolver CIDR.
+    Dns6(Option<Ipv6Cidr>),
     /// IPv4 CIDR prefix (longest-prefix match wins).
     Cidr(Ipv4Cidr),
+    /// IPv6 CIDR prefix (longest-prefix match wins; exact `/128` wins over broader prefixes).
+    Cidr6(Ipv6Cidr),
     /// Destination country ISO alpha-2 code (matched via supplied geo metadata or `geo_cidrs`).
     DestCountry(String),
     /// Destination whose geo country is `UNKNOWN` (not present in any known `geo_cidrs` prefix).
@@ -309,6 +323,8 @@ pub struct RoutingPolicySnapshot {
     pub exits: BTreeMap<String, ExitEndpoint>,
     /// Destination-country CIDR prefixes (strictly separate from exit IP countries).
     pub geo_cidrs: BTreeMap<String, Vec<Ipv4Cidr>>,
+    /// Destination-country IPv6 CIDR prefixes (strictly separate from exit IP countries).
+    pub geo_cidrs6: BTreeMap<String, Vec<Ipv6Cidr>>,
     pub global_scope: ScopePolicy,
     pub group_scopes: BTreeMap<String, ScopePolicy>,
     pub user_scopes: BTreeMap<String, ScopePolicy>,
@@ -411,6 +427,17 @@ pub struct RouteQuery<'a> {
     pub now_epoch_sec: u64,
 }
 
+/// Query parameters for evaluating a personal route for an inner IPv6 packet.
+#[derive(Clone, Debug)]
+pub struct RouteQueryV6<'a> {
+    pub key_id: &'a str,
+    pub dst_ip6: Ipv6Addr,
+    pub dst_country: Option<&'a str>,
+    pub proto: u8,
+    pub dport: u16,
+    pub now_epoch_sec: u64,
+}
+
 /// Factual active flow binding pinning device/key, internal IP, full path, public exit IP,
 /// permission generation, and expiration time.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,11 +464,14 @@ pub struct QueuedPacketGrant {
     pub key_id: String,
     pub user_id: String,
     pub client_ip: Ipv4Addr,
+    pub client_ip6: Option<Ipv6Addr>,
     pub bridge_id: String,
     pub node_id: String,
     pub exit_id: String,
     pub tunnel_if: String,
     pub public_ip: Ipv4Addr,
+    pub public_ip6: Option<Ipv6Addr>,
+    pub is_ipv6: bool,
     pub country: String,
     pub grant_generation: u64,
     pub expires_at: u64,
@@ -453,11 +483,14 @@ impl From<&FlowBinding> for QueuedPacketGrant {
             key_id: b.key_id.clone(),
             user_id: b.user_id.clone(),
             client_ip: b.client_ip,
+            client_ip6: None,
             bridge_id: b.bridge_id.clone(),
             node_id: b.node_id.clone(),
             exit_id: b.exit_id.clone(),
             tunnel_if: b.tunnel_if.clone(),
             public_ip: b.public_ip,
+            public_ip6: None,
+            is_ipv6: false,
             country: b.country.clone(),
             grant_generation: b.grant_generation,
             expires_at: b.expires_at,
@@ -718,6 +751,24 @@ impl RoutingPolicySnapshot {
         best.map(|(_, cc)| cc)
     }
 
+    /// Resolves destination country for an IPv6 destination from explicit metadata or `geo_cidrs6`.
+    pub fn resolve_dst_country_v6<'a>(&'a self, query: &'a RouteQueryV6<'a>) -> Option<&'a str> {
+        if let Some(cc) = query.dst_country {
+            return Some(cc);
+        }
+        let mut best: Option<(u8, &'a str)> = None;
+        for (cc, cidrs) in &self.geo_cidrs6 {
+            for c in cidrs {
+                if c.contains(query.dst_ip6)
+                    && best.is_none_or(|(best_len, _)| c.prefix_len() > best_len)
+                {
+                    best = Some((c.prefix_len(), cc.as_str()));
+                }
+            }
+        }
+        best.map(|(_, cc)| cc)
+    }
+
     /// Validates a snapshot before publishing or applying to kernel routing/nftables.
     /// Rejects unsupported destination-country rules, duplicate active internal client IPs,
     /// invalid TTL windows, and ambiguous equal-specificity non-Drop conflicts.
@@ -732,8 +783,9 @@ impl RoutingPolicySnapshot {
             ));
         }
 
-        // Enforce unique client_ip ownership across active keys.
+        // Enforce unique client_ip and client_ip6 (/128) ownership across active keys.
         let mut ip_owners: HashMap<Ipv4Addr, &str> = HashMap::new();
+        let mut ip6_owners: HashMap<Ipv6Addr, &str> = HashMap::new();
         for key in self.keys.values() {
             if key.revoked {
                 continue;
@@ -747,12 +799,24 @@ impl RoutingPolicySnapshot {
                     ),
                 ));
             }
+            if let Some(c6) = key.client_ip6
+                && let Some(prev) = ip6_owners.insert(c6, key.key_id.as_str())
+            {
+                return Err((
+                    PolicyDropReason::PolicyCorrupt,
+                    format!(
+                        "duplicate active client_ip6 {} owned by '{}' and '{}'",
+                        c6, prev, key.key_id
+                    ),
+                ));
+            }
         }
 
-        // Every DestCountry(cc) rule MUST have destination-country CIDR prefixes loaded in geo_cidrs.
+        // Every DestCountry(cc) rule MUST have destination-country CIDR prefixes loaded in geo_cidrs or geo_cidrs6.
         for rule in &self.rules {
             if let DestMatcher::DestCountry(ref cc) = rule.matcher
                 && self.geo_cidrs.get(cc).is_none_or(|v| v.is_empty())
+                && self.geo_cidrs6.get(cc).is_none_or(|v| v.is_empty())
             {
                 return Err((
                     PolicyDropReason::UnsupportedRule,
@@ -811,6 +875,7 @@ impl RoutingPolicySnapshot {
         if key.revoked
             || key.user_id != grant.user_id
             || key.client_ip != grant.client_ip
+            || (grant.is_ipv6 && key.client_ip6 != grant.client_ip6)
             || key.grant_generation > grant.grant_generation
         {
             return Err(PolicyDropReason::FlowRevoked);
@@ -819,6 +884,7 @@ impl RoutingPolicySnapshot {
             return Err(PolicyDropReason::PinnedExitUnavailable);
         };
         if ep.public_ip != grant.public_ip
+            || (grant.is_ipv6 && (ep.public_ip6.is_none() || ep.public_ip6 != grant.public_ip6))
             || ep.node_id != grant.node_id
             || ep.bridge_id != grant.bridge_id
             || ep.country != grant.country
@@ -833,6 +899,9 @@ impl RoutingPolicySnapshot {
             return Err(PolicyDropReason::PinnedExitUnavailable);
         }
         let perms = self.effective_permissions(key);
+        if grant.is_ipv6 && !perms.ipv6_allowed {
+            return Err(PolicyDropReason::Ipv6Blocked);
+        }
         if !perms.permits_exit(ep) {
             return Err(PolicyDropReason::FlowRevoked);
         }
@@ -850,6 +919,23 @@ impl RoutingPolicySnapshot {
     ) -> Result<(), PolicyDropReason> {
         self.verify_queued_grant(grant, now_epoch_sec)?;
         if actual_egress_ip != grant.public_ip {
+            return Err(PolicyDropReason::ExitBindingChanged);
+        }
+        Ok(())
+    }
+
+    /// Independent Check #2 for inner IPv6 packets: verifies exact `/128` public IPv6 exit match.
+    pub fn verify_egress_release_v6(
+        &self,
+        grant: &QueuedPacketGrant,
+        actual_egress_ip6: Ipv6Addr,
+        now_epoch_sec: u64,
+    ) -> Result<(), PolicyDropReason> {
+        if !grant.is_ipv6 {
+            return Err(PolicyDropReason::Ipv6Blocked);
+        }
+        self.verify_queued_grant(grant, now_epoch_sec)?;
+        if grant.public_ip6 != Some(actual_egress_ip6) {
             return Err(PolicyDropReason::ExitBindingChanged);
         }
         Ok(())
@@ -931,6 +1017,9 @@ impl RoutingPolicySnapshot {
                     Some(ip) if c.contains(ip) => Some(300 + u16::from(c.prefix_len())),
                     _ => None,
                 },
+                DestMatcher::CidrProtoPort6 { .. }
+                | DestMatcher::Dns6(_)
+                | DestMatcher::Cidr6(_) => None,
                 DestMatcher::DestCountry(cc) => match eff_dst_country {
                     Some(qcc) if qcc.eq_ignore_ascii_case(cc) => Some(200),
                     _ => None,
@@ -1022,7 +1111,127 @@ impl RoutingPolicySnapshot {
             return drop_with(PolicyDropReason::AmbiguousRuleConflict);
         }
 
-        self.apply_action(key, first_action, &perms)
+        self.apply_action(key, first_action, &perms, query.is_ipv6)
+    }
+
+    fn collect_matching_rules_v6<'a>(
+        &'a self,
+        key: &ClientKey,
+        query: &'a RouteQueryV6<'a>,
+    ) -> Vec<((u16, u8, u8), &'a PersonalRule)> {
+        let is_dns = query.dport == 53 && matches!(query.proto, 6 | 17);
+        let eff_dst_country = self.resolve_dst_country_v6(query);
+        let mut matched: Vec<((u16, u8, u8), &PersonalRule)> = Vec::new();
+        for rule in &self.rules {
+            let scope_pri = match (&rule.key_id, &rule.user_id) {
+                (Some(k), _) if k == &key.key_id => 2u8,
+                (None, Some(u)) if u == &key.user_id => 1u8,
+                (None, None) => 0u8,
+                _ => continue,
+            };
+
+            let spec: Option<u16> = match &rule.matcher {
+                DestMatcher::CidrProtoPort6 { cidr, proto, dport } => {
+                    if query.proto == *proto
+                        && query.dport == *dport
+                        && cidr.contains(query.dst_ip6)
+                    {
+                        Some(700 + u16::from(cidr.prefix_len()))
+                    } else {
+                        None
+                    }
+                }
+                DestMatcher::Dns6(opt_cidr) => {
+                    if !is_dns {
+                        None
+                    } else {
+                        match opt_cidr {
+                            Some(c) if c.contains(query.dst_ip6) => {
+                                Some(500 + u16::from(c.prefix_len()))
+                            }
+                            Some(_) => None,
+                            None => Some(450),
+                        }
+                    }
+                }
+                DestMatcher::Cidr6(c) => {
+                    if c.contains(query.dst_ip6) {
+                        Some(300 + u16::from(c.prefix_len()))
+                    } else {
+                        None
+                    }
+                }
+                DestMatcher::CidrProtoPort { .. } | DestMatcher::Dns(_) | DestMatcher::Cidr(_) => {
+                    None
+                }
+                DestMatcher::DestCountry(cc) => match eff_dst_country {
+                    Some(qcc) if qcc.eq_ignore_ascii_case(cc) => Some(200),
+                    _ => None,
+                },
+                DestMatcher::UnknownGeo => match eff_dst_country {
+                    None => Some(150),
+                    Some(c) if c.eq_ignore_ascii_case("UNKNOWN") => Some(150),
+                    _ => None,
+                },
+                DestMatcher::Default => Some(100),
+            };
+
+            if let Some(s) = spec {
+                let is_deny = u8::from(matches!(rule.action, RouteAction::Drop));
+                matched.push(((s, is_deny, scope_pri), rule));
+            }
+        }
+        matched
+    }
+
+    /// Evaluates the personal route for an inner IPv6 packet. Fail-closed unless `allow_ipv6=true`,
+    /// an exact `/128` client key exists, and the chosen exit has a verified `public_ip6`.
+    pub fn resolve_v6(&self, query: &RouteQueryV6<'_>) -> RouteDecision {
+        let drop_with = |reason: PolicyDropReason| RouteDecision::Drop {
+            reason,
+            policy_version: self.version,
+        };
+        if query.now_epoch_sec > self.expires_at {
+            return drop_with(PolicyDropReason::PolicyExpired);
+        }
+        let Some(key) = self.keys.get(query.key_id) else {
+            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
+        };
+        if key.revoked || key.client_ip6.is_none() {
+            return drop_with(PolicyDropReason::UnknownOrRevokedKey);
+        }
+        let perms = self.effective_permissions(key);
+        if !perms.ipv6_allowed {
+            return drop_with(PolicyDropReason::Ipv6Blocked);
+        }
+        let mut matched = self.collect_matching_rules_v6(key, query);
+        if matched.is_empty() {
+            return drop_with(PolicyDropReason::NoMatchingRule);
+        }
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let top_spec = matched[0].0.0;
+        if matched
+            .iter()
+            .any(|((s, _, _), r)| *s == top_spec && matches!(r.action, RouteAction::Drop))
+        {
+            return drop_with(PolicyDropReason::ExplicitDeny);
+        }
+        let top_scope_pri = matched
+            .iter()
+            .filter(|((s, _, _), _)| *s == top_spec)
+            .map(|((_, _, sp), _)| *sp)
+            .max()
+            .unwrap();
+        let winners: Vec<&PersonalRule> = matched
+            .iter()
+            .filter(|((s, _, sp), _)| *s == top_spec && *sp == top_scope_pri)
+            .map(|(_, r)| *r)
+            .collect();
+        let first_action = &winners[0].action;
+        if winners.iter().any(|r| &r.action != first_action) {
+            return drop_with(PolicyDropReason::AmbiguousRuleConflict);
+        }
+        self.apply_action(key, first_action, &perms, true)
     }
 
     fn apply_action(
@@ -1030,12 +1239,16 @@ impl RoutingPolicySnapshot {
         key: &ClientKey,
         action: &RouteAction,
         perms: &EffectivePermissions,
+        require_ipv6_exit: bool,
     ) -> RouteDecision {
         let drop_with = |reason: PolicyDropReason| RouteDecision::Drop {
             reason,
             policy_version: self.version,
         };
         let decide = |ep: &ExitEndpoint| {
+            if require_ipv6_exit && ep.public_ip6.is_none() {
+                return drop_with(PolicyDropReason::Ipv6Blocked);
+            }
             endpoint_to_decision(ep, self.version, self.effective_grant_generation(key, ep))
         };
 
@@ -1189,6 +1402,7 @@ impl RoutingPolicySnapshot {
         let mut expires_at: Option<u64> = None;
         let mut exits = BTreeMap::new();
         let mut geo_cidrs: BTreeMap<String, Vec<Ipv4Cidr>> = BTreeMap::new();
+        let mut geo_cidrs6: BTreeMap<String, Vec<Ipv6Cidr>> = BTreeMap::new();
         let mut global_scope = ScopePolicy::default();
         let mut group_scopes: BTreeMap<String, ScopePolicy> = BTreeMap::new();
         let mut user_scopes: BTreeMap<String, ScopePolicy> = BTreeMap::new();
@@ -1250,6 +1464,18 @@ impl RoutingPolicySnapshot {
                         entry.push(cidr);
                     }
                 }
+                "geo_cidr6" => {
+                    let cc = m
+                        .get("country")
+                        .ok_or_else(|| err("geo_cidr6 missing country"))?
+                        .to_ascii_uppercase();
+                    let cidr_str = *m.get("cidr").ok_or_else(|| err("geo_cidr6 missing cidr"))?;
+                    let cidr = Ipv6Cidr::parse(cidr_str)?;
+                    let entry = geo_cidrs6.entry(cc).or_default();
+                    if !entry.contains(&cidr) {
+                        entry.push(cidr);
+                    }
+                }
                 "exit" => {
                     let id = m
                         .get("id")
@@ -1272,6 +1498,10 @@ impl RoutingPolicySnapshot {
                         .ok_or_else(|| err("exit missing ip"))?
                         .parse()
                         .map_err(|_| err("invalid exit ip"))?;
+                    let public_ip6: Option<Ipv6Addr> = match m.get("ip6") {
+                        Some(v) => Some(v.parse().map_err(|_| err("invalid exit ip6"))?),
+                        None => None,
+                    };
                     let country = m
                         .get("country")
                         .ok_or_else(|| err("exit missing country"))?
@@ -1310,6 +1540,7 @@ impl RoutingPolicySnapshot {
                             bridge_id,
                             tunnel_if,
                             public_ip,
+                            public_ip6,
                             country,
                             geo_source,
                             geo_status,
@@ -1401,6 +1632,10 @@ impl RoutingPolicySnapshot {
                         .ok_or_else(|| err("key missing client_ip"))?
                         .parse()
                         .map_err(|_| err("invalid client_ip"))?;
+                    let client_ip6: Option<Ipv6Addr> = match m.get("client_ip6") {
+                        Some(v) => Some(v.parse().map_err(|_| err("invalid client_ip6"))?),
+                        None => None,
+                    };
                     let revoked = m.get("revoked").copied() == Some("true");
                     let grant_generation: u64 = match m.get("grant_gen") {
                         Some(v) => {
@@ -1420,6 +1655,7 @@ impl RoutingPolicySnapshot {
                             user_id,
                             groups,
                             client_ip,
+                            client_ip6,
                             revoked,
                             grant_generation,
                         },
@@ -1437,6 +1673,38 @@ impl RoutingPolicySnapshot {
                         DestMatcher::Dns(None)
                     } else if let Some(cidr_s) = match_str.strip_prefix("dns:") {
                         DestMatcher::Dns(Some(Ipv4Cidr::parse(cidr_s)?))
+                    } else if match_str == "dns6" {
+                        DestMatcher::Dns6(None)
+                    } else if let Some(cidr_s) = match_str.strip_prefix("dns6:") {
+                        DestMatcher::Dns6(Some(Ipv6Cidr::parse(cidr_s)?))
+                    } else if let Some(rest) = match_str.strip_prefix("tcp6:") {
+                        let (cidr_s, port_s) = rest
+                            .rsplit_once(':')
+                            .ok_or_else(|| err("tcp6 matcher requires tcp6:<cidr6>:<dport>"))?;
+                        let dport: u16 = port_s.parse().map_err(|_| err("invalid tcp6 dport"))?;
+                        if dport == 0 {
+                            return Err(err("tcp6 dport must be >= 1"));
+                        }
+                        DestMatcher::CidrProtoPort6 {
+                            cidr: Ipv6Cidr::parse(cidr_s)?,
+                            proto: 6,
+                            dport,
+                        }
+                    } else if let Some(rest) = match_str.strip_prefix("udp6:") {
+                        let (cidr_s, port_s) = rest
+                            .rsplit_once(':')
+                            .ok_or_else(|| err("udp6 matcher requires udp6:<cidr6>:<dport>"))?;
+                        let dport: u16 = port_s.parse().map_err(|_| err("invalid udp6 dport"))?;
+                        if dport == 0 {
+                            return Err(err("udp6 dport must be >= 1"));
+                        }
+                        DestMatcher::CidrProtoPort6 {
+                            cidr: Ipv6Cidr::parse(cidr_s)?,
+                            proto: 17,
+                            dport,
+                        }
+                    } else if let Some(cidr_s) = match_str.strip_prefix("cidr6:") {
+                        DestMatcher::Cidr6(Ipv6Cidr::parse(cidr_s)?)
                     } else if let Some(rest) = match_str.strip_prefix("tcp:") {
                         let (cidr_s, port_s) = rest
                             .rsplit_once(':')
@@ -1535,6 +1803,7 @@ impl RoutingPolicySnapshot {
             expires_at: expires_at.unwrap_or(0),
             exits,
             geo_cidrs,
+            geo_cidrs6,
             global_scope,
             group_scopes,
             user_scopes,

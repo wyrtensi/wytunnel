@@ -464,25 +464,41 @@ const DIAG_MAGIC: &[u8; 4] = b"W40T";
 const DIAG_MAGIC_W41P: &[u8; 4] = b"W41P";
 const MAX_DIAG_EVENTS: u64 = 250_000;
 
-/// Extracts a synthetic Lab 40/41/42 probe tag from an IPv4 packet. Returns `None` for any normal
-/// user traffic or non-matching packet (never logs payload contents).
-pub fn parse_diag_probe_tag(ipv4_pkt: &[u8]) -> Option<DiagProbeTag> {
-    if ipv4_pkt.len() < 20 || (ipv4_pkt[0] >> 4) != 4 {
+/// Extracts a synthetic Lab 40/41/42/46 probe tag from an IPv4 or IPv6 UDP packet. Returns `None`
+/// for any normal user traffic or non-matching packet (never logs payload contents).
+pub fn parse_diag_probe_tag(ip_pkt: &[u8]) -> Option<DiagProbeTag> {
+    if ip_pkt.len() < 20 {
         return None;
     }
-    let ihl = usize::from(ipv4_pkt[0] & 0x0f) * 4;
-    if ihl < 20 || ipv4_pkt.len() < ihl + 8 + 16 {
+    let (hdr_len, udp_len) = match ip_pkt[0] >> 4 {
+        4 => {
+            let ihl = usize::from(ip_pkt[0] & 0x0f) * 4;
+            if ihl < 20 || ip_pkt.len() < ihl + 8 + 16 || ip_pkt[9] != 17 {
+                return None;
+            }
+            let ul = usize::from(u16::from_be_bytes([ip_pkt[ihl + 4], ip_pkt[ihl + 5]]));
+            (ihl, ul)
+        }
+        6 => {
+            if ip_pkt.len() < 40 + 8 + 16 || ip_pkt[6] != 17 {
+                return None;
+            }
+            let plen = usize::from(u16::from_be_bytes([ip_pkt[4], ip_pkt[5]]));
+            if 40 + plen > ip_pkt.len() {
+                return None;
+            }
+            let ul = usize::from(u16::from_be_bytes([ip_pkt[44], ip_pkt[45]]));
+            if ul > plen {
+                return None;
+            }
+            (40, ul)
+        }
+        _ => return None,
+    };
+    if udp_len < 8 + 16 || hdr_len + udp_len > ip_pkt.len() {
         return None;
     }
-    // Protocol must be UDP (17).
-    if ipv4_pkt[9] != 17 {
-        return None;
-    }
-    let udp_len = usize::from(u16::from_be_bytes([ipv4_pkt[ihl + 4], ipv4_pkt[ihl + 5]]));
-    if udp_len < 8 + 16 || ihl + udp_len > ipv4_pkt.len() {
-        return None;
-    }
-    let payload = &ipv4_pkt[ihl + 8..ihl + udp_len];
+    let payload = &ip_pkt[hdr_len + 8..hdr_len + udp_len];
     if &payload[..4] != DIAG_MAGIC && &payload[..4] != DIAG_MAGIC_W41P {
         return None;
     }
@@ -495,7 +511,7 @@ pub fn parse_diag_probe_tag(ipv4_pkt: &[u8]) -> Option<DiagProbeTag> {
         generation,
         tunnel,
         seq,
-        l3_bytes: ipv4_pkt.len(),
+        l3_bytes: ip_pkt.len(),
         udp_payload_bytes: payload.len(),
     })
 }

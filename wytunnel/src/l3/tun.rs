@@ -11,7 +11,7 @@ use crate::l3::policy_gate::{
     PolicyDecisionOutcome, now_epoch_sec,
 };
 use crate::l3::scheduler::{DualTokenPacer, PacerError};
-use crate::l3::validate::{L3CidrPolicy, L3DropReason, validate_ipv4_packet};
+use crate::l3::validate::{L3CidrPolicy, L3CidrPolicy6, L3DropReason, validate_ip_packet};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
@@ -20,7 +20,7 @@ use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
@@ -196,6 +196,7 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     role: L3Role,
     mtu: usize,
     cidr_policy: L3CidrPolicy,
+    cidr_policy6: L3CidrPolicy6,
     buf: [u8; L3_TUN_BUF_LEN],
     metrics: Arc<Metrics>,
     prev_drops: (u64, u64, u64, u64, u64),
@@ -270,8 +271,42 @@ impl L3TunIo<TunFdSource> {
         rust_pacer_cfg: Option<RustPacerConfig>,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
+        Self::open_dual_stack(
+            tun_name,
+            local_ip,
+            peer_ip,
+            None,
+            None,
+            mtu,
+            role,
+            cidr_policy,
+            L3CidrPolicy6::DenyAll,
+            live_policy,
+            rust_pacer_cfg,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_dual_stack(
+        tun_name: &str,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        local_ip6: Option<Ipv6Addr>,
+        peer_ip6: Option<Ipv6Addr>,
+        mtu: usize,
+        role: L3Role,
+        cidr_policy: L3CidrPolicy,
+        cidr_policy6: L3CidrPolicy6,
+        live_policy: Option<&LivePolicyConfig>,
+        rust_pacer_cfg: Option<RustPacerConfig>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
         let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
         assign_address_checked(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip))?;
+        if let (Some(l6), Some(p6)) = (local_ip6, peer_ip6) {
+            assign_address_checked(&actual_name, IpAddr::V6(l6), IpAddr::V6(p6))?;
+        }
         // SAFETY: `fd` is an exclusively owned `/dev/net/tun` file descriptor.
         let inner = unsafe { AsyncFd::register(fd) }?;
         let (tx_gate, egress_verifier) = match (role, live_policy) {
@@ -317,13 +352,16 @@ impl L3TunIo<TunFdSource> {
             )
         });
         info!(
-            "Created dedicated L3 TUN '{}' ({} <-> {}, mtu={}, role={:?}, policy={:?}, live_policy={}, rust_pacer={})",
+            "Created dedicated L3 TUN '{}' ({} <-> {}, v6={:?}<->{:?}, mtu={}, role={:?}, policy={:?}, policy6={:?}, live_policy={}, rust_pacer={})",
             actual_name,
             local_ip,
             peer_ip,
+            local_ip6,
+            peer_ip6,
             mtu,
             role,
             cidr_policy,
+            cidr_policy6,
             live_policy.is_some(),
             rust_pacer.is_some()
         );
@@ -334,6 +372,7 @@ impl L3TunIo<TunFdSource> {
             role,
             mtu,
             cidr_policy,
+            cidr_policy6,
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics,
             prev_drops,
@@ -534,7 +573,13 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             if n == 0 {
                 return Ok(None);
             }
-            match validate_ipv4_packet(&self.buf[..n], self.mtu, &self.cidr_policy, check_src) {
+            match validate_ip_packet(
+                &self.buf[..n],
+                self.mtu,
+                &self.cidr_policy,
+                &self.cidr_policy6,
+                check_src,
+            ) {
                 Ok(info) => {
                     self.metrics.record_l3_tx_ipv4_proto(info.proto);
                     let pkt = OutboundPacket {
@@ -546,7 +591,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     let (ready_pkt, ready_grant, ready_outcome) =
                         if let Some(ref mut gate) = self.tx_gate {
                             let now_inst = Instant::now();
-                            let ctx = PacketRouteContext::from_validated(&info);
+                            let ctx = PacketRouteContext::from_validated_ip(&info);
                             let raw_for_audit = if self.audit_decisions.is_some() {
                                 Some(pkt.payload.clone())
                             } else {
@@ -607,7 +652,13 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
 
     async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
         let check_src = matches!(self.role, L3Role::Server);
-        let info = match validate_ipv4_packet(&payload, self.mtu, &self.cidr_policy, check_src) {
+        let info = match validate_ip_packet(
+            &payload,
+            self.mtu,
+            &self.cidr_policy,
+            &self.cidr_policy6,
+            check_src,
+        ) {
             Ok(i) => i,
             Err(reason) => {
                 self.record_drop(reason);
@@ -625,7 +676,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         } else {
             None
         };
-        let ctx = PacketRouteContext::from_validated(&info);
+        let ctx = PacketRouteContext::from_validated_ip(&info);
         let mut decision_mono_ns = 0u64;
         let mut decision_epoch_sec = (self.epoch_clock)();
         let mut expires_at = 0u64;
@@ -931,6 +982,7 @@ mod tests {
                 exit_id: "nl-1a".to_string(),
                 expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
+                expected_public_ip6: None,
                 queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
                     max_packets: 64,
                     max_bytes: 128 * 1024,
@@ -949,6 +1001,7 @@ mod tests {
             role: L3Role::Client,
             mtu: 1280,
             cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics: metrics.clone(),
             prev_drops: metrics.l3_drop_counters(),
@@ -1120,6 +1173,7 @@ mod tests {
                 exit_id: "nl-1a".to_string(),
                 expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
                 expected_public_ip: None,
+                expected_public_ip6: None,
                 queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
                     max_packets: 16,
                     max_bytes: 32 * 1024,
@@ -1135,6 +1189,8 @@ mod tests {
         let alice_ctx = PacketRouteContext {
             client_ip: alice,
             dst_ip: Ipv4Addr::new(198, 51, 100, 10),
+            client_ip6: None,
+            dst_ip6: None,
             proto: 17,
             dport: Some(443),
             is_ipv6: false,
@@ -1363,6 +1419,7 @@ mod tests {
             exit_id: "nl-1a".to_string(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: Some(PolicyAuditConfig {
                 run_id: "R44".to_string(),
@@ -1387,6 +1444,7 @@ mod tests {
             role: L3Role::Server,
             mtu: 1280,
             cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics: metrics.clone(),
             prev_drops: metrics.l3_drop_counters(),
@@ -1501,6 +1559,7 @@ mod tests {
             exit_id: "nl-1a".to_string(),
             expected_action: ExpectedRouteAction::ForwardL3,
             expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
             queue_limits: PolicyQueueLimits::default(),
             audit: Some(PolicyAuditConfig {
                 run_id: "R45".to_string(),
@@ -1523,6 +1582,7 @@ mod tests {
             role: L3Role::Server,
             mtu: 1280,
             cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
             buf: [0u8; L3_TUN_BUF_LEN],
             metrics: metrics.clone(),
             prev_drops: metrics.l3_drop_counters(),

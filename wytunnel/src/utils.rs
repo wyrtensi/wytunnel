@@ -571,8 +571,29 @@ pub fn assign_address_checked(device_name: &str, local: IpAddr, peer: IpAddr) ->
 
     if let (IpAddr::V4(l4), IpAddr::V4(p4)) = (local, peer) {
         verify_ipv4_ptp_address(device_name, l4, p4)?;
+    } else if let (IpAddr::V6(l6), IpAddr::V6(_p6)) = (local, peer) {
+        verify_ipv6_address_present(device_name, l6)?;
     }
     Ok(())
+}
+
+/// Verifies via `/proc/net/if_inet6` that `expected_local` IPv6 address is assigned to `device_name`.
+pub fn verify_ipv6_address_present(device_name: &str, expected_local: Ipv6Addr) -> io::Result<()> {
+    let want_hex: String = expected_local
+        .octets()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let content = std::fs::read_to_string("/proc/net/if_inet6")?;
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 6 && cols[5] == device_name && cols[0].eq_ignore_ascii_case(&want_hex) {
+            return Ok(());
+        }
+    }
+    Err(io::Error::other(format!(
+        "interface '{device_name}' missing expected IPv6 address {expected_local} in /proc/net/if_inet6"
+    )))
 }
 
 /// Assigns point-to-point addresses `local` and `peer` to TUN interface `device_name`.
