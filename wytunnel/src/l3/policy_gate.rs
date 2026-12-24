@@ -77,6 +77,8 @@ pub struct PacketRouteContext {
     pub client_ip6: Option<Ipv6Addr>,
     pub dst_ip6: Option<Ipv6Addr>,
     pub proto: u8,
+    /// `Some(sport)` for TCP (6) and UDP (17); `None` for portless protocols (e.g. ICMP = 1, ICMPv6 = 58).
+    pub sport: Option<u16>,
     /// `Some(dport)` for TCP (6) and UDP (17); `None` for portless protocols (e.g. ICMP = 1, ICMPv6 = 58).
     pub dport: Option<u16>,
     pub is_ipv6: bool,
@@ -91,6 +93,7 @@ impl PacketRouteContext {
             client_ip6: None,
             dst_ip6: None,
             proto: info.proto,
+            sport: info.sport,
             dport: info.dport,
             is_ipv6: false,
         }
@@ -105,6 +108,7 @@ impl PacketRouteContext {
                 client_ip6: None,
                 dst_ip6: None,
                 proto: info.proto,
+                sport: info.sport,
                 dport: info.dport,
                 is_ipv6: false,
             },
@@ -114,6 +118,7 @@ impl PacketRouteContext {
                 client_ip6: Some(s6),
                 dst_ip6: Some(d6),
                 proto: info.proto,
+                sport: info.sport,
                 dport: info.dport,
                 is_ipv6: true,
             },
@@ -123,6 +128,7 @@ impl PacketRouteContext {
                 client_ip6: None,
                 dst_ip6: None,
                 proto: info.proto,
+                sport: info.sport,
                 dport: info.dport,
                 is_ipv6: info.is_ipv6,
             },
@@ -955,8 +961,88 @@ struct QueuedItem<T> {
     payload: T,
 }
 
-/// Bounded, per-user fair-share queue enforcing independent grant + full-packet route
-/// re-verification before dequeue and before post-pacer release.
+/// Tier 1 per-user Deficit Round-Robin byte quantum.
+const DRR_QUANTUM_BYTES: usize = 1500;
+/// Tier 2 bounded per-user 5-tuple flow table size.
+const MAX_USER_FLOWS: usize = 32;
+/// Global cap on tracked user flow tables so memory stays strictly bounded under churn.
+const MAX_TRACKED_FLOW_USERS: usize = 1024;
+/// Inter-packet gap resetting a flow's sparse-flow credit.
+const SPARSE_GAP: Duration = Duration::from_millis(10);
+/// Initial/reset sparse credit in packets (independent of packet size).
+const SPARSE_INIT_PKTS: u8 = 3;
+/// Initial/reset sparse credit in bytes (admits 600B DNS and 1200B QUIC Initial).
+const SPARSE_INIT_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+struct FlowSparseState {
+    last_arrival: Instant,
+    last_seq: u64,
+    sparse_credit_pkts: u8,
+    sparse_credit_bytes: usize,
+}
+
+#[derive(Default)]
+struct UserFlowTable {
+    flows: HashMap<u64, FlowSparseState>,
+    last_seen_seq: u64,
+}
+
+struct UserQueue<T> {
+    sparse: VecDeque<QueuedItem<T>>,
+    bulk: VecDeque<QueuedItem<T>>,
+    queued_bytes: usize,
+    deficit: usize,
+    in_round: bool,
+}
+
+impl<T> Default for UserQueue<T> {
+    fn default() -> Self {
+        Self {
+            sparse: VecDeque::new(),
+            bulk: VecDeque::new(),
+            queued_bytes: 0,
+            deficit: 0,
+            in_round: false,
+        }
+    }
+}
+
+impl<T> UserQueue<T> {
+    fn len(&self) -> usize {
+        self.sparse.len() + self.bulk.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sparse.is_empty() && self.bulk.is_empty()
+    }
+}
+
+fn flow_hash_5tuple(ctx: &PacketRouteContext) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    if ctx.is_ipv6 {
+        feed(&[6, ctx.proto]);
+        feed(&ctx.client_ip6.unwrap_or(Ipv6Addr::UNSPECIFIED).octets());
+        feed(&ctx.dst_ip6.unwrap_or(Ipv6Addr::UNSPECIFIED).octets());
+    } else {
+        feed(&[4, ctx.proto]);
+        feed(&ctx.client_ip.octets());
+        feed(&ctx.dst_ip.octets());
+    }
+    feed(&ctx.sport.unwrap_or(0).to_be_bytes());
+    feed(&ctx.dport.unwrap_or(0).to_be_bytes());
+    h
+}
+
+/// Bounded 2-tier fair-share queue (`Per-User DRR + Longest-Queue Drop` + `5-Tuple Sparse-Flow
+/// Fast Lane`) enforcing independent grant + full-packet route re-verification before dequeue
+/// and before post-pacer release.
 pub struct LivePolicyTxGate<T> {
     holder: HotPolicyHolder,
     exit_id: String,
@@ -965,9 +1051,15 @@ pub struct LivePolicyTxGate<T> {
     expected_public_ip6: Option<Ipv6Addr>,
     limits: PolicyQueueLimits,
     metrics: Arc<Metrics>,
-    /// Per-user queues so socket count cannot starve other users sharing the same direction.
-    user_queues: HashMap<String, VecDeque<QueuedItem<T>>>,
-    user_order: VecDeque<String>,
+    /// Per-user 2-tier queues keyed by authorized `key_id`.
+    user_queues: HashMap<String, UserQueue<T>>,
+    /// Active users with non-empty Tier 2 sparse fast-lane queues (round-robin per user).
+    sparse_order: VecDeque<String>,
+    /// Active users with non-empty Tier 1 bulk queues (Deficit Round-Robin, quantum = 1500B).
+    bulk_order: VecDeque<String>,
+    /// Persistent bounded per-user 5-tuple sparse-flow credit tables (survives empty-queue gaps).
+    user_flows: HashMap<String, UserFlowTable>,
+    flow_seq: u64,
     total_packets: usize,
     total_bytes: usize,
 }
@@ -990,7 +1082,10 @@ impl<T> LivePolicyTxGate<T> {
             limits: cfg.queue_limits,
             metrics,
             user_queues: HashMap::new(),
-            user_order: VecDeque::new(),
+            sparse_order: VecDeque::new(),
+            bulk_order: VecDeque::new(),
+            user_flows: HashMap::new(),
+            flow_seq: 0,
             total_packets: 0,
             total_bytes: 0,
         })
@@ -1000,8 +1095,155 @@ impl<T> LivePolicyTxGate<T> {
         self.holder.active_version()
     }
 
-    /// Refreshes policy from disk if changed and actively cancels any queued packet whose grant
-    /// or full packet route decision is no longer valid under the updated snapshot.
+    /// Classifies an arrival into Tier 2 sparse fast lane (`true`) vs Tier 1 bulk DRR (`false`).
+    ///
+    /// A 5-tuple flow qualifies for the sparse fast lane when inter-packet gap `>= 10 ms`
+    /// (resetting credit to 3 pkts / 4096 B) OR while remaining credit permits (`>= 1` pkt and
+    /// `>= pkt_bytes`), regardless of packet size.
+    fn classify_sparse(
+        &mut self,
+        user_key: &str,
+        flow_hash: u64,
+        pkt_bytes: usize,
+        now_inst: Instant,
+    ) -> bool {
+        self.flow_seq = self.flow_seq.wrapping_add(1);
+        let seq = self.flow_seq;
+
+        if !self.user_flows.contains_key(user_key)
+            && self.user_flows.len() >= MAX_TRACKED_FLOW_USERS
+        {
+            if let Some(oldest_user) = self
+                .user_flows
+                .iter()
+                .min_by_key(|(_, tbl)| tbl.last_seen_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.user_flows.remove(&oldest_user);
+            }
+        }
+
+        let table = self.user_flows.entry(user_key.to_string()).or_default();
+        table.last_seen_seq = seq;
+
+        if let Some(st) = table.flows.get_mut(&flow_hash) {
+            if now_inst.saturating_duration_since(st.last_arrival) >= SPARSE_GAP {
+                st.sparse_credit_pkts = SPARSE_INIT_PKTS;
+                st.sparse_credit_bytes = SPARSE_INIT_BYTES;
+            }
+            st.last_arrival = now_inst;
+            st.last_seq = seq;
+            if st.sparse_credit_pkts >= 1 && st.sparse_credit_bytes >= pkt_bytes {
+                st.sparse_credit_pkts -= 1;
+                st.sparse_credit_bytes -= pkt_bytes;
+                return true;
+            }
+            return false;
+        }
+
+        // New flow: enforce bounded per-user flow table (`MAX_USER_FLOWS = 32`) with oldest eviction.
+        if table.flows.len() >= MAX_USER_FLOWS
+            && let Some(&oldest_hash) = table
+                .flows
+                .iter()
+                .min_by_key(|(_, st)| (st.last_arrival, st.last_seq))
+                .map(|(k, _)| k)
+        {
+            table.flows.remove(&oldest_hash);
+        }
+
+        if SPARSE_INIT_PKTS >= 1 && SPARSE_INIT_BYTES >= pkt_bytes {
+            table.flows.insert(
+                flow_hash,
+                FlowSparseState {
+                    last_arrival: now_inst,
+                    last_seq: seq,
+                    sparse_credit_pkts: SPARSE_INIT_PKTS - 1,
+                    sparse_credit_bytes: SPARSE_INIT_BYTES - pkt_bytes,
+                },
+            );
+            true
+        } else {
+            table.flows.insert(
+                flow_hash,
+                FlowSparseState {
+                    last_arrival: now_inst,
+                    last_seq: seq,
+                    sparse_credit_pkts: 0,
+                    sparse_credit_bytes: 0,
+                },
+            );
+            false
+        }
+    }
+
+    /// Selects the Longest-Queue Drop victim user maximizing `(queued_bytes, packet_count)`.
+    /// Returns `None` if evicting would force a user's incoming bulk packet to evict its own
+    /// sparse fast-lane packets.
+    fn select_lq_drop_victim(
+        &self,
+        incoming_user: &str,
+        incoming_is_sparse: bool,
+    ) -> Option<String> {
+        let (victim_key, victim_q) = self
+            .user_queues
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .max_by(|(ka, qa), (kb, qb)| {
+                (
+                    qa.queued_bytes,
+                    qa.len(),
+                    !qa.bulk.is_empty(),
+                    ka.as_str() == incoming_user,
+                    ka.as_str(),
+                )
+                    .cmp(&(
+                        qb.queued_bytes,
+                        qb.len(),
+                        !qb.bulk.is_empty(),
+                        kb.as_str() == incoming_user,
+                        kb.as_str(),
+                    ))
+            })?;
+        if victim_key == incoming_user && victim_q.bulk.is_empty() && !incoming_is_sparse {
+            return None;
+        }
+        Some(victim_key.clone())
+    }
+
+    /// Evicts one packet from `victim_key`, always dropping the oldest bulk packet when
+    /// available and only falling back to sparse if the victim has no bulk packets queued.
+    fn evict_one_from_user(&mut self, victim_key: &str) {
+        let Some(uq) = self.user_queues.get_mut(victim_key) else {
+            return;
+        };
+        let evicted = if let Some(item) = uq.bulk.pop_front() {
+            if uq.bulk.is_empty() {
+                uq.deficit = 0;
+                uq.in_round = false;
+                self.bulk_order.retain(|u| u != victim_key);
+            }
+            Some(item)
+        } else if let Some(item) = uq.sparse.pop_front() {
+            if uq.sparse.is_empty() {
+                self.sparse_order.retain(|u| u != victim_key);
+            }
+            Some(item)
+        } else {
+            None
+        };
+        if let Some(item) = evicted {
+            self.total_packets -= 1;
+            self.total_bytes -= item.bytes;
+            uq.queued_bytes -= item.bytes;
+        }
+        if uq.is_empty() {
+            self.user_queues.remove(victim_key);
+        }
+    }
+
+    /// Refreshes policy from disk if changed and actively cancels any queued packet across BOTH
+    /// sparse and bulk tiers whose grant or full packet route decision is no longer valid.
     pub fn refresh_and_purge(&mut self, now_sec: u64, now_inst: Instant) -> usize {
         self.refresh_and_purge_collecting(now_sec, now_inst).len()
     }
@@ -1022,65 +1264,85 @@ impl<T> LivePolicyTxGate<T> {
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let active_ver = self.holder.active_version();
         let snap_res = self.holder.snapshot_checked();
-        for q in self.user_queues.values_mut() {
-            let mut kept = VecDeque::with_capacity(q.len());
-            while let Some(item) = q.pop_front() {
-                if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
-                    self.total_packets -= 1;
-                    self.total_bytes -= item.bytes;
-                    self.metrics.inc_dp_queue_drop_age();
-                    cancelled.push((
-                        item.payload,
-                        PolicyDecisionOutcome {
-                            allowed: false,
-                            policy_version: active_ver,
-                            reason: "max_wait_exceeded",
-                            decision_epoch_sec: now_sec,
-                            expires_at: item.grant.expires_at,
-                        },
-                    ));
-                    continue;
+        let exit_id = &self.exit_id;
+        let expected_action = self.expected_action;
+        let expected_public_ip = self.expected_public_ip;
+        let expected_public_ip6 = self.expected_public_ip6;
+
+        for uq in self.user_queues.values_mut() {
+            for tier_q in [&mut uq.sparse, &mut uq.bulk] {
+                let mut kept = VecDeque::with_capacity(tier_q.len());
+                while let Some(item) = tier_q.pop_front() {
+                    if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
+                        self.total_packets -= 1;
+                        self.total_bytes -= item.bytes;
+                        uq.queued_bytes -= item.bytes;
+                        self.metrics.inc_dp_queue_drop_age();
+                        cancelled.push((
+                            item.payload,
+                            PolicyDecisionOutcome {
+                                allowed: false,
+                                policy_version: active_ver,
+                                reason: "max_wait_exceeded",
+                                decision_epoch_sec: now_sec,
+                                expires_at: item.grant.expires_at,
+                            },
+                        ));
+                        continue;
+                    }
+                    let check_res = match snap_res {
+                        Ok(s) => verify_queued_packet_context(
+                            s,
+                            &item.ctx,
+                            &item.grant,
+                            exit_id,
+                            expected_action,
+                            expected_public_ip,
+                            expected_public_ip6,
+                            now_sec,
+                        ),
+                        Err(reason) => Err(reason),
+                    };
+                    if let Err(reason) = check_res {
+                        self.total_packets -= 1;
+                        self.total_bytes -= item.bytes;
+                        uq.queued_bytes -= item.bytes;
+                        self.metrics.inc_dp_queue_cancelled();
+                        cancelled.push((
+                            item.payload,
+                            PolicyDecisionOutcome {
+                                allowed: false,
+                                policy_version: active_ver,
+                                reason,
+                                decision_epoch_sec: now_sec,
+                                expires_at: item.grant.expires_at,
+                            },
+                        ));
+                    } else {
+                        kept.push_back(item);
+                    }
                 }
-                let check_res = match snap_res {
-                    Ok(s) => verify_queued_packet_context(
-                        s,
-                        &item.ctx,
-                        &item.grant,
-                        &self.exit_id,
-                        self.expected_action,
-                        self.expected_public_ip,
-                        self.expected_public_ip6,
-                        now_sec,
-                    ),
-                    Err(reason) => Err(reason),
-                };
-                if let Err(reason) = check_res {
-                    self.total_packets -= 1;
-                    self.total_bytes -= item.bytes;
-                    self.metrics.inc_dp_queue_cancelled();
-                    cancelled.push((
-                        item.payload,
-                        PolicyDecisionOutcome {
-                            allowed: false,
-                            policy_version: active_ver,
-                            reason,
-                            decision_epoch_sec: now_sec,
-                            expires_at: item.grant.expires_at,
-                        },
-                    ));
-                } else {
-                    kept.push_back(item);
-                }
+                *tier_q = kept;
             }
-            *q = kept;
+            if uq.bulk.is_empty() {
+                uq.deficit = 0;
+                uq.in_round = false;
+            }
         }
         self.user_queues.retain(|_, q| !q.is_empty());
-        self.user_order.retain(|u| self.user_queues.contains_key(u));
+        self.sparse_order.retain(|u| {
+            self.user_queues
+                .get(u)
+                .is_some_and(|q| !q.sparse.is_empty())
+        });
+        self.bulk_order
+            .retain(|u| self.user_queues.get(u).is_some_and(|q| !q.bulk.is_empty()));
         cancelled
     }
 
     /// Resolves confirmed policy context for the real packet fields `ctx` on `self.exit_id` with
-    /// exact `self.expected_action`, and enqueues `payload` if policy permits and bounds allow.
+    /// exact `self.expected_action`, classifies sparse vs bulk by 5-tuple credit, enforces the
+    /// global memory cap via Longest-Queue Drop, and enqueues `payload`.
     /// Never fabricates a user, destination IP, protocol, or port.
     pub fn enqueue(
         &mut self,
@@ -1142,45 +1404,78 @@ impl<T> LivePolicyTxGate<T> {
                 expires_at: snap.expires_at,
             });
         }
-        if self.total_packets + 1 > self.limits.max_packets
-            || self.total_bytes + payload_bytes > self.limits.max_bytes
-        {
+        let snap_ver = snap.version;
+        let snap_exp = snap.expires_at;
+        if self.limits.max_packets == 0 || payload_bytes > self.limits.max_bytes {
             self.metrics.inc_dp_queue_drop_capacity();
             return Err(PolicyDecisionOutcome {
                 allowed: false,
-                policy_version: snap.version,
+                policy_version: snap_ver,
                 reason: "queue_capacity_full",
                 decision_epoch_sec: now_sec,
-                expires_at: snap.expires_at,
+                expires_at: snap_exp,
             });
         }
+
         let exp = grant.expires_at;
-        let user_id = grant.user_id.clone();
-        let entry = self.user_queues.entry(user_id.clone()).or_default();
-        if entry.is_empty() && !self.user_order.contains(&user_id) {
-            self.user_order.push_back(user_id);
+        let user_key = grant.key_id.clone();
+        let is_sparse =
+            self.classify_sparse(&user_key, flow_hash_5tuple(&ctx), payload_bytes, now_inst);
+
+        // Enforce global memory cap via Longest-Queue Drop (evicting oldest bulk packet from the
+        // user with the largest queued byte backlog so bulk users can never drop sparse neighbors).
+        while self.total_packets + 1 > self.limits.max_packets
+            || self.total_bytes + payload_bytes > self.limits.max_bytes
+        {
+            let Some(victim_key) = self.select_lq_drop_victim(&user_key, is_sparse) else {
+                self.metrics.inc_dp_queue_drop_capacity();
+                return Err(PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: snap_ver,
+                    reason: "queue_capacity_full",
+                    decision_epoch_sec: now_sec,
+                    expires_at: snap_exp,
+                });
+            };
+            self.evict_one_from_user(&victim_key);
+            self.metrics.inc_dp_queue_drop_capacity();
         }
-        entry.push_back(QueuedItem {
+
+        let uq = self.user_queues.entry(user_key.clone()).or_default();
+        let item = QueuedItem {
             grant,
             ctx,
             enqueued_at: now_inst,
             bytes: payload_bytes,
             payload,
-        });
+        };
+        if is_sparse {
+            if uq.sparse.is_empty() && !self.sparse_order.contains(&user_key) {
+                self.sparse_order.push_back(user_key);
+            }
+            uq.sparse.push_back(item);
+        } else {
+            if uq.bulk.is_empty() && !self.bulk_order.contains(&user_key) {
+                self.bulk_order.push_back(user_key);
+            }
+            uq.bulk.push_back(item);
+        }
+        uq.queued_bytes += payload_bytes;
         self.total_packets += 1;
         self.total_bytes += payload_bytes;
         self.metrics.inc_dp_queue_enqueued();
         Ok(PolicyDecisionOutcome {
             allowed: true,
-            policy_version: snap.version,
+            policy_version: snap_ver,
             reason: "enqueued",
             decision_epoch_sec: now_sec,
             expires_at: exp,
         })
     }
 
-    /// Dequeues the next fair-share per-user packet after re-checking queue wait bound,
-    /// full packet route resolution, and `verify_queued_grant` against the latest snapshot.
+    /// Dequeues the next packet (Tier 2 per-user sparse fast lane first, then Tier 1 per-user
+    /// byte-deficit DRR) after re-checking queue wait bound, full packet route resolution, and
+    /// `verify_queued_grant` against the latest snapshot.
     pub fn dequeue_next(&mut self, now_sec: u64, now_inst: Instant) -> Option<T> {
         self.dequeue_next_with_grant(now_sec, now_inst)
             .map(|(payload, _, _, _, _)| payload)
@@ -1225,13 +1520,16 @@ impl<T> LivePolicyTxGate<T> {
         }
         let max_wait = Duration::from_millis(self.limits.max_wait_ms);
         let active_ver = self.holder.active_version();
-        while let Some(user_id) = self.user_order.pop_front() {
-            let Some(q) = self.user_queues.get_mut(&user_id) else {
+
+        // Tier 2: Per-user round-robin over sparse fast-lane queues.
+        while let Some(user_key) = self.sparse_order.pop_front() {
+            let Some(uq) = self.user_queues.get_mut(&user_key) else {
                 continue;
             };
-            while let Some(item) = q.pop_front() {
+            while let Some(item) = uq.sparse.pop_front() {
                 self.total_packets -= 1;
                 self.total_bytes -= item.bytes;
+                uq.queued_bytes -= item.bytes;
                 if now_inst.saturating_duration_since(item.enqueued_at) >= max_wait {
                     self.metrics.inc_dp_queue_drop_age();
                     dropped_out.push((
@@ -1276,10 +1574,10 @@ impl<T> LivePolicyTxGate<T> {
                 }
                 let snap_ver = self.holder.active_version();
                 let exp = item.grant.expires_at;
-                if !q.is_empty() {
-                    self.user_order.push_back(user_id);
-                } else {
-                    self.user_queues.remove(&user_id);
+                if !uq.sparse.is_empty() {
+                    self.sparse_order.push_back(user_key);
+                } else if uq.is_empty() {
+                    self.user_queues.remove(&user_key);
                 }
                 self.metrics.inc_dp_queue_dequeued();
                 return Some((
@@ -1296,7 +1594,128 @@ impl<T> LivePolicyTxGate<T> {
                     },
                 ));
             }
-            self.user_queues.remove(&user_id);
+            if uq.is_empty() {
+                self.user_queues.remove(&user_key);
+            }
+        }
+
+        // Tier 1: Per-user Deficit Round-Robin (DRR, quantum = 1500 bytes) over bulk queues.
+        while let Some(user_key) = self.bulk_order.front().cloned() {
+            let Some(uq) = self.user_queues.get_mut(&user_key) else {
+                self.bulk_order.pop_front();
+                continue;
+            };
+            if uq.bulk.is_empty() {
+                uq.deficit = 0;
+                uq.in_round = false;
+                self.bulk_order.pop_front();
+                if uq.is_empty() {
+                    self.user_queues.remove(&user_key);
+                }
+                continue;
+            }
+            if !uq.in_round {
+                uq.deficit = uq.deficit.saturating_add(DRR_QUANTUM_BYTES);
+                uq.in_round = true;
+            }
+            let mut rotate_user = false;
+            while let Some(front_ref) = uq.bulk.front() {
+                if now_inst.saturating_duration_since(front_ref.enqueued_at) >= max_wait {
+                    let item = uq.bulk.pop_front().expect("front checked Some");
+                    self.total_packets -= 1;
+                    self.total_bytes -= item.bytes;
+                    uq.queued_bytes -= item.bytes;
+                    self.metrics.inc_dp_queue_drop_age();
+                    dropped_out.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason: "max_wait_exceeded",
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
+                    continue;
+                }
+                if front_ref.bytes > uq.deficit {
+                    rotate_user = true;
+                    break;
+                }
+                let item = uq.bulk.pop_front().expect("front checked Some");
+                self.total_packets -= 1;
+                self.total_bytes -= item.bytes;
+                uq.queued_bytes -= item.bytes;
+                self.metrics.inc_dp_queue_policy_rechecked();
+                let check_res = match self.holder.snapshot_checked() {
+                    Ok(s) => verify_queued_packet_context(
+                        s,
+                        &item.ctx,
+                        &item.grant,
+                        &self.exit_id,
+                        self.expected_action,
+                        self.expected_public_ip,
+                        self.expected_public_ip6,
+                        now_sec,
+                    ),
+                    Err(reason) => Err(reason),
+                };
+                if let Err(reason) = check_res {
+                    self.metrics.inc_dp_queue_cancelled();
+                    dropped_out.push((
+                        item.payload,
+                        PolicyDecisionOutcome {
+                            allowed: false,
+                            policy_version: active_ver,
+                            reason,
+                            decision_epoch_sec: now_sec,
+                            expires_at: item.grant.expires_at,
+                        },
+                    ));
+                    continue;
+                }
+                uq.deficit -= item.bytes;
+                let snap_ver = self.holder.active_version();
+                let exp = item.grant.expires_at;
+                if uq.bulk.is_empty() {
+                    uq.deficit = 0;
+                    uq.in_round = false;
+                    self.bulk_order.pop_front();
+                    if uq.is_empty() {
+                        self.user_queues.remove(&user_key);
+                    }
+                } else if uq.bulk.front().is_some_and(|next| next.bytes > uq.deficit) {
+                    uq.in_round = false;
+                    let moved = self.bulk_order.pop_front().expect("front checked Some");
+                    self.bulk_order.push_back(moved);
+                }
+                self.metrics.inc_dp_queue_dequeued();
+                return Some((
+                    item.payload,
+                    item.grant,
+                    item.ctx,
+                    item.enqueued_at,
+                    PolicyDecisionOutcome {
+                        allowed: true,
+                        policy_version: snap_ver,
+                        reason: "dequeued_verified",
+                        decision_epoch_sec: now_sec,
+                        expires_at: exp,
+                    },
+                ));
+            }
+            if uq.bulk.is_empty() {
+                uq.deficit = 0;
+                uq.in_round = false;
+                self.bulk_order.pop_front();
+                if uq.is_empty() {
+                    self.user_queues.remove(&user_key);
+                }
+            } else if rotate_user {
+                uq.in_round = false;
+                let moved = self.bulk_order.pop_front().expect("front checked Some");
+                self.bulk_order.push_back(moved);
+            }
         }
         None
     }
@@ -1916,6 +2335,25 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 17,
+            sport: Some(40000),
+            dport: Some(dport),
+            is_ipv6: false,
+        }
+    }
+
+    fn ctx_udp_flow(
+        client_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        sport: u16,
+        dport: u16,
+    ) -> PacketRouteContext {
+        PacketRouteContext {
+            client_ip,
+            dst_ip,
+            client_ip6: None,
+            dst_ip6: None,
+            proto: 17,
+            sport: Some(sport),
             dport: Some(dport),
             is_ipv6: false,
         }
@@ -1928,6 +2366,7 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 6,
+            sport: Some(40000),
             dport: Some(dport),
             is_ipv6: false,
         }
@@ -2004,7 +2443,7 @@ mod tests {
             )
             .is_ok()
         );
-        // 5th packet hits max_packets=4 bound!
+        // 5th packet hits max_packets=4 bound -> Longest-Queue Drop evicts oldest from Alice (3000B > Bob's 1000B)!
         assert!(
             gate.enqueue(
                 ctx_udp(Ipv4Addr::new(10, 240, 0, 3), dst, 443),
@@ -2013,22 +2452,24 @@ mod tests {
                 now,
                 t0
             )
-            .is_err()
+            .is_ok()
         );
+        assert_eq!(gate.len(), 4);
 
-        assert_eq!(gate.dequeue_next(now, t0), Some("a1"));
+        assert_eq!(gate.dequeue_next(now, t0), Some("a2"));
         assert_eq!(gate.dequeue_next(now, t0), Some("b1"));
 
-        // Revoke Alice while a2, a3 are still queued -> must cancel a2 and a3 immediately!
+        // Revoke Alice while a3 and b2 are still queued -> must cancel a3 immediately and still serve Bob's b2!
         std::thread::sleep(Duration::from_millis(20));
         write_test_policy(&pol_path, 2, true, ip1);
+        assert_eq!(gate.dequeue_next(now + 1, t0), Some("b2"));
         assert_eq!(gate.dequeue_next(now + 1, t0), None);
         assert_eq!(gate.len(), 0);
 
         let snap = metrics.to_json();
-        assert!(snap.contains("\"dpQueueEnqueued\":4"));
-        assert!(snap.contains("\"dpQueueDequeued\":2"));
-        assert!(snap.contains("\"dpQueueCancelled\":2"));
+        assert!(snap.contains("\"dpQueueEnqueued\":5"));
+        assert!(snap.contains("\"dpQueueDequeued\":3"));
+        assert!(snap.contains("\"dpQueueCancelled\":1"));
         assert!(snap.contains("\"dpQueueDropCapacity\":1"));
 
         // Exit-node verifier rejects revoked Alice and mismatched public IP, accepts valid Bob.
@@ -2345,6 +2786,7 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 1,
+            sport: None,
             dport: None,
             is_ipv6: false,
         };
@@ -2355,6 +2797,7 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 6,
+            sport: None,
             dport: None,
             is_ipv6: false,
         };
@@ -2368,6 +2811,7 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 17,
+            sport: Some(40000),
             dport: Some(443),
             is_ipv6: true,
         };
@@ -3460,6 +3904,7 @@ mod tests {
                 client_ip6: Some(c6),
                 dst_ip6: Some(d6),
                 proto,
+                sport: dport.map(|_| 40000),
                 dport,
                 is_ipv6: true,
             };
@@ -3522,6 +3967,532 @@ mod tests {
             ver_nov6.verify_inbound_release(&ok_ctx, now).reason,
             "ipv6_blocked"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_two_tier_policy(
+        path: &Path,
+        version: u64,
+        alice_revoked: bool,
+        carol_revoked: bool,
+        exit_ip: Ipv4Addr,
+        now: u64,
+        exp: u64,
+    ) {
+        let a_rev = if alice_revoked { "true" } else { "false" };
+        let c_rev = if carol_revoked { "true" } else { "false" };
+        let text = format!(
+            "meta version={version} min_grant_gen=1 issued_at={now} expires_at={exp}\n\
+             exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={exit_ip} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked={a_rev} grant_gen=1\n\
+             key id=bob-k user=bob client_ip=10.240.0.3 revoked=false grant_gen=1\n\
+             key id=carol-k user=carol client_ip=10.240.0.4 revoked={c_rev} grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:nl-1a\n\
+             rule key=bob-k match=default action=pin_ip:nl-1a\n\
+             rule key=carol-k match=default action=pin_ip:nl-1a\n"
+        );
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn v05_fair_queue_alice_bulk_256_does_not_drop_carol_sparse() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_v05_lqdrop_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        write_two_tier_policy(&pol_path, 1, false, false, ip1, now, now + 3600);
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: Some(dir.join("state")),
+            init_state: true,
+            exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
+            queue_limits: PolicyQueueLimits::default(), // 256 pkts / 512 KiB
+            audit: None,
+        };
+        let mut gate = LivePolicyTxGate::<String>::open(&cfg, metrics).unwrap();
+        let t0 = Instant::now();
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let carol = Ipv4Addr::new(10, 240, 0, 4);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // 1) Carol sends 3 sparse packets (VoIP 200B, DNS 600B, QUIC Initial 1200B).
+        assert!(
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 5000, 5060),
+                200,
+                "carol-voip".into(),
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 5001, 53),
+                600,
+                "carol-dns".into(),
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert!(
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 5002, 443),
+                1200,
+                "carol-quic".into(),
+                now,
+                t0
+            )
+            .is_ok()
+        );
+
+        // 2) Bulk user Alice floods 300 x 1200B packets (exceeding 256-pkt global cap!).
+        for i in 0..300u32 {
+            assert!(
+                gate.enqueue(
+                    ctx_udp_flow(alice, dst, 40000, 443),
+                    1200,
+                    format!("alice-bulk-{i}"),
+                    now,
+                    t0,
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(gate.len(), 256);
+        assert!(gate.queued_bytes() <= 512 * 1024);
+
+        // 3) Carol sends ANOTHER sparse DNS packet while global queue is 100% full (256/256) ->
+        //    MUST succeed by evicting from Alice's bulk backlog, NEVER dropping Carol!
+        assert!(
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 5003, 53),
+                600,
+                "carol-dns-2".into(),
+                now,
+                t0
+            )
+            .is_ok()
+        );
+        assert_eq!(gate.len(), 256);
+
+        // Dequeue all sparse items first; ALL 4 of Carol's sparse packets must survive and arrive
+        // ahead of Alice's bulk packets!
+        let mut first_eight = Vec::new();
+        for _ in 0..8 {
+            first_eight.push(gate.dequeue_next(now, t0).unwrap());
+        }
+        for expected in ["carol-voip", "carol-dns", "carol-quic", "carol-dns-2"] {
+            assert!(
+                first_eight.iter().any(|p| p == expected),
+                "Carol's sparse packet '{expected}' was dropped or starved! got: {first_eight:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v05_fair_queue_sparse_fast_lane_600b_dns_1200b_initial_and_bulk_drr() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_v05_sparse_drr_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        write_two_tier_policy(&pol_path, 1, false, false, ip1, now, now + 3600);
+
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: Some(dir.join("state")),
+            init_state: true,
+            exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<String>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let t0 = Instant::now();
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let bob = Ipv4Addr::new(10, 240, 0, 3);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // Drain Alice's initial 3 sparse credits on flow 40000, then enqueue 20 bulk packets.
+        for i in 0..3 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 40000, 443),
+                1200,
+                format!("a-init-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+            let _ = gate.dequeue_next(now, t0);
+        }
+        for i in 0..20 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 40000, 443),
+                1200,
+                format!("a-bulk-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+        }
+
+        // Now Alice sends a 600B DNS and a 1200B QUIC Initial on fresh 5-tuples -> BOTH qualify
+        // for sparse fast lane regardless of size and MUST dequeue BEFORE all 20 queued bulk pkts!
+        gate.enqueue(
+            ctx_udp_flow(alice, dst, 51000, 53),
+            600,
+            "dns-600b".into(),
+            now,
+            t0,
+        )
+        .unwrap();
+        gate.enqueue(
+            ctx_udp_flow(alice, dst, 51001, 443),
+            1200,
+            "quic-initial-1200b".into(),
+            now,
+            t0,
+        )
+        .unwrap();
+
+        assert_eq!(gate.dequeue_next(now, t0).as_deref(), Some("dns-600b"));
+        assert_eq!(
+            gate.dequeue_next(now, t0).as_deref(),
+            Some("quic-initial-1200b")
+        );
+        // Drain remaining Alice bulk before testing byte-fair DRR.
+        while gate.dequeue_next(now, t0).is_some() {}
+
+        // Byte-fair DRR (quantum=1500B): Alice sends 1200B bulk pkts, Bob sends 600B bulk pkts.
+        // Exhaust Bob's initial 3 sparse credits first.
+        for i in 0..3 {
+            gate.enqueue(
+                ctx_udp_flow(bob, dst, 41000, 443),
+                600,
+                format!("b-init-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+            let _ = gate.dequeue_next(now, t0);
+        }
+        for i in 0..10 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 40000, 443),
+                1200,
+                format!("A-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+            gate.enqueue(
+                ctx_udp_flow(bob, dst, 41000, 443),
+                600,
+                format!("B-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+        }
+        // First 7 dequeues should be: A-0 (1200B), B-0 (600B), B-1 (600B), A-1 (1200B), B-2 (600B), B-3 (600B), B-4 (600B)
+        // giving Alice 2400B and Bob 3000B (quantum=1500B per round -> 2x packet count for 1/2x pkt size!).
+        let mut a_bytes = 0usize;
+        let mut b_bytes = 0usize;
+        for _ in 0..7 {
+            let pkt = gate.dequeue_next(now, t0).unwrap();
+            if pkt.starts_with("A-") {
+                a_bytes += 1200;
+            } else {
+                b_bytes += 600;
+            }
+        }
+        assert_eq!(a_bytes, 2400);
+        assert_eq!(b_bytes, 3000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v05_fair_queue_64b_flood_demotes_after_3_pkts_and_resets_after_10ms_gap() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_v05_flood_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        write_two_tier_policy(&pol_path, 1, false, false, ip1, now, now + 3600);
+
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path,
+            state_dir: Some(dir.join("state")),
+            init_state: true,
+            exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
+            queue_limits: PolicyQueueLimits::default(),
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<String>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let t0 = Instant::now();
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // Send 6 high-rate 64B packets on one 5-tuple (1ms apart -> below 10ms sparse gap).
+        // Pkts 0, 1, 2 take sparse credit; pkts 3, 4, 5 MUST demote to bulk!
+        for i in 0..6u64 {
+            let ti = t0 + Duration::from_millis(i);
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 45000, 9999),
+                64,
+                format!("flood-{i}"),
+                now,
+                ti,
+            )
+            .unwrap();
+        }
+        // Enqueue a fresh 600B DNS packet on another flow at t0 + 6ms -> enters sparse lane
+        // right behind flood-0..2, and AHEAD of demoted flood-3..5!
+        let t6 = t0 + Duration::from_millis(6);
+        gate.enqueue(
+            ctx_udp_flow(alice, dst, 45001, 53),
+            600,
+            "dns-600b".into(),
+            now,
+            t6,
+        )
+        .unwrap();
+
+        let mut order = Vec::new();
+        while let Some(p) = gate.dequeue_next(now, t6) {
+            order.push(p);
+        }
+        assert_eq!(
+            order,
+            vec![
+                "flood-0", "flood-1", "flood-2", "dns-600b", "flood-3", "flood-4", "flood-5",
+            ]
+        );
+
+        // After >= 10ms idle gap on the flood 5-tuple, sparse credit resets to 3 pkts / 4096 B!
+        let t_idle = t0 + Duration::from_millis(20);
+        // Queue a bulk packet on another already-exhausted flow first to confirm sparse priority.
+        for i in 0..4 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 46000, 443),
+                1000,
+                format!("b-{i}"),
+                now,
+                t_idle,
+            )
+            .unwrap();
+        }
+        // Drain b-0..2 (sparse) leaving b-3 in bulk.
+        assert_eq!(gate.dequeue_next(now, t_idle).as_deref(), Some("b-0"));
+        assert_eq!(gate.dequeue_next(now, t_idle).as_deref(), Some("b-1"));
+        assert_eq!(gate.dequeue_next(now, t_idle).as_deref(), Some("b-2"));
+        // Now flood 5-tuple arrives after 15ms gap -> re-qualifies for sparse ahead of b-3!
+        gate.enqueue(
+            ctx_udp_flow(alice, dst, 45000, 9999),
+            64,
+            "flood-recovered".into(),
+            now,
+            t_idle,
+        )
+        .unwrap();
+        assert_eq!(
+            gate.dequeue_next(now, t_idle).as_deref(),
+            Some("flood-recovered")
+        );
+        assert_eq!(gate.dequeue_next(now, t_idle).as_deref(), Some("b-3"));
+
+        // Verify per-user 32-flow cap bounds flow table cleanly without unbounded growth.
+        for port in 0..64u16 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 30000 + port, 443),
+                100,
+                format!("f-{port}"),
+                now,
+                t_idle,
+            )
+            .unwrap();
+            let _ = gate.dequeue_next(now, t_idle);
+        }
+        assert_eq!(
+            gate.user_flows.get("alice-k").unwrap().flows.len(),
+            MAX_USER_FLOWS
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v05_fair_queue_revoked_superseded_expired_dropped_from_all_tiers_zero_leaks() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_v05_zero_leaks_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let state_dir = dir.join("state");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let now = now_epoch_sec();
+        let exp = now + 60;
+        write_two_tier_policy(&pol_path, 1, false, false, ip1, now, exp);
+
+        let cfg = LivePolicyConfig {
+            policy_path: pol_path.clone(),
+            state_dir: Some(state_dir.clone()),
+            init_state: true,
+            exit_id: "nl-1a".into(),
+            expected_action: ExpectedRouteAction::ForwardL3,
+            expected_public_ip: Some(ip1),
+            expected_public_ip6: None,
+            queue_limits: PolicyQueueLimits {
+                max_packets: 256,
+                max_bytes: 512 * 1024,
+                max_wait_ms: 100,
+            },
+            audit: None,
+        };
+        let mut gate =
+            LivePolicyTxGate::<String>::open(&cfg, Metrics::new("client", "l3", false, None, 1))
+                .unwrap();
+        let t0 = Instant::now();
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let carol = Ipv4Addr::new(10, 240, 0, 4);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // 1) Revocation drops BOTH sparse and bulk packets for Alice while Carol still passes!
+        for i in 0..5 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 40000, 443),
+                1000,
+                format!("a-{i}"),
+                now,
+                t0,
+            )
+            .unwrap(); // a-0..2 sparse, a-3..4 bulk
+        }
+        gate.enqueue(
+            ctx_udp_flow(carol, dst, 50000, 53),
+            600,
+            "c-sparse".into(),
+            now,
+            t0,
+        )
+        .unwrap();
+        write_two_tier_policy(&pol_path, 2, true, false, ip1, now, exp);
+        let mut drops = Vec::new();
+        let got = gate.dequeue_next_with_grant_and_drops(now, t0, &mut drops);
+        assert_eq!(got.as_ref().map(|x| x.0.as_str()), Some("c-sparse"));
+        // Drain remaining: all of Alice's sparse AND bulk packets must be dropped (0 leaks)!
+        assert!(
+            gate.dequeue_next_with_grant_and_drops(now, t0, &mut drops)
+                .is_none()
+        );
+        assert_eq!(
+            drops.len(),
+            5,
+            "all 5 Alice pkts (3 sparse + 2 bulk) must drop"
+        );
+        assert_eq!(gate.len(), 0);
+
+        // 2) Policy expiry at exact boundary `now == exp` drops BOTH sparse and bulk tiers!
+        for i in 0..5 {
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 50001, 443),
+                1000,
+                format!("c-exp-{i}"),
+                exp - 1,
+                t0,
+            )
+            .unwrap();
+        }
+        let mut exp_drops = Vec::new();
+        assert!(
+            gate.dequeue_next_with_grant_and_drops(exp, t0, &mut exp_drops)
+                .is_none()
+        );
+        assert_eq!(exp_drops.len(), 5);
+        assert!(exp_drops.iter().all(|(_, o)| o.reason == "policy_expired"));
+
+        // 3) Queue max_wait expiry drops BOTH sparse and bulk tiers via refresh_and_purge!
+        for i in 0..5 {
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 50002, 443),
+                1000,
+                format!("c-age-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+        }
+        let aged = gate.refresh_and_purge_collecting(now, t0 + Duration::from_millis(100));
+        assert_eq!(aged.len(), 5);
+        assert!(aged.iter().all(|(_, o)| o.reason == "max_wait_exceeded"));
+        assert_eq!(gate.len(), 0);
+
+        // 4) HWM supersession by sibling process drops BOTH sparse and bulk tiers!
+        for i in 0..5 {
+            gate.enqueue(
+                ctx_udp_flow(carol, dst, 50003, 443),
+                1000,
+                format!("c-hwm-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+        }
+        let pol_v3_path = dir.join("policy_v3.txt");
+        write_two_tier_policy(&pol_v3_path, 3, true, false, ip1, now, exp);
+        let mut sib_cfg = cfg.clone();
+        sib_cfg.policy_path = pol_v3_path;
+        sib_cfg.init_state = false;
+        let _sib = LiveEgressVerifier::open(&sib_cfg, Metrics::new("server", "l3", false, None, 1))
+            .unwrap();
+        let mut hwm_drops = Vec::new();
+        assert!(
+            gate.dequeue_next_with_grant_and_drops(now, t0, &mut hwm_drops)
+                .is_none()
+        );
+        assert_eq!(hwm_drops.len(), 5);
+        assert!(
+            hwm_drops
+                .iter()
+                .all(|(_, o)| o.reason == "policy_superseded_by_hwm")
+        );
+        assert_eq!(gate.len(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
