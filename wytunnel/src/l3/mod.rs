@@ -1,15 +1,16 @@
-//! Experimental L3 IP-packet tunnel mode (PR 3 pilot).
+//! L3 IP-packet tunnel mode.
 //!
-//! Enforces strict pilot invariants before opening the dedicated L3 TUN interface:
-//! - Authenticated encryption (`cipher=chacha20poly1305`) is mandatory (`cipher=none` forbidden).
-//! - FEC and fallback transports must be disabled until every path is independently verified.
-//! - FakeTCP is disallowed in L3 pilot mode so L3 never shares the FakeTCP TUN interface.
+//! Enforces mandatory safety invariants before opening the dedicated L3 TUN interface:
+//! - Authenticated encryption (`cipher=chacha20poly1305`) and a PSK are mandatory (`cipher=none` forbidden).
+//! - FEC remains disabled until independently verified on the L3 path.
+//! - Multi-transport modes (FakeTCP, ESP, L2TPv3, and `--fallback-*`) are allowed.
 
 pub mod budget;
 pub mod confidence;
 pub mod policy;
 pub mod policy_gate;
 pub mod scheduler;
+pub mod shm_budget;
 pub mod tun;
 pub mod validate;
 
@@ -20,7 +21,7 @@ use crate::l3::policy_gate::{
 use crate::l3::validate::{
     DEFAULT_L3_MTU, Ipv4Cidr, Ipv6Cidr, L3CidrPolicy, L3CidrPolicy6, MAX_L3_MTU, MIN_L3_MTU,
 };
-use crate::transport::{CipherMode, TransportConfig, TransportKind};
+use crate::transport::{CipherMode, TransportConfig};
 use clap::{Arg, ArgAction, ArgMatches, value_parser};
 use log::warn;
 use std::io;
@@ -58,11 +59,12 @@ pub struct L3Config {
     pub live_policy: Option<LivePolicyConfig>,
     pub budget_observe: Option<BudgetObserveConfig>,
     pub rust_pacer: Option<RustPacerConfig>,
+    pub shared_budget_path: Option<PathBuf>,
     pub diag_events_path: Option<PathBuf>,
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 34] {
+pub fn args() -> [Arg; 35] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -256,6 +258,11 @@ pub fn args() -> [Arg; 34] {
             .default_value("0")
             .value_parser(value_parser!(u64))
             .help("Experimental active Rust dataplane TX pacer burst allowance in bytes (0 = burst_pkts * 1500)"),
+        Arg::new("l3_shared_budget")
+            .long("l3-shared-budget")
+            .required(false)
+            .value_name("PATH")
+            .help("Path to cross-process mmap shared egress budget pool file"),
         Arg::new("l3_diag_events")
             .long("l3-diag-events")
             .required(false)
@@ -557,6 +564,17 @@ impl L3Config {
         } else {
             None
         };
+        let shared_budget_path = matches
+            .get_one::<String>("l3_shared_budget")
+            .map(PathBuf::from);
+        if let Some(ref p) = shared_budget_path
+            && p.as_os_str().is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--l3-shared-budget requires a non-empty path",
+            ));
+        }
         let diag_events_path = matches
             .get_one::<String>("l3_diag_events")
             .map(PathBuf::from);
@@ -573,16 +591,17 @@ impl L3Config {
             live_policy,
             budget_observe,
             rust_pacer,
+            shared_budget_path,
             diag_events_path,
         }))
     }
 }
 
-/// Enforces mandatory PR 3 L3 safety guards:
+/// Enforces mandatory L3 safety guards:
 /// - `cipher=chacha20poly1305` required (`cipher=none` forbidden).
+/// - `psk` must be configured.
 /// - `fec` must be disabled.
-/// - `fallback_tx` and `fallback_rx` must be empty.
-/// - Only raw transports (`esp` / `l2tpv3`) are permitted; FakeTCP is rejected.
+/// - Multi-transport modes (FakeTCP, ESP, L2TPv3, non-raw transports, and `--fallback-*`) are allowed.
 pub fn validate_l3_transport_guards(
     transport_cfg: &TransportConfig,
     fec_enabled: bool,
@@ -596,21 +615,7 @@ pub fn validate_l3_transport_guards(
     if fec_enabled {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "L3 pilot mode requires FEC (--fec) to be disabled",
-        ));
-    }
-    if !transport_cfg.fallback_tx.is_empty() || !transport_cfg.fallback_rx.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "L3 pilot mode requires fallback transports (--fallback-*) to be disabled",
-        ));
-    }
-    if transport_cfg.tx_primary == TransportKind::Faketcp
-        || transport_cfg.rx_primary == TransportKind::Faketcp
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "L3 pilot mode supports raw encrypted transports (esp/l2tpv3) only; FakeTCP is disallowed",
+            "L3 mode requires FEC (--fec) to be disabled",
         ));
     }
     if transport_cfg.psk.is_none() {
@@ -625,6 +630,7 @@ pub fn validate_l3_transport_guards(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::TransportKind;
     use crate::transport::crypto::PskMaterial;
     use std::time::Duration;
 
@@ -647,25 +653,91 @@ mod tests {
     }
 
     #[test]
-    fn guards_accept_encrypted_raw_without_fec_or_fallback() {
+    fn guards_accept_encrypted_raw_faketcp_and_fallback_without_fec() {
         assert!(validate_l3_transport_guards(&valid_esp_cfg(), false).is_ok());
+
+        let mut with_fb = valid_esp_cfg();
+        with_fb.fallback_tx = vec![TransportKind::L2tpv3, TransportKind::Faketcp];
+        with_fb.fallback_rx = vec![TransportKind::Faketcp];
+        assert!(validate_l3_transport_guards(&with_fb, false).is_ok());
+
+        let mut faketcp = valid_esp_cfg();
+        faketcp.tx_primary = TransportKind::Faketcp;
+        faketcp.rx_primary = TransportKind::Faketcp;
+        assert!(validate_l3_transport_guards(&faketcp, false).is_ok());
     }
 
     #[test]
-    fn guards_reject_cipher_none_fec_fallback_and_faketcp() {
+    fn guards_reject_cipher_none_missing_psk_and_fec() {
         let mut no_cipher = valid_esp_cfg();
         no_cipher.cipher = CipherMode::None;
         assert!(validate_l3_transport_guards(&no_cipher, false).is_err());
 
+        let mut no_psk = valid_esp_cfg();
+        no_psk.psk = None;
+        assert!(validate_l3_transport_guards(&no_psk, false).is_err());
+
         assert!(validate_l3_transport_guards(&valid_esp_cfg(), true).is_err());
+    }
 
-        let mut with_fb = valid_esp_cfg();
-        with_fb.fallback_tx = vec![TransportKind::L2tpv3];
-        assert!(validate_l3_transport_guards(&with_fb, false).is_err());
+    #[test]
+    fn cli_shared_budget_path_parses_optional_and_rejects_empty() {
+        let make_cmd = || clap::Command::new("test").args(args());
+        let esp = valid_esp_cfg();
+        let m_none = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+            ])
+            .unwrap();
+        let cfg_none = L3Config::from_matches(&m_none, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg_none.shared_budget_path, None);
 
-        let mut faketcp = valid_esp_cfg();
-        faketcp.tx_primary = TransportKind::Faketcp;
-        assert!(validate_l3_transport_guards(&faketcp, false).is_err());
+        let m_set = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-shared-budget",
+                "/run/wytunnel/egress.shm",
+            ])
+            .unwrap();
+        let cfg_set = L3Config::from_matches(&m_set, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cfg_set.shared_budget_path,
+            Some(PathBuf::from("/run/wytunnel/egress.shm"))
+        );
+
+        let m_empty = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-shared-budget",
+                "",
+            ])
+            .unwrap();
+        assert!(L3Config::from_matches(&m_empty, &esp, false).is_err());
     }
 
     #[test]

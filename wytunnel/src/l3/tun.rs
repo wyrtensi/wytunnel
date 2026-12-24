@@ -3,15 +3,16 @@
 //! Intentionally separate from `wytunnel_faketcp::tun::Tun` so L3 pilot traffic never shares
 //! or conflates interface state with FakeTCP's synthetic TCP TUN device.
 
-use crate::l3::RustPacerConfig;
-use crate::l3::confidence::{monotonic_now_ns, parse_diag_probe_tag};
+use crate::l3::confidence::{DiagEventLogger, monotonic_now_ns, parse_diag_probe_tag};
 use crate::l3::policy::QueuedPacketGrant;
 use crate::l3::policy_gate::{
     LiveEgressVerifier, LivePolicyConfig, LivePolicyTxGate, PacketRouteContext, PolicyAuditStream,
     PolicyDecisionOutcome, now_epoch_sec,
 };
 use crate::l3::scheduler::{DualTokenPacer, PacerError};
+use crate::l3::shm_budget::ShmBudgetPool;
 use crate::l3::validate::{L3CidrPolicy, L3CidrPolicy6, L3DropReason, validate_ip_packet};
+use crate::l3::{L3Config, RustPacerConfig};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
@@ -189,6 +190,87 @@ struct PendingPacedPacket {
     delayed: bool,
 }
 
+/// Computes a deterministic, non-zero, direction-symmetric 5-tuple `session_id` (`1..=u32::MAX`)
+/// for an inner IPv4 or IPv6 L3 packet.
+///
+/// Kept isolated so the integrator can swap this call directly to `wytunnel_proto::inner_l3_flow_hash`.
+fn l3_flow_session_id(pkt: &[u8]) -> u32 {
+    if pkt.is_empty() {
+        return 1;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    let feed = |h: &mut u32, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u32::from(b);
+            *h = h.wrapping_mul(0x0100_0193);
+        }
+    };
+    match pkt[0] >> 4 {
+        4 => {
+            if pkt.len() < 20 {
+                return 1;
+            }
+            let ihl = usize::from(pkt[0] & 0x0f) * 4;
+            if ihl < 20 || ihl > pkt.len() {
+                return 1;
+            }
+            let proto = pkt[9];
+            let src = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
+            let dst = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+            let (sport, dport) = if matches!(proto, 6 | 17) && ihl + 4 <= pkt.len() {
+                (
+                    u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
+                    u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
+                )
+            } else {
+                (0u16, 0u16)
+            };
+            let ((lo_ip, lo_port), (hi_ip, hi_port)) = if (src, sport) <= (dst, dport) {
+                ((src, sport), (dst, dport))
+            } else {
+                ((dst, dport), (src, sport))
+            };
+            feed(&mut hash, &[4, proto]);
+            feed(&mut hash, &lo_ip.to_be_bytes());
+            feed(&mut hash, &lo_port.to_be_bytes());
+            feed(&mut hash, &hi_ip.to_be_bytes());
+            feed(&mut hash, &hi_port.to_be_bytes());
+        }
+        6 => {
+            if pkt.len() < 40 {
+                return 1;
+            }
+            let proto = pkt[6];
+            let mut src_b = [0u8; 16];
+            let mut dst_b = [0u8; 16];
+            src_b.copy_from_slice(&pkt[8..24]);
+            dst_b.copy_from_slice(&pkt[24..40]);
+            let src = u128::from_be_bytes(src_b);
+            let dst = u128::from_be_bytes(dst_b);
+            let (sport, dport) = if matches!(proto, 6 | 17) && pkt.len() >= 44 {
+                (
+                    u16::from_be_bytes([pkt[40], pkt[41]]),
+                    u16::from_be_bytes([pkt[42], pkt[43]]),
+                )
+            } else {
+                (0u16, 0u16)
+            };
+            let ((lo_ip, lo_port), (hi_ip, hi_port)) = if (src, sport) <= (dst, dport) {
+                ((src, sport), (dst, dport))
+            } else {
+                ((dst, dport), (src, sport))
+            };
+            feed(&mut hash, &[6, proto]);
+            feed(&mut hash, &lo_ip.to_be_bytes());
+            feed(&mut hash, &lo_port.to_be_bytes());
+            feed(&mut hash, &hi_ip.to_be_bytes());
+            feed(&mut hash, &hi_port.to_be_bytes());
+        }
+        _ => return 1,
+    }
+    if hash == 0 { 1 } else { hash }
+}
+
 /// Dedicated L3 TUN [`PacketIo`] adapter.
 pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     name: String,
@@ -205,8 +287,10 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     audit_path_id: u16,
     audit_decisions: Option<PolicyAuditStream>,
     audit_writes: Option<PolicyAuditStream>,
+    diag_events: Option<Arc<DiagEventLogger>>,
     rust_pacer: Option<DualTokenPacer>,
-    /// Holds a dequeued packet across `tokio::select!` cancellations while `rust_pacer` sleeps,
+    shared_budget: Option<Arc<ShmBudgetPool>>,
+    /// Holds a dequeued packet across `tokio::select!` cancellations while pacing waits,
     /// along with its verified policy grant + real packet context + enqueue timestamp so
     /// pre-release re-authorization runs immediately before final debit and dispatch.
     pending_paced: Option<PendingPacedPacket>,
@@ -381,16 +465,86 @@ impl L3TunIo<TunFdSource> {
             audit_path_id,
             audit_decisions,
             audit_writes,
+            diag_events: None,
             rust_pacer,
+            shared_budget: None,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         })
+    }
+
+    /// Opens an [`L3TunIo`] directly from a validated [`L3Config`], wiring optional
+    /// `shared_budget_path` (`ShmBudgetPool`) and opt-in `diag_events` logger.
+    pub fn open_from_config(
+        cfg: &L3Config,
+        role: L3Role,
+        diag_events: Option<Arc<DiagEventLogger>>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
+        let mut tun = Self::open_dual_stack(
+            &cfg.tun_name,
+            cfg.local_ip,
+            cfg.peer_ip,
+            cfg.local_ip6,
+            cfg.peer_ip6,
+            cfg.mtu,
+            role,
+            cfg.cidr_policy.clone(),
+            cfg.cidr_policy6.clone(),
+            cfg.live_policy.as_ref(),
+            cfg.rust_pacer,
+            metrics,
+        )?;
+        tun.diag_events = diag_events;
+        if let Some(ref shm_path) = cfg.shared_budget_path {
+            let (pps, burst_pkts, bps, burst_bytes) = match cfg.rust_pacer {
+                Some(p) => (p.rate_pps, p.burst_pkts, p.rate_bps, p.burst_bytes),
+                None => (0, 8, 0, 0),
+            };
+            let pool = Arc::new(ShmBudgetPool::open_or_create(
+                shm_path,
+                pps,
+                burst_pkts,
+                bps,
+                burst_bytes,
+            )?);
+            pool.heartbeat(u64::from(std::process::id()), monotonic_now_ns());
+            tun.shared_budget = Some(pool);
+        }
+        Ok(tun)
     }
 }
 
 impl<S: L3RawSource> L3TunIo<S> {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Attaches an optional cross-process shared egress budget pool to this L3 TUN adapter.
+    pub fn with_shared_budget(mut self, pool: Option<Arc<ShmBudgetPool>>) -> Self {
+        if let Some(ref p) = pool {
+            p.heartbeat(u64::from(std::process::id()), monotonic_now_ns());
+        }
+        self.shared_budget = pool;
+        self
+    }
+
+    /// Attaches an optional `DiagEventLogger` for opt-in `W40T`/`W41P` probe stage tracing.
+    pub fn with_diag_events(mut self, diag_events: Option<Arc<DiagEventLogger>>) -> Self {
+        self.diag_events = diag_events;
+        self
+    }
+
+    #[inline]
+    fn has_active_pacing(&self) -> bool {
+        self.rust_pacer.is_some() || self.shared_budget.is_some()
+    }
+
+    #[inline]
+    fn record_diag_stage(&self, pkt: &[u8], stage: &str) {
+        if let Some(ref diag) = self.diag_events {
+            diag.record_if_tagged(pkt, stage, 0);
+        }
     }
 
     fn record_drop(&self, reason: L3DropReason) {
@@ -459,9 +613,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
-            if self.pending_paced.is_some()
-                && let Some(ref mut pacer) = self.rust_pacer
-            {
+            if self.pending_paced.is_some() && self.has_active_pacing() {
                 let pkt_len = self
                     .pending_paced
                     .as_ref()
@@ -472,27 +624,58 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 let mut unreachable = false;
                 loop {
                     let now_inst = Instant::now();
-                    match pacer.peek_wait(pkt_len, now_inst) {
-                        Ok(Some(wait)) => {
-                            if let Some(ref mut pending) = self.pending_paced {
-                                pending.delayed = true;
+                    let local_wait = if let Some(ref mut pacer) = self.rust_pacer {
+                        match pacer.peek_wait(pkt_len, now_inst) {
+                            Ok(w) => w,
+                            Err(PacerError::UnreachableByteBurst {
+                                pkt_bytes,
+                                burst_bytes,
+                            }) => {
+                                warn!(
+                                    "L3 TUN '{}' dropped packet ({pkt_bytes}B) exceeding pacer byte burst ({burst_bytes}B)",
+                                    self.name
+                                );
+                                self.metrics.inc_l3_oversized_drops();
+                                self.pending_paced = None;
+                                unreachable = true;
+                                break;
                             }
-                            tokio::time::sleep(wait).await;
                         }
-                        Ok(None) => break,
-                        Err(PacerError::UnreachableByteBurst {
-                            pkt_bytes,
-                            burst_bytes,
-                        }) => {
-                            warn!(
-                                "L3 TUN '{}' dropped packet ({pkt_bytes}B) exceeding pacer byte burst ({burst_bytes}B)",
-                                self.name
-                            );
-                            self.metrics.inc_l3_oversized_drops();
-                            self.pending_paced = None;
-                            unreachable = true;
-                            break;
+                    } else {
+                        None
+                    };
+                    let shm_wait = if let Some(ref pool) = self.shared_budget {
+                        match pool.peek_wait(pkt_len as u64, monotonic_now_ns()) {
+                            Ok(w) => w,
+                            Err(PacerError::UnreachableByteBurst {
+                                pkt_bytes,
+                                burst_bytes,
+                            }) => {
+                                warn!(
+                                    "L3 TUN '{}' dropped packet ({pkt_bytes}B) exceeding shared budget byte burst ({burst_bytes}B)",
+                                    self.name
+                                );
+                                self.metrics.inc_l3_oversized_drops();
+                                self.pending_paced = None;
+                                unreachable = true;
+                                break;
+                            }
                         }
+                    } else {
+                        None
+                    };
+                    let wait = match (local_wait, shm_wait) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                    if let Some(w) = wait {
+                        if let Some(ref mut pending) = self.pending_paced {
+                            pending.delayed = true;
+                        }
+                        tokio::time::sleep(w).await;
+                    } else {
+                        break;
                     }
                 }
                 if unreachable {
@@ -524,24 +707,45 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                         }
                     }
                 }
+                // Consume from cross-process shared budget pool atomically BEFORE debiting the
+                // local pacer; if a sibling worker took the token concurrently, keep the packet
+                // in `pending_paced` and loop back to wait cleanly without double-debiting.
+                if let Some(ref pool) = self.shared_budget {
+                    let now_ns = monotonic_now_ns();
+                    if !pool.try_consume(pkt_len as u64, now_ns) {
+                        if let Some(ref mut pending) = self.pending_paced {
+                            pending.delayed = true;
+                        }
+                        match pool.peek_wait(pkt_len as u64, now_ns) {
+                            Ok(Some(wait)) => tokio::time::sleep(wait).await,
+                            Ok(None) => tokio::task::yield_now().await,
+                            Err(PacerError::UnreachableByteBurst { .. }) => {
+                                self.metrics.inc_l3_oversized_drops();
+                                self.pending_paced = None;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let pending = self
                     .pending_paced
                     .take()
                     .expect("pending_paced present after re-authorization");
-                let now_inst = Instant::now();
-                if let Err(err) = pacer.debit_now(pending.pkt.payload.len(), now_inst) {
-                    warn!(
-                        "L3 TUN '{}' dropped pending packet on pacer debit failure: {:?}",
-                        self.name, err
-                    );
-                    self.metrics.inc_l3_oversized_drops();
-                    continue;
+                if let Some(ref mut pacer) = self.rust_pacer {
+                    let now_inst = Instant::now();
+                    if let Err(err) = pacer.debit_now(pending.pkt.payload.len(), now_inst) {
+                        warn!(
+                            "L3 TUN '{}' dropped pending packet on pacer debit failure: {:?}",
+                            self.name, err
+                        );
+                        self.metrics.inc_l3_oversized_drops();
+                        continue;
+                    }
                 }
                 if let Some(outcome) = pending_outcome {
                     self.audit_client_decision(&pending.pkt.payload, "client_allow", outcome);
                 }
-                self.metrics
-                    .log_diag_stage(&pending.pkt.payload, "pacer_out", 0);
+                self.record_diag_stage(&pending.pkt.payload, "pacer_out");
                 self.metrics
                     .record_rust_pacer_dispatch(pending.pkt.payload.len(), pending.delayed);
                 return Ok(Some(pending.pkt));
@@ -556,8 +760,8 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     self.audit_client_decision(&dpkt.payload, "deny", outcome);
                 }
                 if let Some((pkt, grant, ctx, enqueued_at, outcome)) = next_ready {
-                    if self.rust_pacer.is_some() {
-                        self.metrics.log_diag_stage(&pkt.payload, "pacer_in", 0);
+                    if self.has_active_pacing() {
+                        self.record_diag_stage(&pkt.payload, "pacer_in");
                         self.pending_paced = Some(PendingPacedPacket {
                             pkt,
                             grant: Some((grant, ctx, enqueued_at)),
@@ -582,11 +786,12 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             ) {
                 Ok(info) => {
                     self.metrics.record_l3_tx_ipv4_proto(info.proto);
+                    let raw_pkt = &self.buf[..info.total_len];
                     let pkt = OutboundPacket {
-                        session_id: info.session_id,
-                        payload: self.buf[..info.total_len].to_vec(),
+                        session_id: l3_flow_session_id(raw_pkt),
+                        payload: raw_pkt.to_vec(),
                     };
-                    self.metrics.log_diag_stage(&pkt.payload, "tun_read", 0);
+                    self.record_diag_stage(&pkt.payload, "tun_read");
                     let now_sec = (self.epoch_clock)();
                     let (ready_pkt, ready_grant, ready_outcome) =
                         if let Some(ref mut gate) = self.tx_gate {
@@ -624,9 +829,8 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                         } else {
                             (pkt, None, None)
                         };
-                    if self.rust_pacer.is_some() {
-                        self.metrics
-                            .log_diag_stage(&ready_pkt.payload, "pacer_in", 0);
+                    if self.has_active_pacing() {
+                        self.record_diag_stage(&ready_pkt.payload, "pacer_in");
                         self.pending_paced = Some(PendingPacedPacket {
                             pkt: ready_pkt,
                             grant: ready_grant,
@@ -785,7 +989,13 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     }
 
     fn on_reap_tick(&mut self, now_sec: u64) {
+        if let Some(ref diag) = self.diag_events {
+            diag.flush();
+        }
         self.metrics.flush_diag();
+        if let Some(ref pool) = self.shared_budget {
+            pool.heartbeat(u64::from(std::process::id()), monotonic_now_ns());
+        }
         if let Some(ref stream) = self.audit_decisions {
             stream.flush();
         }
@@ -817,6 +1027,9 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     }
 
     fn shutdown(&mut self) {
+        if let Some(ref diag) = self.diag_events {
+            diag.flush();
+        }
         self.metrics.flush_diag();
         if let Some(ref s) = self.audit_decisions {
             s.close();
@@ -1010,7 +1223,9 @@ mod tests {
             audit_path_id: 0,
             audit_decisions: None,
             audit_writes: None,
+            diag_events: None,
             rust_pacer: Some(pacer),
+            shared_budget: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
         };
@@ -1192,6 +1407,7 @@ mod tests {
             client_ip6: None,
             dst_ip6: None,
             proto: 17,
+            sport: Some(12345),
             dport: Some(443),
             is_ipv6: false,
         };
@@ -1453,7 +1669,9 @@ mod tests {
             audit_path_id: 0,
             audit_decisions: Some(dec_stream),
             audit_writes: Some(wr_stream),
+            diag_events: None,
             rust_pacer: None,
+            shared_budget: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(Ordering::Relaxed)),
         };
@@ -1591,7 +1809,9 @@ mod tests {
             audit_path_id: 0,
             audit_decisions: Some(dec_stream),
             audit_writes: Some(wr_stream),
+            diag_events: None,
             rust_pacer: None,
+            shared_budget: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || {
                 let k = ci.fetch_add(1, Ordering::Relaxed);
@@ -1635,6 +1855,115 @@ mod tests {
         ov_stream.flush();
         assert_eq!(ov_stream.stats(), (2, 1, 0));
         ov_stream.close();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l3_flow_session_id_is_deterministic_symmetric_and_nonzero_v4_and_v6() {
+        let s4 = Ipv4Addr::new(10, 240, 0, 2);
+        let d4 = Ipv4Addr::new(198, 51, 100, 10);
+        let fwd4 = make_ipv4_udp_pkt(s4, d4, 1, 64);
+        let mut rev4 = make_ipv4_udp_pkt(d4, s4, 1, 64);
+        rev4[20..22].copy_from_slice(&49999u16.to_be_bytes());
+        rev4[22..24].copy_from_slice(&12345u16.to_be_bytes());
+
+        let id_fwd4 = l3_flow_session_id(&fwd4);
+        let id_rev4 = l3_flow_session_id(&rev4);
+        assert_ne!(id_fwd4, 0);
+        assert_eq!(id_fwd4, id_rev4);
+
+        let mut other4 = fwd4.clone();
+        other4[20..22].copy_from_slice(&54321u16.to_be_bytes());
+        assert_ne!(l3_flow_session_id(&other4), id_fwd4);
+
+        // IPv6 UDP flow + reverse direction symmetry
+        let s6: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
+        let d6: Ipv6Addr = "2001:db8:20::2".parse().unwrap();
+        let mut fwd6 = vec![0u8; 64];
+        fwd6[0] = 0x60;
+        fwd6[4..6].copy_from_slice(&24u16.to_be_bytes());
+        fwd6[6] = 17;
+        fwd6[8..24].copy_from_slice(&s6.octets());
+        fwd6[24..40].copy_from_slice(&d6.octets());
+        fwd6[40..42].copy_from_slice(&40001u16.to_be_bytes());
+        fwd6[42..44].copy_from_slice(&443u16.to_be_bytes());
+
+        let mut rev6 = vec![0u8; 64];
+        rev6[0] = 0x60;
+        rev6[4..6].copy_from_slice(&24u16.to_be_bytes());
+        rev6[6] = 17;
+        rev6[8..24].copy_from_slice(&d6.octets());
+        rev6[24..40].copy_from_slice(&s6.octets());
+        rev6[40..42].copy_from_slice(&443u16.to_be_bytes());
+        rev6[42..44].copy_from_slice(&40001u16.to_be_bytes());
+
+        let id_fwd6 = l3_flow_session_id(&fwd6);
+        let id_rev6 = l3_flow_session_id(&rev6);
+        assert_ne!(id_fwd6, 0);
+        assert_eq!(id_fwd6, id_rev6);
+
+        // Malformed / empty input returns safe non-zero fallback 1
+        assert_eq!(l3_flow_session_id(&[]), 1);
+        assert_eq!(l3_flow_session_id(&[0x45, 0x00]), 1);
+    }
+
+    #[tokio::test]
+    async fn l3_tun_io_shared_budget_pool_paces_outbound_without_deadlock() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_v05_tun_shm_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shm_path = dir.join("shared.shm");
+
+        // 50 pps, burst 1 -> 20ms spacing between consecutive packets via ShmBudgetPool.
+        let pool = Arc::new(ShmBudgetPool::open_or_create(&shm_path, 50, 1, 0, 0).unwrap());
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut tun = L3TunIo {
+            name: "wl_shm_test".to_string(),
+            source: ChannelSource { rx },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: None,
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: None,
+            shared_budget: Some(pool.clone()),
+            pending_paced: None,
+            epoch_clock: Arc::new(now_epoch_sec),
+        };
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+        tx.send(make_ipv4_udp_pkt(alice, dst, 1, 200))
+            .await
+            .unwrap();
+        tx.send(make_ipv4_udp_pkt(alice, dst, 2, 200))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let t0 = Instant::now();
+        let p1 = tun.recv_outbound().await.unwrap().expect("pkt 1");
+        let p2 = tun.recv_outbound().await.unwrap().expect("pkt 2");
+        let elapsed = t0.elapsed();
+        assert_ne!(p1.session_id, 0);
+        assert_eq!(p1.session_id, p2.session_id);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(15),
+            "expected >=15ms pacing via shared budget pool, got {elapsed:?}"
+        );
+        assert!(tun.recv_outbound().await.unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
