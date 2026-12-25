@@ -32,6 +32,10 @@ path = "src/bin/observer.rs"
 name = "wytunnel_manager"
 path = "src/bin/manager.rs"
 
+[[bin]]
+name = "wytunnel_edge"
+path = "src/bin/edge.rs"
+
 [features]
 default = ["simd-accel"]
 simd-accel = ["reed-solomon-erasure/simd-accel"]

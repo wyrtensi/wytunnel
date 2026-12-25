@@ -481,6 +481,17 @@ fn parse_policy_bundle_json(body: &str) -> Result<PolicyBundleRequest, &'static 
     })
 }
 
+fn parse_non_empty_bundle_key(raw: &str, source: &str) -> io::Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{source} must not be empty"),
+        ));
+    }
+    Ok(trimmed.as_bytes().to_vec())
+}
+
 /// Configuration for Stage 50B atomic monotonic HWM policy bundle delivery.
 #[derive(Clone, Debug)]
 struct PolicyBundleConfig {
@@ -2059,10 +2070,14 @@ async fn main() -> io::Result<()> {
                 }
                 "policy_file" => bundle_cfg.policy_file = Some(PathBuf::from(v)),
                 "policy_hwm_file" => bundle_cfg.hwm_file = Some(PathBuf::from(v)),
-                "policy_bundle_key" => bundle_cfg.bundle_key = Some(v.into_bytes()),
+                "policy_bundle_key" => {
+                    bundle_cfg.bundle_key =
+                        Some(parse_non_empty_bundle_key(&v, "policy_bundle_key")?);
+                }
                 "policy_bundle_key_file" => {
                     let raw = std::fs::read_to_string(&v)?;
-                    bundle_cfg.bundle_key = Some(raw.trim().as_bytes().to_vec());
+                    bundle_cfg.bundle_key =
+                        Some(parse_non_empty_bundle_key(&raw, "policy_bundle_key_file")?);
                 }
                 "apply_nft_cmd" => bundle_cfg.apply_nft_cmd = Some(v),
                 "policy_bundle_max_bytes" => {
@@ -2113,11 +2128,14 @@ async fn main() -> io::Result<()> {
         bundle_cfg.hwm_file = Some(PathBuf::from(v));
     }
     if let Some(v) = matches.get_one::<String>("policy_bundle_key") {
-        bundle_cfg.bundle_key = Some(v.as_bytes().to_vec());
+        bundle_cfg.bundle_key = Some(parse_non_empty_bundle_key(v, "--policy-bundle-key")?);
     }
     if let Some(v) = matches.get_one::<String>("policy_bundle_key_file") {
         let raw = std::fs::read_to_string(v)?;
-        bundle_cfg.bundle_key = Some(raw.trim().as_bytes().to_vec());
+        bundle_cfg.bundle_key = Some(parse_non_empty_bundle_key(
+            &raw,
+            "--policy-bundle-key-file",
+        )?);
     }
     if let Some(v) = matches.get_one::<String>("apply_nft_cmd") {
         bundle_cfg.apply_nft_cmd = Some(v.clone());
@@ -2754,5 +2772,15 @@ mod tests {
 
         srv.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_empty_policy_bundle_key() {
+        assert!(parse_non_empty_bundle_key("", "--policy-bundle-key").is_err());
+        assert!(parse_non_empty_bundle_key("   \n\t ", "--policy-bundle-key-file").is_err());
+        assert_eq!(
+            parse_non_empty_bundle_key("  secret-key \n", "--policy-bundle-key-file").unwrap(),
+            b"secret-key"
+        );
     }
 }
