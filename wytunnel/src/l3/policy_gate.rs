@@ -1112,15 +1112,13 @@ impl<T> LivePolicyTxGate<T> {
 
         if !self.user_flows.contains_key(user_key)
             && self.user_flows.len() >= MAX_TRACKED_FLOW_USERS
-        {
-            if let Some(oldest_user) = self
+            && let Some(oldest_user) = self
                 .user_flows
                 .iter()
                 .min_by_key(|(_, tbl)| tbl.last_seen_seq)
                 .map(|(k, _)| k.clone())
-            {
-                self.user_flows.remove(&oldest_user);
-            }
+        {
+            self.user_flows.remove(&oldest_user);
         }
 
         let table = self.user_flows.entry(user_key.to_string()).or_default();

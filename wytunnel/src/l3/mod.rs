@@ -61,10 +61,37 @@ pub struct L3Config {
     pub rust_pacer: Option<RustPacerConfig>,
     pub shared_budget_path: Option<PathBuf>,
     pub diag_events_path: Option<PathBuf>,
+    pub ingress_budget_pps: Option<u32>,
+}
+
+/// Computes a risk-bounded [`wytunnel_proto::InboundGrant`] for an advertised ingress PPS budget.
+///
+/// Uses 80% of `budget_pps` as `min_safe_pps` and a bounded 68-packet queue headroom target,
+/// falling back to a 20 ms feedback RTT estimate until the coordinator measures live RTT.
+pub fn compute_l3_ingress_grant(
+    budget_pps: u32,
+    measured_rtt_ms: u32,
+    active_senders: u16,
+) -> wytunnel_proto::InboundGrant {
+    let max_pps = budget_pps.max(10);
+    let min_safe_pps = ((u64::from(max_pps) * 4) / 5) as u32;
+    let headroom_pkts = 68u32.min(max_pps);
+    let feedback_rtt_ms = if measured_rtt_ms == 0 {
+        20
+    } else {
+        measured_rtt_ms
+    };
+    wytunnel_proto::compute_risk_bounded_grant(
+        max_pps,
+        min_safe_pps,
+        headroom_pkts,
+        feedback_rtt_ms,
+        active_senders.max(1),
+    )
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 35] {
+pub fn args() -> [Arg; 36] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -268,6 +295,13 @@ pub fn args() -> [Arg; 35] {
             .required(false)
             .value_name("PATH")
             .help("Opt-in bounded CSV stage logger for synthetic W40T test probes only (off by default)"),
+        Arg::new("l3_ingress_budget_pps")
+            .long("l3-ingress-budget-pps")
+            .required(false)
+            .value_name("PPS")
+            .default_value("0")
+            .value_parser(value_parser!(u32))
+            .help("Optional ingress PPS budget advertised to peers via TransportPong InboundGrant (0 = disabled; also reads WYTUNNEL_INGRESS_BUDGET_PPS)"),
     ]
 }
 
@@ -578,6 +612,30 @@ impl L3Config {
         let diag_events_path = matches
             .get_one::<String>("l3_diag_events")
             .map(PathBuf::from);
+        let cli_ingress_pps = *matches
+            .get_one::<u32>("l3_ingress_budget_pps")
+            .unwrap_or(&0);
+        let ingress_budget_pps = if cli_ingress_pps > 0 {
+            Some(cli_ingress_pps)
+        } else {
+            match std::env::var("WYTUNNEL_INGRESS_BUDGET_PPS") {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        let parsed = trimmed.parse::<u32>().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid WYTUNNEL_INGRESS_BUDGET_PPS value",
+                            )
+                        })?;
+                        (parsed > 0).then_some(parsed)
+                    }
+                }
+                Err(_) => None,
+            }
+        };
 
         Ok(Some(Self {
             tun_name: tun_name.clone(),
@@ -593,6 +651,7 @@ impl L3Config {
             rust_pacer,
             shared_budget_path,
             diag_events_path,
+            ingress_budget_pps,
         }))
     }
 }
@@ -907,5 +966,57 @@ mod tests {
             ])
             .unwrap();
         assert!(L3Config::from_matches(&m_ov2, &esp, false).is_err());
+    }
+
+    #[test]
+    fn cli_ingress_budget_pps_default_and_grant_computation() {
+        let make_cmd = || clap::Command::new("test").args(args());
+        let esp = valid_esp_cfg();
+
+        let m_default = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+            ])
+            .unwrap();
+        let c_default = L3Config::from_matches(&m_default, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_default.ingress_budget_pps, None);
+
+        let m_set = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-ingress-budget-pps",
+                "2000",
+            ])
+            .unwrap();
+        let c_set = L3Config::from_matches(&m_set, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_set.ingress_budget_pps, Some(2000));
+
+        let grant = compute_l3_ingress_grant(2000, 0, 1);
+        assert_eq!(grant.rate_pps, 2000);
+        assert_eq!(
+            wytunnel_proto::InboundGrant::from_be_bytes(grant.to_be_bytes()),
+            grant
+        );
+
+        let grant_hi_rtt = compute_l3_ingress_grant(5000, 200, 1);
+        assert!(grant_hi_rtt.rate_pps < 5000 && grant_hi_rtt.rate_pps >= 4000);
     }
 }

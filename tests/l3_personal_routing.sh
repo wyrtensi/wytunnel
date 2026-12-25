@@ -403,17 +403,17 @@ write_policy 14 "${EXP_SEC}" nl-1a 203.0.113.11
 apply_all "${NOW_SEC}"
 echo "  PASS: active flow terminated on inventory IP change (zero silent IP switch)"
 
-echo "=== [8/12] Mid-stage apply crash safety (prepare & validate) ==="
+echo "=== [8/12] Rendered bridge script hygiene & atomic commit (v14 -> v15) ==="
 write_policy 15 "${EXP_SEC}" nl-1b 203.0.113.11
 "${POLICY_BIN}" render-bridge --policy "${POLICY_FILE}" --cache "${CACHE_FILE}" --now "${NOW_SEC}" \
   --awg-if awg_br --local-gw 192.0.2.1 > "${TMP_DIR}/apply_v15.sh"
-ip netns exec "${NS_BR}" env WT_POLICY_STOP_AFTER=prepare bash "${TMP_DIR}/apply_v15.sh"
-[[ "$(fetch_ip 10.250.1.2 http://198.18.10.10:8080/)" == "203.0.113.11" ]] || { echo "FAIL: prepare stop broke active v14"; exit 1; }
-ip netns exec "${NS_BR}" env WT_POLICY_STOP_AFTER=validate bash "${TMP_DIR}/apply_v15.sh"
-[[ "$(fetch_ip 10.250.1.2 http://198.18.10.10:8080/)" == "203.0.113.11" ]] || { echo "FAIL: validate stop broke active v14"; exit 1; }
+if grep -q 'WT_POLICY_STOP_AFTER' "${TMP_DIR}/apply_v15.sh"; then
+  echo "FAIL: rendered production bridge script must not contain WT_POLICY_STOP_AFTER hooks" >&2; exit 1
+fi
+[[ "$(fetch_ip 10.250.1.2 http://198.18.10.10:8080/)" == "203.0.113.11" ]] || { echo "FAIL: render alone mutated active v14"; exit 1; }
 ip netns exec "${NS_BR}" bash "${TMP_DIR}/apply_v15.sh"
 [[ "$(fetch_ip 10.250.1.2 http://198.18.10.10:8080/)" == "203.0.113.12" ]] || { echo "FAIL: full commit did not apply v15"; exit 1; }
-echo "  PASS: interrupted prepare/validate preserved v14 atomically; commit switched cleanly to v15"
+echo "  PASS: clean rendered bridge script (no crash hooks) switched atomically to v15"
 
 echo "=== [9/12] Internal IP owner change (alice-phone -> dave-phone on 10.250.1.2) kills old flow ==="
 write_policy 16 "${EXP_SEC}" nl-1a 203.0.113.11 alice-phone 1

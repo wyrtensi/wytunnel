@@ -315,11 +315,14 @@ async fn main() -> io::Result<()> {
             1
         };
         let metrics = Metrics::new("server", "l3", false, None, target_streams);
-        if let Some(ref diag_path) = l3_cfg.diag_events_path {
-            metrics.set_diag_logger(Arc::new(wytunnel::l3::confidence::DiagEventLogger::open(
-                diag_path,
-            )?));
-        }
+        let diag_events = match l3_cfg.diag_events_path {
+            Some(ref diag_path) => {
+                let logger = Arc::new(wytunnel::l3::confidence::DiagEventLogger::open(diag_path)?);
+                metrics.set_diag_logger(logger.clone());
+                Some(logger)
+            }
+            None => None,
+        };
         if let Some(obs_cfg) = l3_cfg.budget_observe {
             metrics.set_budget_observer(Arc::new(wytunnel::l3::budget::BudgetObserver::new(
                 obs_cfg.dir_count,
@@ -332,20 +335,8 @@ async fn main() -> io::Result<()> {
             Some(listen) => Some(metrics::start_server(listen, metrics.clone()).await?),
             None => None,
         };
-        let l3_io = L3TunIo::open_dual_stack(
-            &l3_cfg.tun_name,
-            l3_cfg.local_ip,
-            l3_cfg.peer_ip,
-            l3_cfg.local_ip6,
-            l3_cfg.peer_ip6,
-            l3_cfg.mtu,
-            L3Role::Server,
-            l3_cfg.cidr_policy,
-            l3_cfg.cidr_policy6,
-            l3_cfg.live_policy.as_ref(),
-            l3_cfg.rust_pacer,
-            metrics.clone(),
-        )?;
+        let l3_io =
+            L3TunIo::open_from_config(&l3_cfg, L3Role::Server, diag_events, metrics.clone())?;
         let coord_cfg = CoordinatorConfig {
             tx_candidates: transport_cfg.tx_candidates(),
             rx_candidates: transport_cfg.rx_candidates(),

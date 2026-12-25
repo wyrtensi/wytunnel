@@ -130,10 +130,11 @@ impl UdpObfsTransport {
         sock.set_cloexec(true)?;
         sock.set_nonblocking(true)?;
 
-        if is_ipv6_socket && cfg.dual_stack {
-            if let Err(e) = sock.set_only_v6(false) {
-                debug!("Best-effort IPV6_V6ONLY=false on UDP obfs socket failed: {e}");
-            }
+        if is_ipv6_socket
+            && cfg.dual_stack
+            && let Err(e) = sock.set_only_v6(false)
+        {
+            debug!("Best-effort IPV6_V6ONLY=false on UDP obfs socket failed: {e}");
         }
 
         // Best-effort socket buffer tuning; never fail on unprivileged containers or tight sysctls.
@@ -146,10 +147,10 @@ impl UdpObfsTransport {
 
         // Best-effort SO_MARK on Linux; never fail when lacking CAP_NET_ADMIN / CAP_NET_RAW.
         #[cfg(target_os = "linux")]
-        if let Some(mark) = cfg.fwmark {
-            if let Err(e) = sock.set_mark(mark) {
-                warn!("Best-effort SO_MARK={mark} on UDP obfs socket ignored: {e}");
-            }
+        if let Some(mark) = cfg.fwmark
+            && let Err(e) = sock.set_mark(mark)
+        {
+            warn!("Best-effort SO_MARK={mark} on UDP obfs socket ignored: {e}");
         }
 
         sock.bind(&SockAddr::from(cfg.bind_addr))?;
@@ -158,11 +159,11 @@ impl UdpObfsTransport {
         let initial_peer = cfg
             .initial_peer
             .map(|p| normalize_addr_for_socket(p, is_ipv6_socket));
-        if !cfg.allow_peer_roaming {
-            if let Some(peer) = initial_peer {
-                sock.connect(&SockAddr::from(peer))?;
-                connected = true;
-            }
+        if !cfg.allow_peer_roaming
+            && let Some(peer) = initial_peer
+        {
+            sock.connect(&SockAddr::from(peer))?;
+            connected = true;
         }
 
         let std_sock: std::net::UdpSocket = sock.into();

@@ -827,13 +827,15 @@ impl TxEngine {
     }
 }
 
+type RawRxPacket = (TransportKind, Vec<u8>, Option<SocketAddr>);
+
 fn spawn_raw_rx_tasks(
     cfg: &CoordinatorConfig,
     raw_cfg: &RawSocketConfig,
     udp_transport: Option<Arc<UdpObfsTransport>>,
     metrics: &Arc<Metrics>,
     shutdown: &CancellationToken,
-) -> io::Result<mpsc::Receiver<(TransportKind, Vec<u8>, Option<SocketAddr>)>> {
+) -> io::Result<mpsc::Receiver<RawRxPacket>> {
     let (rx_tx, rx_rx) = mpsc::channel(RAW_RX_CHANNEL_CAP);
     for &kind in &cfg.rx_candidates {
         if kind == TransportKind::Faketcp && cfg.symmetric_faketcp {

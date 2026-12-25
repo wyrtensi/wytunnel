@@ -170,16 +170,14 @@ impl ClientLease {
         let dns_v4_count = usize::from(read_exact(&mut pos, 1)?[0]);
         let dns_v4_bytes = read_exact(&mut pos, dns_v4_count * 4)?;
         let mut dns_v4 = Vec::with_capacity(dns_v4_count);
-        for chunk in dns_v4_bytes.chunks_exact(4) {
-            let octets: [u8; 4] = chunk.try_into().map_err(|_| LeaseCodecError::Truncated)?;
+        for &octets in dns_v4_bytes.as_chunks::<4>().0 {
             dns_v4.push(Ipv4Addr::from(octets));
         }
 
         let dns_v6_count = usize::from(read_exact(&mut pos, 1)?[0]);
         let dns_v6_bytes = read_exact(&mut pos, dns_v6_count * 16)?;
         let mut dns_v6 = Vec::with_capacity(dns_v6_count);
-        for chunk in dns_v6_bytes.chunks_exact(16) {
-            let octets: [u8; 16] = chunk.try_into().map_err(|_| LeaseCodecError::Truncated)?;
+        for &octets in dns_v6_bytes.as_chunks::<16>().0 {
             dns_v6.push(Ipv6Addr::from(octets));
         }
 

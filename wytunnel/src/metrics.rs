@@ -435,6 +435,16 @@ impl Metrics {
             .store(elapsed_ms.saturating_add(1), Ordering::Relaxed);
     }
 
+    /// Returns the current exponentially smoothed RTT in milliseconds (`0` if not yet measured).
+    pub fn pool_rtt_ms(&self) -> u32 {
+        let rtt_us = self.pool_rtt_us.load(Ordering::Relaxed);
+        if rtt_us == 0 {
+            0
+        } else {
+            (rtt_us / 1000).clamp(1, u64::from(u32::MAX)) as u32
+        }
+    }
+
     pub fn add_rx_packets(&self, n: u64) {
         self.rx_packets.fetch_add(n, Ordering::Relaxed);
     }

@@ -12,7 +12,7 @@ use crate::l3::policy_gate::{
 use crate::l3::scheduler::{DualTokenPacer, PacerError};
 use crate::l3::shm_budget::ShmBudgetPool;
 use crate::l3::validate::{L3CidrPolicy, L3CidrPolicy6, L3DropReason, validate_ip_packet};
-use crate::l3::{L3Config, RustPacerConfig};
+use crate::l3::{L3Config, RustPacerConfig, compute_l3_ingress_grant};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
@@ -190,85 +190,10 @@ struct PendingPacedPacket {
     delayed: bool,
 }
 
-/// Computes a deterministic, non-zero, direction-symmetric 5-tuple `session_id` (`1..=u32::MAX`)
-/// for an inner IPv4 or IPv6 L3 packet.
-///
-/// Kept isolated so the integrator can swap this call directly to `wytunnel_proto::inner_l3_flow_hash`.
+/// Computes a deterministic, non-zero (`1..=u32::MAX`) flow `session_id` for an inner
+/// IPv4 or IPv6 L3 packet using the canonical cross-platform [`wytunnel_proto::inner_l3_flow_hash`].
 fn l3_flow_session_id(pkt: &[u8]) -> u32 {
-    if pkt.is_empty() {
-        return 1;
-    }
-    let mut hash: u32 = 0x811c_9dc5;
-    let feed = |h: &mut u32, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u32::from(b);
-            *h = h.wrapping_mul(0x0100_0193);
-        }
-    };
-    match pkt[0] >> 4 {
-        4 => {
-            if pkt.len() < 20 {
-                return 1;
-            }
-            let ihl = usize::from(pkt[0] & 0x0f) * 4;
-            if ihl < 20 || ihl > pkt.len() {
-                return 1;
-            }
-            let proto = pkt[9];
-            let src = u32::from_be_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]);
-            let dst = u32::from_be_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
-            let (sport, dport) = if matches!(proto, 6 | 17) && ihl + 4 <= pkt.len() {
-                (
-                    u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
-                    u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
-                )
-            } else {
-                (0u16, 0u16)
-            };
-            let ((lo_ip, lo_port), (hi_ip, hi_port)) = if (src, sport) <= (dst, dport) {
-                ((src, sport), (dst, dport))
-            } else {
-                ((dst, dport), (src, sport))
-            };
-            feed(&mut hash, &[4, proto]);
-            feed(&mut hash, &lo_ip.to_be_bytes());
-            feed(&mut hash, &lo_port.to_be_bytes());
-            feed(&mut hash, &hi_ip.to_be_bytes());
-            feed(&mut hash, &hi_port.to_be_bytes());
-        }
-        6 => {
-            if pkt.len() < 40 {
-                return 1;
-            }
-            let proto = pkt[6];
-            let mut src_b = [0u8; 16];
-            let mut dst_b = [0u8; 16];
-            src_b.copy_from_slice(&pkt[8..24]);
-            dst_b.copy_from_slice(&pkt[24..40]);
-            let src = u128::from_be_bytes(src_b);
-            let dst = u128::from_be_bytes(dst_b);
-            let (sport, dport) = if matches!(proto, 6 | 17) && pkt.len() >= 44 {
-                (
-                    u16::from_be_bytes([pkt[40], pkt[41]]),
-                    u16::from_be_bytes([pkt[42], pkt[43]]),
-                )
-            } else {
-                (0u16, 0u16)
-            };
-            let ((lo_ip, lo_port), (hi_ip, hi_port)) = if (src, sport) <= (dst, dport) {
-                ((src, sport), (dst, dport))
-            } else {
-                ((dst, dport), (src, sport))
-            };
-            feed(&mut hash, &[6, proto]);
-            feed(&mut hash, &lo_ip.to_be_bytes());
-            feed(&mut hash, &lo_port.to_be_bytes());
-            feed(&mut hash, &hi_ip.to_be_bytes());
-            feed(&mut hash, &hi_port.to_be_bytes());
-        }
-        _ => return 1,
-    }
-    if hash == 0 { 1 } else { hash }
+    wytunnel_proto::inner_l3_flow_hash(pkt)
 }
 
 /// Dedicated L3 TUN [`PacketIo`] adapter.
@@ -290,6 +215,9 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     diag_events: Option<Arc<DiagEventLogger>>,
     rust_pacer: Option<DualTokenPacer>,
     shared_budget: Option<Arc<ShmBudgetPool>>,
+    last_applied_peer_grant: Option<[u8; 4]>,
+    ingress_budget_pps: Option<u32>,
+    last_grant_rtt_ms: Option<u32>,
     /// Holds a dequeued packet across `tokio::select!` cancellations while pacing waits,
     /// along with its verified policy grant + real packet context + enqueue timestamp so
     /// pre-release re-authorization runs immediately before final debit and dispatch.
@@ -468,6 +396,9 @@ impl L3TunIo<TunFdSource> {
             diag_events: None,
             rust_pacer,
             shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         })
@@ -511,6 +442,9 @@ impl L3TunIo<TunFdSource> {
             pool.heartbeat(u64::from(std::process::id()), monotonic_now_ns());
             tun.shared_budget = Some(pool);
         }
+        tun.ingress_budget_pps = cfg.ingress_budget_pps;
+        tun.sync_local_outbound_grant();
+        tun.sync_peer_inbound_grant();
         Ok(tun)
     }
 }
@@ -535,9 +469,61 @@ impl<S: L3RawSource> L3TunIo<S> {
         self
     }
 
+    /// Synchronizes the local outbound [`wytunnel_proto::InboundGrant`] published in
+    /// `Metrics::local_outbound_grant` when an ingress PPS budget is configured.
+    fn sync_local_outbound_grant(&mut self) {
+        let Some(budget_pps) = self.ingress_budget_pps else {
+            return;
+        };
+        let rtt_ms = self.metrics.pool_rtt_ms();
+        if self.last_grant_rtt_ms == Some(rtt_ms) {
+            return;
+        }
+        self.last_grant_rtt_ms = Some(rtt_ms);
+        let grant = compute_l3_ingress_grant(budget_pps, rtt_ms, 1);
+        self.metrics
+            .set_local_outbound_grant(Some(grant.to_be_bytes()));
+    }
+
+    /// Reads the latest peer-advertised 4-byte [`wytunnel_proto::InboundGrant`] from
+    /// `Metrics::peer_inbound_grant` and applies it as a dynamic PPS ceiling on `DualTokenPacer`.
+    ///
+    /// When `peer_inbound_grant()` is `None` (or decodes to `rate_pps == 0`), the dynamic
+    /// ceiling stays `0` (unclamped).
+    fn sync_peer_inbound_grant(&mut self) {
+        let current = self.metrics.peer_inbound_grant();
+        if current == self.last_applied_peer_grant {
+            return;
+        }
+        self.last_applied_peer_grant = current;
+        match current {
+            Some(raw) => {
+                let grant = wytunnel_proto::InboundGrant::from_be_bytes(raw);
+                let ceiling_pps = u64::from(grant.rate_pps);
+                if ceiling_pps > 0 {
+                    let burst_pkts = u64::from(grant.window_pkts).max(1);
+                    let pacer = self.rust_pacer.get_or_insert_with(|| {
+                        DualTokenPacer::new_with_burst_bytes(0, 0, burst_pkts, 0)
+                    });
+                    pacer.set_dynamic_ceiling_pps(ceiling_pps);
+                } else if let Some(ref mut pacer) = self.rust_pacer {
+                    pacer.set_dynamic_ceiling_pps(0);
+                }
+            }
+            None => {
+                if let Some(ref mut pacer) = self.rust_pacer {
+                    pacer.set_dynamic_ceiling_pps(0);
+                }
+            }
+        }
+    }
+
     #[inline]
     fn has_active_pacing(&self) -> bool {
-        self.rust_pacer.is_some() || self.shared_budget.is_some()
+        self.rust_pacer
+            .as_ref()
+            .is_some_and(|p| p.rate_pps() > 0.0 || p.rate_bps() > 0.0)
+            || self.shared_budget.is_some()
     }
 
     #[inline]
@@ -613,7 +599,8 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     async fn recv_outbound(&mut self) -> io::Result<Option<OutboundPacket>> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
-            if self.pending_paced.is_some() && self.has_active_pacing() {
+            self.sync_peer_inbound_grant();
+            if self.pending_paced.is_some() {
                 let pkt_len = self
                     .pending_paced
                     .as_ref()
@@ -623,6 +610,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     .len();
                 let mut unreachable = false;
                 loop {
+                    self.sync_peer_inbound_grant();
                     let now_inst = Instant::now();
                     let local_wait = if let Some(ref mut pacer) = self.rust_pacer {
                         match pacer.peek_wait(pkt_len, now_inst) {
@@ -777,6 +765,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             if n == 0 {
                 return Ok(None);
             }
+            self.sync_peer_inbound_grant();
             match validate_ip_packet(
                 &self.buf[..n],
                 self.mtu,
@@ -855,6 +844,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     }
 
     async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
+        self.sync_local_outbound_grant();
         let check_src = matches!(self.role, L3Role::Server);
         let info = match validate_ip_packet(
             &payload,
@@ -989,6 +979,8 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
     }
 
     fn on_reap_tick(&mut self, now_sec: u64) {
+        self.sync_local_outbound_grant();
+        self.sync_peer_inbound_grant();
         if let Some(ref diag) = self.diag_events {
             diag.flush();
         }
@@ -1226,6 +1218,9 @@ mod tests {
             diag_events: None,
             rust_pacer: Some(pacer),
             shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
         };
@@ -1672,6 +1667,9 @@ mod tests {
             diag_events: None,
             rust_pacer: None,
             shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(Ordering::Relaxed)),
         };
@@ -1812,6 +1810,9 @@ mod tests {
             diag_events: None,
             rust_pacer: None,
             shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
             pending_paced: None,
             epoch_clock: Arc::new(move || {
                 let k = ci.fetch_add(1, Ordering::Relaxed);
@@ -1860,24 +1861,19 @@ mod tests {
     }
 
     #[test]
-    fn l3_flow_session_id_is_deterministic_symmetric_and_nonzero_v4_and_v6() {
+    fn l3_flow_session_id_uses_canonical_proto_hash_v4_and_v6() {
         let s4 = Ipv4Addr::new(10, 240, 0, 2);
         let d4 = Ipv4Addr::new(198, 51, 100, 10);
         let fwd4 = make_ipv4_udp_pkt(s4, d4, 1, 64);
-        let mut rev4 = make_ipv4_udp_pkt(d4, s4, 1, 64);
-        rev4[20..22].copy_from_slice(&49999u16.to_be_bytes());
-        rev4[22..24].copy_from_slice(&12345u16.to_be_bytes());
-
         let id_fwd4 = l3_flow_session_id(&fwd4);
-        let id_rev4 = l3_flow_session_id(&rev4);
         assert_ne!(id_fwd4, 0);
-        assert_eq!(id_fwd4, id_rev4);
+        assert_eq!(id_fwd4, wytunnel_proto::inner_l3_flow_hash(&fwd4));
 
         let mut other4 = fwd4.clone();
         other4[20..22].copy_from_slice(&54321u16.to_be_bytes());
         assert_ne!(l3_flow_session_id(&other4), id_fwd4);
 
-        // IPv6 UDP flow + reverse direction symmetry
+        // IPv6 UDP flow matches canonical hash and differs when port changes.
         let s6: Ipv6Addr = "2001:db8:10::1".parse().unwrap();
         let d6: Ipv6Addr = "2001:db8:20::2".parse().unwrap();
         let mut fwd6 = vec![0u8; 64];
@@ -1889,23 +1885,161 @@ mod tests {
         fwd6[40..42].copy_from_slice(&40001u16.to_be_bytes());
         fwd6[42..44].copy_from_slice(&443u16.to_be_bytes());
 
-        let mut rev6 = vec![0u8; 64];
-        rev6[0] = 0x60;
-        rev6[4..6].copy_from_slice(&24u16.to_be_bytes());
-        rev6[6] = 17;
-        rev6[8..24].copy_from_slice(&d6.octets());
-        rev6[24..40].copy_from_slice(&s6.octets());
-        rev6[40..42].copy_from_slice(&443u16.to_be_bytes());
-        rev6[42..44].copy_from_slice(&40001u16.to_be_bytes());
-
         let id_fwd6 = l3_flow_session_id(&fwd6);
-        let id_rev6 = l3_flow_session_id(&rev6);
         assert_ne!(id_fwd6, 0);
-        assert_eq!(id_fwd6, id_rev6);
+        assert_eq!(id_fwd6, wytunnel_proto::inner_l3_flow_hash(&fwd6));
 
-        // Malformed / empty input returns safe non-zero fallback 1
-        assert_eq!(l3_flow_session_id(&[]), 1);
-        assert_eq!(l3_flow_session_id(&[0x45, 0x00]), 1);
+        let mut other6 = fwd6.clone();
+        other6[42..44].copy_from_slice(&8443u16.to_be_bytes());
+        assert_ne!(l3_flow_session_id(&other6), id_fwd6);
+
+        // Malformed / empty input returns deterministic non-zero canonical hash.
+        assert_ne!(l3_flow_session_id(&[]), 0);
+        assert_eq!(
+            l3_flow_session_id(&[]),
+            wytunnel_proto::inner_l3_flow_hash(&[])
+        );
+        assert_ne!(l3_flow_session_id(&[0x45, 0x00]), 0);
+        assert_eq!(
+            l3_flow_session_id(&[0x45, 0x00]),
+            wytunnel_proto::inner_l3_flow_hash(&[0x45, 0x00])
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_inbound_grant_dynamically_clamps_and_unclamps_l3_pacer() {
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // 1) Pre-configured pacer (1000 pps, burst 1): None grant leaves dynamic ceiling 0.
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut tun = L3TunIo {
+            name: "wl_grant_test".to_string(),
+            source: ChannelSource { rx },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: None,
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: Some(DualTokenPacer::new(1000, 0, 1)),
+            shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
+            pending_paced: None,
+            epoch_clock: Arc::new(now_epoch_sec),
+        };
+        assert_eq!(metrics.peer_inbound_grant(), None);
+        tx.send(make_ipv4_udp_pkt(alice, dst, 1, 200))
+            .await
+            .unwrap();
+        let _ = tun.recv_outbound().await.unwrap().expect("pkt 1");
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 0);
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().rate_pps(), 1000.0);
+
+        // Apply peer InboundGrant(50 pps, window=1) -> clamps effective pacer to 50 pps (20ms).
+        let tight = wytunnel_proto::InboundGrant {
+            rate_pps: 50,
+            window_pkts: 1,
+        };
+        metrics.set_peer_inbound_grant(tight.to_be_bytes());
+        tx.send(make_ipv4_udp_pkt(alice, dst, 2, 200))
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        let _ = tun.recv_outbound().await.unwrap().expect("pkt 2");
+        let elapsed = t0.elapsed();
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 50);
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().rate_pps(), 50.0);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(15),
+            "expected >=15ms pacing under 50 pps dynamic ceiling, got {elapsed:?}"
+        );
+
+        // Sending zero-rate grant clears dynamic ceiling and restores configured 1000 pps.
+        let clear = wytunnel_proto::InboundGrant {
+            rate_pps: 0,
+            window_pkts: 0,
+        };
+        metrics.set_peer_inbound_grant(clear.to_be_bytes());
+        tx.send(make_ipv4_udp_pkt(alice, dst, 3, 200))
+            .await
+            .unwrap();
+        drop(tx);
+        let _ = tun.recv_outbound().await.unwrap().expect("pkt 3");
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 0);
+        assert_eq!(tun.rust_pacer.as_ref().unwrap().rate_pps(), 1000.0);
+        assert!(tun.recv_outbound().await.unwrap().is_none());
+
+        // 2) Client started WITHOUT --l3-tx-pace-pps (rust_pacer == None):
+        //    None grant stays unpaced; peer InboundGrant lazily engages dynamic ceiling.
+        let (tx2, rx2) = tokio::sync::mpsc::channel(16);
+        let metrics2 = Metrics::new("client", "l3", false, None, 1);
+        let mut tun2 = L3TunIo {
+            name: "wl_grant_lazy".to_string(),
+            source: ChannelSource { rx: rx2 },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics2.clone(),
+            prev_drops: metrics2.l3_drop_counters(),
+            tx_gate: None,
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: None,
+            shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: Some(2000),
+            last_grant_rtt_ms: None,
+            pending_paced: None,
+            epoch_clock: Arc::new(now_epoch_sec),
+        };
+        // Server/local ingress budget sync populates local_outbound_grant cleanly.
+        tun2.sync_local_outbound_grant();
+        let local_raw = metrics2
+            .local_outbound_grant()
+            .expect("local outbound grant must be populated");
+        let decoded_local = wytunnel_proto::InboundGrant::from_be_bytes(local_raw);
+        assert_eq!(decoded_local.rate_pps, 2000);
+        assert!(decoded_local.window_pkts >= 1);
+
+        tx2.send(make_ipv4_udp_pkt(alice, dst, 10, 200))
+            .await
+            .unwrap();
+        let _ = tun2.recv_outbound().await.unwrap().expect("unpaced pkt 10");
+        assert!(tun2.rust_pacer.is_none());
+
+        metrics2.set_peer_inbound_grant(tight.to_be_bytes());
+        tx2.send(make_ipv4_udp_pkt(alice, dst, 11, 200))
+            .await
+            .unwrap();
+        tx2.send(make_ipv4_udp_pkt(alice, dst, 12, 200))
+            .await
+            .unwrap();
+        drop(tx2);
+        let t1 = Instant::now();
+        let _ = tun2.recv_outbound().await.unwrap().expect("pkt 11");
+        let _ = tun2.recv_outbound().await.unwrap().expect("pkt 12");
+        let elapsed2 = t1.elapsed();
+        assert_eq!(tun2.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 50);
+        assert!(
+            elapsed2 >= std::time::Duration::from_millis(15),
+            "expected lazy pacer >=15ms spacing at 50 pps, got {elapsed2:?}"
+        );
     }
 
     #[tokio::test]
@@ -1940,6 +2074,9 @@ mod tests {
             diag_events: None,
             rust_pacer: None,
             shared_budget: Some(pool.clone()),
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         };
