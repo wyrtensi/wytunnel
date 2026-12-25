@@ -2091,6 +2091,8 @@ async fn handle_client_mux_frame(
         FrameKind::TransportPing
         | FrameKind::TransportPong
         | FrameKind::TransportConfirm
+        | FrameKind::TransportRekeyOffer
+        | FrameKind::TransportRekeyAck
         | FrameKind::SealedData => {
             if let Some(ref bridge_tx) = state.bridge_rx_tx {
                 let _ = bridge_tx.try_send(frame.to_vec());
@@ -3744,6 +3746,8 @@ async fn handle_server_mux_frame(
         FrameKind::TransportPing
         | FrameKind::TransportPong
         | FrameKind::TransportConfirm
+        | FrameKind::TransportRekeyOffer
+        | FrameKind::TransportRekeyAck
         | FrameKind::SealedData => {
             if let Some(ref bridge_tx) = server_state.bridge_rx_tx {
                 let _ = server_state.bind_stream(stream, None);

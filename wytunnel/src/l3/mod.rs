@@ -718,6 +718,7 @@ mod tests {
             raw_fwmark: None,
             uni_tcp_port: None,
             udp_port: 4500,
+            rekey_interval: Some(Duration::from_secs(3600)),
         }
     }
 

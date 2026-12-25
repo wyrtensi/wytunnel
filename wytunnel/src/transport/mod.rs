@@ -115,7 +115,7 @@ impl Direction {
 }
 
 /// CLI arguments configuring wire transport selection, fallbacks, PSK, and raw socket options.
-pub fn args() -> [Arg; 17] {
+pub fn args() -> [Arg; 18] {
     [
         Arg::new("transport")
             .long("transport")
@@ -218,7 +218,27 @@ pub fn args() -> [Arg; 17] {
             .value_parser(value_parser!(u16).range(1..=65535))
             .default_value("4500")
             .help("UDP port for unprivileged udp/udp-obfs transport (default: 4500)"),
+        Arg::new("rekey_interval_secs")
+            .long("rekey-interval-secs")
+            .required(false)
+            .value_name("SECS")
+            .value_parser(parse_rekey_interval_secs)
+            .default_value("3600")
+            .help("Hitless make-before-break SA epoch rekey interval in seconds (0 = disabled, >= 5)"),
     ]
+}
+
+fn parse_rekey_interval_secs(raw: &str) -> Result<u64, String> {
+    let val = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid --rekey-interval-secs value: {raw}"))?;
+    if val != 0 && val < 5 {
+        return Err(format!(
+            "--rekey-interval-secs must be 0 (disabled) or >= 5 (got {val})"
+        ));
+    }
+    Ok(val)
 }
 
 /// Optional CLI arg for explicit unidirectional stateless FakeTCP port.
@@ -262,6 +282,7 @@ pub struct TransportConfig {
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_port: Option<u16>,
     pub udp_port: u16,
+    pub rekey_interval: Option<Duration>,
 }
 
 impl TransportConfig {
@@ -450,6 +471,14 @@ impl TransportConfig {
         let raw_fwmark = matches.get_one::<u32>("raw_fwmark").copied();
         let uni_tcp_port = matches.get_one::<u16>("uni_tcp_port").copied();
         let udp_port = *matches.get_one::<u16>("udp_port").unwrap_or(&4500);
+        let rekey_secs = *matches
+            .get_one::<u64>("rekey_interval_secs")
+            .unwrap_or(&3600);
+        let rekey_interval = if rekey_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(rekey_secs))
+        };
 
         let cfg = Self {
             tx_primary,
@@ -466,6 +495,7 @@ impl TransportConfig {
             raw_fwmark,
             uni_tcp_port,
             udp_port,
+            rekey_interval,
         };
 
         if cfg.uses_coordinator() {

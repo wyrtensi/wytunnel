@@ -190,6 +190,7 @@ pub struct Metrics {
     cipher_mode: AtomicU8,
     transport_failovers_total: AtomicU64,
     transport_failbacks_total: AtomicU64,
+    rekeys_completed: AtomicU64,
     downlink_queue_drops_full: AtomicU64,
     downlink_queue_drops_closed: AtomicU64,
     raw_rx_queue_drops_full: AtomicU64,
@@ -298,6 +299,7 @@ impl Metrics {
             cipher_mode: AtomicU8::new(CipherMode::ChaCha20Poly1305.as_u8()),
             transport_failovers_total: AtomicU64::new(0),
             transport_failbacks_total: AtomicU64::new(0),
+            rekeys_completed: AtomicU64::new(0),
             downlink_queue_drops_full: AtomicU64::new(0),
             downlink_queue_drops_closed: AtomicU64::new(0),
             raw_rx_queue_drops_full: AtomicU64::new(0),
@@ -513,6 +515,14 @@ impl Metrics {
     pub fn inc_transport_failbacks(&self) {
         self.transport_failbacks_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_rekeys_completed(&self) {
+        self.rekeys_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rekeys_completed(&self) -> u64 {
+        self.rekeys_completed.load(Ordering::Relaxed)
     }
 
     pub fn inc_rotations(&self) {
@@ -927,6 +937,7 @@ impl Metrics {
         let cipher = CipherMode::from_u8(self.cipher_mode.load(Ordering::Relaxed)).as_str();
         let transport_failovers_total = self.transport_failovers_total.load(Ordering::Relaxed);
         let transport_failbacks_total = self.transport_failbacks_total.load(Ordering::Relaxed);
+        let rekeys_completed = self.rekeys_completed.load(Ordering::Relaxed);
         let downlink_queue_drops_full = self.downlink_queue_drops_full.load(Ordering::Relaxed);
         let downlink_queue_drops_closed = self.downlink_queue_drops_closed.load(Ordering::Relaxed);
         let raw_rx_queue_drops_full = self.raw_rx_queue_drops_full.load(Ordering::Relaxed);
@@ -1023,6 +1034,7 @@ impl Metrics {
                 "\"cipher\":\"{cipher}\",",
                 "\"transportFailoversTotal\":{transport_failovers_total},",
                 "\"transportFailbacksTotal\":{transport_failbacks_total},",
+                "\"rekeysCompleted\":{rekeys_completed},",
                 "\"uptimeSec\":{uptime_sec},\"activeSessions\":{active_sessions},",
                 "\"ebpfMode\":\"{ebpf_mode}\",\"fecConfig\":{fec_json},",
                 "\"healthyStreams\":{healthy_streams},",
@@ -1099,6 +1111,7 @@ impl Metrics {
             cipher = cipher,
             transport_failovers_total = transport_failovers_total,
             transport_failbacks_total = transport_failbacks_total,
+            rekeys_completed = rekeys_completed,
             uptime_sec = uptime_sec,
             active_sessions = active_sessions,
             ebpf_mode = ebpf_mode,

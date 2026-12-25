@@ -172,6 +172,68 @@ impl PskMaterial {
         let salt: [u8; 4] = salt_full[0..4].try_into().unwrap();
         SessionKeyMaterial { key, salt }
     }
+
+    /// Derives wire identifiers (`esp_spi`, `l2tp_sid`, `l2tp_cookie`, `utcp_tag`) for `(dir, epoch)`.
+    ///
+    /// Epoch `0` returns the exact legacy base directional keys for full backward compatibility.
+    /// Higher epochs derive fresh independent wire identifiers while keeping `base_key` anchored
+    /// to the directional PSK so control-plane AEAD stays consistent across rotations.
+    pub fn derive_epoch_keys(&self, dir: Direction, epoch: u32) -> DirectionalKeys {
+        let base = self.for_direction(dir);
+        if epoch == 0 {
+            return base.clone();
+        }
+        let ids = derive_32(
+            &base.base_key,
+            b"wytunnel-v1-epoch-wire-ids",
+            &epoch.to_be_bytes(),
+        );
+        let mut esp_spi = clamp_spi(u32::from_be_bytes(ids[0..4].try_into().unwrap()));
+        let mut l2tp_sid = non_zero_u32(u32::from_be_bytes(ids[4..8].try_into().unwrap()));
+        let mut l2tp_cookie = u64::from_be_bytes(ids[8..16].try_into().unwrap());
+        let mut utcp_tag = non_zero_u32(u32::from_be_bytes(ids[16..20].try_into().unwrap()));
+        if esp_spi == base.esp_spi {
+            esp_spi = clamp_spi(esp_spi ^ 0x0002_0000);
+        }
+        if l2tp_sid == base.l2tp_sid {
+            l2tp_sid = non_zero_u32(l2tp_sid ^ 0x0002_0000);
+        }
+        if l2tp_cookie == base.l2tp_cookie {
+            l2tp_cookie ^= 2;
+        }
+        if utcp_tag == base.utcp_tag {
+            utcp_tag = non_zero_u32(utcp_tag ^ 0x0002_0000);
+        }
+        DirectionalKeys {
+            base_key: base.base_key,
+            esp_spi,
+            l2tp_sid,
+            l2tp_cookie,
+            utcp_tag,
+        }
+    }
+
+    /// Derives epoch-specific data-plane [`SessionKeyMaterial`] for `(dir, boot_id, epoch)`.
+    ///
+    /// Epoch `0` matches [`Self::derive_session_key`] identically.
+    pub fn derive_epoch_session_key(
+        &self,
+        dir: Direction,
+        boot_id: [u8; 8],
+        epoch: u32,
+    ) -> SessionKeyMaterial {
+        if epoch == 0 {
+            return self.derive_session_key(dir, boot_id);
+        }
+        let base = &self.for_direction(dir).base_key;
+        let mut ctx = [0u8; 12];
+        ctx[0..8].copy_from_slice(&boot_id);
+        ctx[8..12].copy_from_slice(&epoch.to_be_bytes());
+        let key = derive_32(base, b"wytunnel-v1-epoch-sess-key", &ctx);
+        let salt_full = derive_32(base, b"wytunnel-v1-epoch-sess-salt", &ctx);
+        let salt: [u8; 4] = salt_full[0..4].try_into().unwrap();
+        SessionKeyMaterial { key, salt }
+    }
 }
 
 /// RFC 4303 64-packet sliding anti-replay window.
@@ -273,5 +335,38 @@ mod tests {
         assert!(!w.check_and_accept(11));
         w.reset();
         assert!(w.check_and_accept(1));
+    }
+
+    #[test]
+    fn epoch_keys_and_session_keys_preserve_epoch0_and_rotate_distinctly() {
+        let psk = PskMaterial::from_bytes([0x5a; 32]);
+        let boot = [0x12u8; 8];
+        assert_eq!(
+            psk.derive_epoch_keys(Direction::ClientToServer, 0),
+            *psk.for_direction(Direction::ClientToServer)
+        );
+        assert_eq!(
+            psk.derive_epoch_session_key(Direction::ClientToServer, boot, 0),
+            psk.derive_session_key(Direction::ClientToServer, boot)
+        );
+
+        let k0 = psk.derive_epoch_keys(Direction::ClientToServer, 0);
+        let k1 = psk.derive_epoch_keys(Direction::ClientToServer, 1);
+        let k2 = psk.derive_epoch_keys(Direction::ClientToServer, 2);
+        assert_eq!(k0.base_key, k1.base_key);
+        assert_eq!(k1.base_key, k2.base_key);
+        assert_ne!(k0.esp_spi, k1.esp_spi);
+        assert_ne!(k1.esp_spi, k2.esp_spi);
+        assert!(k1.esp_spi >= 0x100 && k2.esp_spi >= 0x100);
+        assert_ne!(k0.l2tp_sid, k1.l2tp_sid);
+        assert_ne!(k0.l2tp_cookie, k1.l2tp_cookie);
+        assert_ne!(k0.utcp_tag, k1.utcp_tag);
+
+        let s0 = psk.derive_epoch_session_key(Direction::ClientToServer, boot, 0);
+        let s1 = psk.derive_epoch_session_key(Direction::ClientToServer, boot, 1);
+        let s2 = psk.derive_epoch_session_key(Direction::ClientToServer, boot, 2);
+        assert_ne!(s0.key, s1.key);
+        assert_ne!(s1.key, s2.key);
+        assert_ne!(s0.salt, s1.salt);
     }
 }

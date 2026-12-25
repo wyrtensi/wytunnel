@@ -7,6 +7,7 @@ use socket2::{Domain, Protocol, SockAddr, SockFilter, Socket, Type};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::io::unix::AsyncFd;
 
@@ -262,6 +263,206 @@ pub fn build_rx_bpf_filter(
     filter.push(op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX));
     filter.push(op(libc::BPF_RET | libc::BPF_K, 0, 0, 0));
     filter
+}
+
+/// Builds a classic BPF filter for `AF_INET SOCK_RAW` accepting 1 or 2 SA epochs
+/// (Make-Before-Break dual-ID overlap window).
+pub fn build_rx_bpf_filter_epochs(
+    kind: TransportKind,
+    peer_ip: Ipv4Addr,
+    listen_port: u16,
+    keys: &[DirectionalKeys],
+) -> Vec<SockFilter> {
+    let op = |code: u32, jt: u8, jf: u8, k: u32| SockFilter::new(code as u16, jt, jf, k);
+    match keys {
+        [] => vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)],
+        [single] => build_rx_bpf_filter(kind, peer_ip, listen_port, single),
+        [k0, k1, ..] => {
+            let peer_bits = u32::from(peer_ip);
+            match kind {
+                TransportKind::Esp => vec![
+                    // 0: A = ipv4.src
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 12),
+                    // 1: if A != peer_ip -> 7 (DROP)
+                    op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 0, 5, peer_bits),
+                    // 2: X = IHL * 4
+                    op(libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH, 0, 0, 0),
+                    // 3: A = esp.spi at [X + 0]
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 0),
+                    // 4: if A == k0.esp_spi -> 6 (ACCEPT)
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        1,
+                        0,
+                        k0.esp_spi,
+                    ),
+                    // 5: if A == k1.esp_spi -> 6 (ACCEPT), else 7 (DROP)
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        1,
+                        k1.esp_spi,
+                    ),
+                    // 6: ACCEPT
+                    op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
+                    // 7: DROP
+                    op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+                ],
+                TransportKind::L2tpv3 => vec![
+                    // 0: A = ipv4.src
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 12),
+                    // 1: if A != peer_ip -> 16 (DROP)
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        14,
+                        peer_bits,
+                    ),
+                    // 2: X = IHL * 4
+                    op(libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH, 0, 0, 0),
+                    // 3..8: match k0 (sid, cookie_hi, cookie_lo) -> 15 (ACCEPT) else 9 (try k1)
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 0),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        4,
+                        k0.l2tp_sid,
+                    ),
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 4),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        2,
+                        (k0.l2tp_cookie >> 32) as u32,
+                    ),
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 8),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        6,
+                        0,
+                        k0.l2tp_cookie as u32,
+                    ),
+                    // 9..14: match k1 (sid, cookie_hi, cookie_lo) -> 15 (ACCEPT) else 16 (DROP)
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 0),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        5,
+                        k1.l2tp_sid,
+                    ),
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 4),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        3,
+                        (k1.l2tp_cookie >> 32) as u32,
+                    ),
+                    op(libc::BPF_LD | libc::BPF_W | libc::BPF_IND, 0, 0, 8),
+                    op(
+                        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                        0,
+                        1,
+                        k1.l2tp_cookie as u32,
+                    ),
+                    // 15: ACCEPT
+                    op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
+                    // 16: DROP
+                    op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+                ],
+                TransportKind::Faketcp => build_rx_bpf_filter(kind, peer_ip, listen_port, k0),
+                TransportKind::Udp => vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)],
+            }
+        }
+    }
+}
+
+/// Builds a classic BPF filter for `AF_INET6 SOCK_RAW` accepting 1 or 2 SA epochs.
+pub fn build_rx_bpf_filter_v6_epochs(
+    kind: TransportKind,
+    keys: &[DirectionalKeys],
+) -> Vec<SockFilter> {
+    let op = |code: u32, jt: u8, jf: u8, k: u32| SockFilter::new(code as u16, jt, jf, k);
+    match keys {
+        [] => vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)],
+        [single] => build_rx_bpf_filter_v6(kind, single),
+        [k0, k1, ..] => match kind {
+            TransportKind::Esp => vec![
+                // 0: A = esp.spi at offset 0
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+                // 1: if A == k0.esp_spi -> 3 (ACCEPT)
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    1,
+                    0,
+                    k0.esp_spi,
+                ),
+                // 2: if A == k1.esp_spi -> 3 (ACCEPT), else 4 (DROP)
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    1,
+                    k1.esp_spi,
+                ),
+                // 3: ACCEPT
+                op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
+                // 4: DROP
+                op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+            ],
+            TransportKind::L2tpv3 => vec![
+                // 0..5: match k0 -> 12 (ACCEPT) else 6 (try k1)
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    4,
+                    k0.l2tp_sid,
+                ),
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    2,
+                    (k0.l2tp_cookie >> 32) as u32,
+                ),
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 8),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    6,
+                    0,
+                    k0.l2tp_cookie as u32,
+                ),
+                // 6..11: match k1 -> 12 (ACCEPT) else 13 (DROP)
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    5,
+                    k1.l2tp_sid,
+                ),
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 4),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    3,
+                    (k1.l2tp_cookie >> 32) as u32,
+                ),
+                op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 8),
+                op(
+                    libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                    0,
+                    1,
+                    k1.l2tp_cookie as u32,
+                ),
+                // 12: ACCEPT
+                op(libc::BPF_RET | libc::BPF_K, 0, 0, u32::MAX),
+                // 13: DROP
+                op(libc::BPF_RET | libc::BPF_K, 0, 0, 0),
+            ],
+            TransportKind::Faketcp | TransportKind::Udp => {
+                vec![op(libc::BPF_RET | libc::BPF_K, 0, 0, 0)]
+            }
+        },
+    }
 }
 
 /// Builds a classic BPF filter for `AF_INET6 SOCK_RAW` where Linux delivers the transport
@@ -567,9 +768,31 @@ impl RawTxSocket {
     }
 }
 
+/// Thread-safe handle allowing the coordinator to synchronously hot-swap the classic BPF
+/// receive filter on an active [`RawRxSocket`] during Make-Before-Break SA epoch rekeying.
+#[derive(Clone)]
+pub struct RawRxFilterHandle {
+    kind: TransportKind,
+    sock: Arc<Socket>,
+    peer_ip: IpAddr,
+    uni_listen_port: u16,
+}
+
+impl RawRxFilterHandle {
+    /// Atomically replaces the kernel cBPF filter (`SO_ATTACH_FILTER`) to accept the provided
+    /// 1 or 2 epoch [`DirectionalKeys`] sets with zero dropped packets during transition.
+    pub fn set_epochs(&self, keys: &[DirectionalKeys]) -> io::Result<()> {
+        let filter = match self.peer_ip {
+            IpAddr::V4(v4) => build_rx_bpf_filter_epochs(self.kind, v4, self.uni_listen_port, keys),
+            IpAddr::V6(_) => build_rx_bpf_filter_v6_epochs(self.kind, keys),
+        };
+        self.sock.attach_filter(&filter)
+    }
+}
+
 pub struct RawRxSocket {
     kind: TransportKind,
-    inner: AsyncFd<Socket>,
+    inner: AsyncFd<Arc<Socket>>,
     peer_ip: IpAddr,
     uni_listen_port: u16,
     bufs: Vec<u8>,
@@ -608,7 +831,8 @@ impl RawRxSocket {
             IpAddr::V6(_) => build_rx_bpf_filter_v6(kind, &cfg.rx_keys),
         };
         sock.attach_filter(&filter)?;
-        // SAFETY: `sock` owns its file descriptor exclusively for the lifetime of `AsyncFd`.
+        let sock = Arc::new(sock);
+        // SAFETY: `sock` owns its file descriptor for the lifetime of `AsyncFd` and any filter handles.
         let inner = unsafe { AsyncFd::register(sock) }?;
         Ok(Self {
             kind,
@@ -617,6 +841,15 @@ impl RawRxSocket {
             uni_listen_port: cfg.uni_tcp_listen_port,
             bufs: vec![0u8; RX_BATCH * RX_SLOT_LEN],
         })
+    }
+
+    pub fn filter_handle(&self) -> RawRxFilterHandle {
+        RawRxFilterHandle {
+            kind: self.kind,
+            sock: self.inner.get_ref().clone(),
+            peer_ip: self.peer_ip,
+            uni_listen_port: self.uni_listen_port,
+        }
     }
 
     /// Receives up to `RX_BATCH` raw packets via `recvmmsg`, strips IPv4 (and TCP for `uni_faketcp`)
@@ -929,5 +1162,146 @@ mod tests {
             assert!(got >= 1);
             assert!(batch.iter().any(|p| p == &wire));
         }
+    }
+
+    /// Minimal classic BPF virtual machine verifying exact jump offsets and match semantics
+    /// of our generated single-ID and dual-ID cBPF programs.
+    fn eval_cbpf(filter: &[SockFilter], pkt: &[u8]) -> u32 {
+        let mut a: u32 = 0;
+        let mut x: u32 = 0;
+        let mut pc: usize = 0;
+        while pc < filter.len() {
+            // SAFETY: `SockFilter` is `#[repr(transparent)]` over `libc::sock_filter`.
+            let ins: libc::sock_filter = unsafe { std::mem::transmute_copy(&filter[pc]) };
+            pc += 1;
+            let code = u32::from(ins.code);
+            if code == (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) {
+                let off = ins.k as usize;
+                if off + 4 > pkt.len() {
+                    return 0;
+                }
+                a = u32::from_be_bytes(pkt[off..off + 4].try_into().unwrap());
+            } else if code == (libc::BPF_LD | libc::BPF_W | libc::BPF_IND) {
+                let off = (x as usize) + (ins.k as usize);
+                if off + 4 > pkt.len() {
+                    return 0;
+                }
+                a = u32::from_be_bytes(pkt[off..off + 4].try_into().unwrap());
+            } else if code == (libc::BPF_LD | libc::BPF_H | libc::BPF_IND) {
+                let off = (x as usize) + (ins.k as usize);
+                if off + 2 > pkt.len() {
+                    return 0;
+                }
+                a = u32::from(u16::from_be_bytes(pkt[off..off + 2].try_into().unwrap()));
+            } else if code == (libc::BPF_LDX | libc::BPF_B | libc::BPF_MSH) {
+                let off = ins.k as usize;
+                if off >= pkt.len() {
+                    return 0;
+                }
+                x = u32::from(pkt[off] & 0x0f) * 4;
+            } else if code == (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) {
+                pc += if a == ins.k {
+                    usize::from(ins.jt)
+                } else {
+                    usize::from(ins.jf)
+                };
+            } else if code == (libc::BPF_RET | libc::BPF_K) {
+                return ins.k;
+            } else {
+                panic!("unexpected cBPF opcode 0x{code:x}");
+            }
+        }
+        panic!("cBPF program fell off end without RET");
+    }
+
+    #[test]
+    fn dual_id_cbpf_vm_accepts_overlap_and_tightens_after_drain() {
+        let psk = PskMaterial::from_bytes([0x33; 32]);
+        let k0 = psk.derive_epoch_keys(Direction::ClientToServer, 0);
+        let k1 = psk.derive_epoch_keys(Direction::ClientToServer, 1);
+        let k2 = psk.derive_epoch_keys(Direction::ClientToServer, 2);
+        let peer = Ipv4Addr::new(198, 51, 100, 9);
+        let wrong_peer = Ipv4Addr::new(198, 51, 100, 10);
+
+        let wrap_v4 = |src: Ipv4Addr, payload: &[u8]| {
+            let mut pkt = vec![0u8; 20 + payload.len()];
+            pkt[0] = 0x45;
+            pkt[12..16].copy_from_slice(&src.octets());
+            pkt[20..].copy_from_slice(payload);
+            pkt
+        };
+        let esp_hdr = |k: &DirectionalKeys| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&k.esp_spi.to_be_bytes());
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b
+        };
+        let l2tp_hdr = |k: &DirectionalKeys| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&k.l2tp_sid.to_be_bytes());
+            b.extend_from_slice(&k.l2tp_cookie.to_be_bytes());
+            b.extend_from_slice(&1u32.to_be_bytes());
+            b
+        };
+
+        // IPv4 ESP dual-ID [k0, k1] -> accepts k0 & k1, drops k2 and wrong peer IP.
+        let esp_dual_v4 =
+            build_rx_bpf_filter_epochs(TransportKind::Esp, peer, 0, &[k0.clone(), k1.clone()]);
+        assert_eq!(
+            eval_cbpf(&esp_dual_v4, &wrap_v4(peer, &esp_hdr(&k0))),
+            u32::MAX
+        );
+        assert_eq!(
+            eval_cbpf(&esp_dual_v4, &wrap_v4(peer, &esp_hdr(&k1))),
+            u32::MAX
+        );
+        assert_eq!(eval_cbpf(&esp_dual_v4, &wrap_v4(peer, &esp_hdr(&k2))), 0);
+        assert_eq!(
+            eval_cbpf(&esp_dual_v4, &wrap_v4(wrong_peer, &esp_hdr(&k0))),
+            0
+        );
+
+        // Tightened IPv4 ESP [k1] -> accepts k1 only, rejects k0.
+        let esp_tight_v4 =
+            build_rx_bpf_filter_epochs(TransportKind::Esp, peer, 0, std::slice::from_ref(&k1));
+        assert_eq!(eval_cbpf(&esp_tight_v4, &wrap_v4(peer, &esp_hdr(&k0))), 0);
+        assert_eq!(
+            eval_cbpf(&esp_tight_v4, &wrap_v4(peer, &esp_hdr(&k1))),
+            u32::MAX
+        );
+
+        // IPv4 L2TPv3 dual-ID [k0, k1] -> accepts k0 & k1, drops k2 and corrupted cookie.
+        let l2tp_dual_v4 =
+            build_rx_bpf_filter_epochs(TransportKind::L2tpv3, peer, 0, &[k0.clone(), k1.clone()]);
+        assert_eq!(
+            eval_cbpf(&l2tp_dual_v4, &wrap_v4(peer, &l2tp_hdr(&k0))),
+            u32::MAX
+        );
+        assert_eq!(
+            eval_cbpf(&l2tp_dual_v4, &wrap_v4(peer, &l2tp_hdr(&k1))),
+            u32::MAX
+        );
+        assert_eq!(eval_cbpf(&l2tp_dual_v4, &wrap_v4(peer, &l2tp_hdr(&k2))), 0);
+        let mut bad_cookie = l2tp_hdr(&k0);
+        bad_cookie[11] ^= 0x01;
+        assert_eq!(eval_cbpf(&l2tp_dual_v4, &wrap_v4(peer, &bad_cookie)), 0);
+
+        // IPv6 ESP & L2TPv3 dual-ID [k0, k1] and tightened [k1].
+        let esp_dual_v6 =
+            build_rx_bpf_filter_v6_epochs(TransportKind::Esp, &[k0.clone(), k1.clone()]);
+        assert_eq!(eval_cbpf(&esp_dual_v6, &esp_hdr(&k0)), u32::MAX);
+        assert_eq!(eval_cbpf(&esp_dual_v6, &esp_hdr(&k1)), u32::MAX);
+        assert_eq!(eval_cbpf(&esp_dual_v6, &esp_hdr(&k2)), 0);
+
+        let l2tp_dual_v6 =
+            build_rx_bpf_filter_v6_epochs(TransportKind::L2tpv3, &[k0.clone(), k1.clone()]);
+        assert_eq!(eval_cbpf(&l2tp_dual_v6, &l2tp_hdr(&k0)), u32::MAX);
+        assert_eq!(eval_cbpf(&l2tp_dual_v6, &l2tp_hdr(&k1)), u32::MAX);
+        assert_eq!(eval_cbpf(&l2tp_dual_v6, &l2tp_hdr(&k2)), 0);
+
+        let l2tp_tight_v6 =
+            build_rx_bpf_filter_v6_epochs(TransportKind::L2tpv3, std::slice::from_ref(&k1));
+        assert_eq!(eval_cbpf(&l2tp_tight_v6, &l2tp_hdr(&k0)), 0);
+        assert_eq!(eval_cbpf(&l2tp_tight_v6, &l2tp_hdr(&k1)), u32::MAX);
     }
 }

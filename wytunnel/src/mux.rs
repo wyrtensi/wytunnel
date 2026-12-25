@@ -26,6 +26,8 @@ pub enum FrameKind {
     TransportPong = 0x07,
     TransportConfirm = 0x08,
     SealedData = 0x09,
+    TransportRekeyOffer = 0x0a,
+    TransportRekeyAck = 0x0b,
 }
 
 impl FrameKind {
@@ -40,6 +42,8 @@ impl FrameKind {
             0x07 => Some(Self::TransportPong),
             0x08 => Some(Self::TransportConfirm),
             0x09 => Some(Self::SealedData),
+            0x0a => Some(Self::TransportRekeyOffer),
+            0x0b => Some(Self::TransportRekeyAck),
             _ => None,
         }
     }
@@ -61,6 +65,39 @@ pub struct TransportControlPayload {
 
 pub const TRANSPORT_CONTROL_PAYLOAD_LEN: usize = 38;
 pub const TRANSPORT_CONTROL_GRANT_LEN: usize = 4;
+
+/// Payload for sealed `TransportRekeyOffer` and `TransportRekeyAck` control frames (20 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportRekeyPayload {
+    pub epoch: u32,
+    pub boot_id: [u8; 8],
+    pub nonce: u64,
+}
+
+pub const TRANSPORT_REKEY_PAYLOAD_LEN: usize = 20;
+
+pub fn encode_transport_rekey(
+    headroom: usize,
+    kind: FrameKind,
+    p: &TransportRekeyPayload,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(TRANSPORT_REKEY_PAYLOAD_LEN);
+    body.extend_from_slice(&p.epoch.to_be_bytes());
+    body.extend_from_slice(&p.boot_id);
+    body.extend_from_slice(&p.nonce.to_be_bytes());
+    encode_with_headroom(headroom, 0, kind, &body)
+}
+
+pub fn decode_transport_rekey(payload: &[u8]) -> Option<TransportRekeyPayload> {
+    if payload.len() != TRANSPORT_REKEY_PAYLOAD_LEN {
+        return None;
+    }
+    Some(TransportRekeyPayload {
+        epoch: u32::from_be_bytes(payload[0..4].try_into().ok()?),
+        boot_id: payload[4..12].try_into().ok()?,
+        nonce: u64::from_be_bytes(payload[12..20].try_into().ok()?),
+    })
+}
 
 pub fn encode_transport_control(
     headroom: usize,
@@ -361,5 +398,23 @@ mod tests {
         assert_eq!(decoded.session_id, 0x4242_0001);
         assert_eq!(decoded.kind, FrameKind::SealedData);
         assert_eq!(decoded.payload, ciphertext);
+    }
+
+    #[test]
+    fn roundtrip_transport_rekey_offer_and_ack() {
+        let p = TransportRekeyPayload {
+            epoch: 3,
+            boot_id: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            nonce: 0x0123_4567_89ab_cdef,
+        };
+        for kind in [FrameKind::TransportRekeyOffer, FrameKind::TransportRekeyAck] {
+            let buf = encode_transport_rekey(0, kind, &p);
+            let frame = decode(&buf).expect("valid rekey mux frame");
+            assert_eq!(frame.session_id, 0);
+            assert_eq!(frame.kind, kind);
+            assert_eq!(decode_transport_rekey(frame.payload), Some(p));
+        }
+        assert!(decode_transport_rekey(&[0u8; TRANSPORT_REKEY_PAYLOAD_LEN - 1]).is_none());
+        assert!(decode_transport_rekey(&[0u8; TRANSPORT_REKEY_PAYLOAD_LEN + 1]).is_none());
     }
 }
