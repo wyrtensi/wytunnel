@@ -190,10 +190,16 @@ impl UdpObfsTransport {
         self.peer_addr().is_some()
     }
 
+    pub fn is_current_peer(&self, peer: SocketAddr) -> bool {
+        let normalized = normalize_addr_for_socket(peer, self.is_ipv6_socket);
+        self.peer_addr() == Some(normalized)
+    }
+
     /// Updates the learned remote peer address on a roaming server transport.
     ///
-    /// Callers MUST invoke this ONLY after authenticating the inbound packet
-    /// (`open_data_packet` + anti-replay, or `open_control_packet`).
+    /// Callers MUST invoke this ONLY after authenticating AND verifying freshness of the inbound
+    /// packet (`open_data_packet` + anti-replay, verified `TransportPong`/`TransportConfirm`
+    /// challenge response, or cold-start `TransportPing` when `!has_peer()`).
     pub fn update_authenticated_peer(&self, peer: SocketAddr) {
         if !self.allow_peer_roaming {
             return;
@@ -235,6 +241,27 @@ impl UdpObfsTransport {
             self.sock.try_send(payload)
         } else {
             self.sock.try_send_to(payload, peer)
+        }
+    }
+
+    /// Non-blocking packet send to an explicit target `SocketAddr` without modifying the
+    /// active learned `peer`. Used to reply with a fresh `TransportPong` challenge to a
+    /// roaming candidate address before committing [`Self::update_authenticated_peer`].
+    pub fn try_send_packet_to(&self, payload: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let normalized = normalize_addr_for_socket(target, self.is_ipv6_socket);
+        if self.exceeds_outer_mtu(normalized, payload.len()) {
+            let count = self.oversized_drops.fetch_add(1, Ordering::Relaxed) + 1;
+            warn!(
+                "Dropping oversized UDP obfs packet ({} bytes payload, drops={})",
+                payload.len(),
+                count
+            );
+            return Ok(0);
+        }
+        if self.connected {
+            self.sock.try_send(payload)
+        } else {
+            self.sock.try_send_to(payload, normalized)
         }
     }
 

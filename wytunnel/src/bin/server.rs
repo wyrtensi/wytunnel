@@ -364,12 +364,12 @@ async fn main() -> io::Result<()> {
         if symmetric_faketcp {
             let gso = forward::gso(&matches);
             let tun = Tun::create(tun_name, num_cpus, gso)?;
-            if tun[0].name() == l3_cfg.tun_name {
+            if tun[0].name() == l3_io.name() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
                         "--tun and --l3-tun resolved to the same interface name ('{}')",
-                        l3_cfg.tun_name
+                        l3_io.name()
                     ),
                 ));
             }

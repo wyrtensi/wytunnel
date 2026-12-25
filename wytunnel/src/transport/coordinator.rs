@@ -24,6 +24,7 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 const MAX_PENDING_CHALLENGES: usize = 4;
+const MAX_PENDING_ROAM_CHALLENGES: usize = 8;
 const MAX_PENDING_PINGS: usize = 32;
 const RAW_FAILBACK_BURST_PROBES: u8 = 3;
 const RAW_RX_CHANNEL_CAP: usize = 4096;
@@ -52,6 +53,7 @@ pub struct BootHandshakeState {
     pub peer_session_key: Option<SessionKeyMaterial>,
     pub replay: ReplayWindow,
     pending_challenges: Vec<([u8; 8], u64)>,
+    pending_roam_challenges: VecDeque<(SocketAddr, u64)>,
 }
 
 impl BootHandshakeState {
@@ -63,6 +65,7 @@ impl BootHandshakeState {
             peer_session_key: None,
             replay: ReplayWindow::default(),
             pending_challenges: Vec::new(),
+            pending_roam_challenges: VecDeque::new(),
         }
     }
 
@@ -81,11 +84,73 @@ impl BootHandshakeState {
         chal
     }
 
+    /// Issues a one-time liveness challenge bound to a roaming candidate UDP `SocketAddr`.
+    pub fn issue_roam_challenge(&mut self, addr: SocketAddr) -> u64 {
+        if let Some(&(_, existing)) = self
+            .pending_roam_challenges
+            .iter()
+            .find(|(a, _)| *a == addr)
+        {
+            return existing;
+        }
+        let mut chal = rand::random::<u64>();
+        if chal == 0 {
+            chal = 1;
+        }
+        if self.pending_roam_challenges.len() >= MAX_PENDING_ROAM_CHALLENGES {
+            self.pending_roam_challenges.pop_front();
+        }
+        self.pending_roam_challenges.push_back((addr, chal));
+        chal
+    }
+
+    /// Verifies and consumes a one-time roaming challenge bound to `addr`.
+    pub fn verify_and_consume_roam_challenge(&mut self, addr: SocketAddr, echoed: u64) -> bool {
+        if echoed == 0 {
+            return false;
+        }
+        if let Some(pos) = self
+            .pending_roam_challenges
+            .iter()
+            .position(|&(a, c)| a == addr && c == echoed)
+        {
+            self.pending_roam_challenges.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
     fn install_peer(&mut self, psk: &PskMaterial, boot_id: [u8; 8]) {
         self.peer_boot_id = Some(boot_id);
         self.peer_session_key = Some(psk.derive_session_key(self.rx_dir, boot_id));
         self.replay.reset();
         self.pending_challenges.clear();
+        self.pending_roam_challenges.clear();
+    }
+
+    /// Processes an inbound `TransportPing`.
+    /// Returns `(challenge_to_send_in_pong, is_peer_boot_already_accepted, freshly_installed)`.
+    /// Never resets `replay` or `peer_boot_id` unless the peer echoes a live challenge.
+    pub fn on_peer_ping_detailed(
+        &mut self,
+        psk: &PskMaterial,
+        ctrl: &TransportControlPayload,
+    ) -> (u64, bool, bool) {
+        if self.peer_boot_id == Some(ctrl.boot_id) {
+            return (0, true, false);
+        }
+        if ctrl.echoed_challenge != 0
+            && self
+                .pending_challenges
+                .iter()
+                .any(|&(b, c)| b == ctrl.boot_id && c == ctrl.echoed_challenge)
+        {
+            self.install_peer(psk, ctrl.boot_id);
+            return (0, true, true);
+        }
+        let chal = self.issue_challenge(ctrl.boot_id);
+        (chal, false, false)
     }
 
     /// Processes an inbound `TransportPing`.
@@ -96,8 +161,20 @@ impl BootHandshakeState {
         psk: &PskMaterial,
         ctrl: &TransportControlPayload,
     ) -> (u64, bool) {
+        let (chal, accepted, _) = self.on_peer_ping_detailed(psk, ctrl);
+        (chal, accepted)
+    }
+
+    /// Processes an inbound `TransportConfirm`.
+    /// Returns `(accepted, freshly_installed)` where `freshly_installed` is true ONLY when
+    /// `echoed_challenge` matched a live pending challenge for a new `boot_id`.
+    pub fn on_peer_confirm_detailed(
+        &mut self,
+        psk: &PskMaterial,
+        ctrl: &TransportControlPayload,
+    ) -> (bool, bool) {
         if self.peer_boot_id == Some(ctrl.boot_id) {
-            return (0, true);
+            return (true, false);
         }
         if ctrl.echoed_challenge != 0
             && self
@@ -106,29 +183,16 @@ impl BootHandshakeState {
                 .any(|&(b, c)| b == ctrl.boot_id && c == ctrl.echoed_challenge)
         {
             self.install_peer(psk, ctrl.boot_id);
-            return (0, true);
+            return (true, true);
         }
-        let chal = self.issue_challenge(ctrl.boot_id);
-        (chal, false)
+        (false, false)
     }
 
     /// Processes an inbound `TransportConfirm`.
     /// Installs `peer_session_key` and resets the replay window only if `echoed_challenge`
     /// matches a fresh challenge issued for `ctrl.boot_id`.
     pub fn on_peer_confirm(&mut self, psk: &PskMaterial, ctrl: &TransportControlPayload) -> bool {
-        if self.peer_boot_id == Some(ctrl.boot_id) {
-            return true;
-        }
-        if ctrl.echoed_challenge != 0
-            && self
-                .pending_challenges
-                .iter()
-                .any(|&(b, c)| b == ctrl.boot_id && c == ctrl.echoed_challenge)
-        {
-            self.install_peer(psk, ctrl.boot_id);
-            return true;
-        }
-        false
+        self.on_peer_confirm_detailed(psk, ctrl).0
     }
 
     pub fn check_data_seq(&mut self, seq: u64) -> bool {
@@ -741,6 +805,16 @@ impl TxEngine {
         frame_kind: FrameKind,
         ctrl: &TransportControlPayload,
     ) -> bool {
+        self.send_control_with_udp_target(kind, frame_kind, ctrl, None)
+    }
+
+    fn send_control_with_udp_target(
+        &self,
+        kind: TransportKind,
+        frame_kind: FrameKind,
+        ctrl: &TransportControlPayload,
+        override_udp_target: Option<SocketAddr>,
+    ) -> bool {
         let frame = mux::encode_transport_control(0, frame_kind, ctrl);
         if kind == TransportKind::Faketcp && self.cfg.symmetric_faketcp {
             if self
@@ -749,8 +823,17 @@ impl TxEngine {
                 .is_some_and(|c| c.healthy_streams() > 0)
                 && let Some(ref tx) = self.faketcp_tx
             {
-                let wire_len = frame.len();
-                let ok = tx.try_send(frame).is_ok();
+                let Some(sealed) = seal_control_packet(
+                    TransportKind::Faketcp,
+                    self.cfg.cipher,
+                    &self.tx_dir_keys,
+                    &frame,
+                ) else {
+                    return false;
+                };
+                let outer = mux::encode_with_headroom(0, 0, FrameKind::SealedData, &sealed);
+                let wire_len = outer.len();
+                let ok = tx.try_send(outer).is_ok();
                 if ok {
                     self.metrics.record_wire_control_tx(wire_len);
                 }
@@ -762,14 +845,17 @@ impl TxEngine {
             let Some(ref udp) = self.udp_tx else {
                 return false;
             };
-            if !udp.has_peer() {
+            if override_udp_target.is_none() && !udp.has_peer() {
                 return false;
             }
             if let Some(sealed) =
                 seal_control_packet(kind, self.cfg.cipher, &self.tx_dir_keys, &frame)
             {
                 let t0 = Instant::now();
-                let res = udp.try_send_packet(&sealed);
+                let res = match override_udp_target {
+                    Some(target) => udp.try_send_packet_to(&sealed, target),
+                    None => udp.try_send_packet(&sealed),
+                };
                 return self.record_tx_send_result(
                     kind,
                     true,
@@ -1006,7 +1092,12 @@ impl CoordRuntime {
         self.metrics.set_stream_counts(healthy, 0);
     }
 
-    fn handle_control_frame(&mut self, rx_kind: TransportKind, frame: &[u8]) {
+    fn handle_control_frame(
+        &mut self,
+        rx_kind: TransportKind,
+        frame: &[u8],
+        src_addr: Option<SocketAddr>,
+    ) {
         let Some(mux_frame) = mux::decode(frame) else {
             return;
         };
@@ -1017,11 +1108,50 @@ impl CoordRuntime {
 
         match mux_frame.kind {
             FrameKind::TransportPing => {
-                let (b_chal, accepted) = self.rx_handshake.on_peer_ping(&self.tx.cfg.psk, &ctrl);
-                if accepted {
-                    self.active_rx = Some(rx_kind);
-                    self.last_rx_at = Some(now);
-                }
+                let udp_unverified_src = if rx_kind == TransportKind::Udp {
+                    src_addr.filter(|&src| {
+                        self.tx
+                            .udp_tx
+                            .as_ref()
+                            .is_some_and(|u| !u.is_current_peer(src))
+                    })
+                } else {
+                    None
+                };
+                let (mut b_chal, accepted, freshly_installed) = self
+                    .rx_handshake
+                    .on_peer_ping_detailed(&self.tx.cfg.psk, &ctrl);
+
+                let udp_reply_target = if let Some(roam_src) = udp_unverified_src {
+                    if freshly_installed {
+                        if let Some(ref udp) = self.tx.udp_tx {
+                            let had_peer = udp.has_peer();
+                            udp.update_authenticated_peer(roam_src);
+                            if !had_peer && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp)
+                            {
+                                self.send_ping(TransportKind::Udp);
+                            }
+                        }
+                        self.active_rx = Some(rx_kind);
+                        self.last_rx_at = Some(now);
+                        None
+                    } else {
+                        // Never overwrite active `udp.peer` (or touch session liveness) on an
+                        // unverified/replayed TransportPing. Issue a fresh challenge and reply
+                        // directly to `roam_src` until TransportConfirm proves liveness.
+                        if b_chal == 0 {
+                            b_chal = self.rx_handshake.issue_roam_challenge(roam_src);
+                        }
+                        Some(roam_src)
+                    }
+                } else {
+                    if accepted {
+                        self.active_rx = Some(rx_kind);
+                        self.last_rx_at = Some(now);
+                    }
+                    None
+                };
+
                 let pong = TransportControlPayload {
                     probe_id: ctrl.probe_id,
                     tx_transport_id: ctrl.tx_transport_id,
@@ -1032,7 +1162,14 @@ impl CoordRuntime {
                     timestamp_us: ctrl.timestamp_us,
                     inbound_grant: self.metrics.local_outbound_grant(),
                 };
-                if self.fc.is_confirmed() {
+                if let Some(target) = udp_reply_target {
+                    let _ = self.tx.send_control_with_udp_target(
+                        TransportKind::Udp,
+                        FrameKind::TransportPong,
+                        &pong,
+                        Some(target),
+                    );
+                } else if self.fc.is_confirmed() {
                     let _ =
                         self.tx
                             .send_control(self.fc.active_tx, FrameKind::TransportPong, &pong);
@@ -1057,6 +1194,12 @@ impl CoordRuntime {
                         ctrl.probe_id, confirmed_tx
                     );
                     return;
+                }
+                if rx_kind == TransportKind::Udp
+                    && let Some(peer) = src_addr
+                    && let Some(ref udp) = self.tx.udp_tx
+                {
+                    udp.update_authenticated_peer(peer);
                 }
                 self.active_rx = Some(rx_kind);
                 self.last_rx_at = Some(now);
@@ -1114,11 +1257,58 @@ impl CoordRuntime {
                 }
             }
             FrameKind::TransportConfirm => {
+                let roam_verified = if rx_kind == TransportKind::Udp {
+                    src_addr.is_some_and(|src| {
+                        self.rx_handshake
+                            .verify_and_consume_roam_challenge(src, ctrl.echoed_challenge)
+                    })
+                } else {
+                    false
+                };
                 let was_installed = self.rx_handshake.peer_boot_id == Some(ctrl.boot_id);
-                if self.rx_handshake.on_peer_confirm(&self.tx.cfg.psk, &ctrl) {
+                let (accepted, freshly_installed) = self
+                    .rx_handshake
+                    .on_peer_confirm_detailed(&self.tx.cfg.psk, &ctrl);
+                let udp_unverified_src = if rx_kind == TransportKind::Udp {
+                    src_addr.filter(|&src| {
+                        self.tx
+                            .udp_tx
+                            .as_ref()
+                            .is_some_and(|u| !u.is_current_peer(src))
+                    })
+                } else {
+                    None
+                };
+                if let Some(roam_src) = udp_unverified_src {
+                    if freshly_installed || roam_verified {
+                        let mut trigger_cold_ping = false;
+                        if let Some(ref udp) = self.tx.udp_tx {
+                            let had_peer = udp.has_peer();
+                            udp.update_authenticated_peer(roam_src);
+                            trigger_cold_ping = !had_peer
+                                && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp);
+                        }
+                        self.active_rx = Some(rx_kind);
+                        self.last_rx_at = Some(now);
+                        if !was_installed && freshly_installed {
+                            info!(
+                                "Installed peer session key for boot_id={:02x?} via {:?}",
+                                ctrl.boot_id, rx_kind
+                            );
+                        }
+                        if trigger_cold_ping {
+                            self.send_ping(TransportKind::Udp);
+                        }
+                    } else {
+                        debug!(
+                            "Ignoring replayed or unchallenged UDP TransportConfirm from {roam_src}"
+                        );
+                        return;
+                    }
+                } else if accepted || roam_verified {
                     self.active_rx = Some(rx_kind);
                     self.last_rx_at = Some(now);
-                    if !was_installed {
+                    if !was_installed && freshly_installed {
                         info!(
                             "Installed peer session key for boot_id={:02x?} via {:?}",
                             ctrl.boot_id, rx_kind
@@ -1142,14 +1332,8 @@ impl CoordRuntime {
             if let Some(pt) =
                 open_control_packet(rx_kind, self.tx.cfg.cipher, &self.rx_dir_keys, pkt)
             {
-                if rx_kind == TransportKind::Udp
-                    && let Some(peer) = src_addr
-                    && let Some(ref udp) = self.tx.udp_tx
-                {
-                    udp.update_authenticated_peer(peer);
-                }
                 self.metrics.record_wire_control_rx(pkt.len());
-                self.handle_control_frame(rx_kind, &pt);
+                self.handle_control_frame(rx_kind, &pt, src_addr);
             }
             return;
         }
@@ -1206,10 +1390,24 @@ impl CoordRuntime {
         };
         match mux_frame.kind {
             FrameKind::TransportPing | FrameKind::TransportPong | FrameKind::TransportConfirm => {
-                self.metrics.record_wire_control_rx(frame.len());
-                self.handle_control_frame(TransportKind::Faketcp, frame);
+                trace!(
+                    "Rejecting unauthenticated cleartext FakeTCP control frame {:?}",
+                    mux_frame.kind
+                );
             }
             FrameKind::SealedData => {
+                if is_control_packet(TransportKind::Faketcp, mux_frame.payload) {
+                    if let Some(pt) = open_control_packet(
+                        TransportKind::Faketcp,
+                        self.tx.cfg.cipher,
+                        &self.rx_dir_keys,
+                        mux_frame.payload,
+                    ) {
+                        self.metrics.record_wire_control_rx(frame.len());
+                        self.handle_control_frame(TransportKind::Faketcp, &pt, None);
+                    }
+                    return;
+                }
                 let Some(ref peer_session) = self.rx_handshake.peer_session_key else {
                     trace!(
                         "Dropping sealed FakeTCP data frame before peer 1-RTT boot handshake completes"
@@ -2118,9 +2316,11 @@ mod tests {
         let srv_m = Metrics::new("server", "l3", false, None, 1);
 
         // Wire tap relaying frames between client and server symmetric FakeTCP bridges,
-        // capturing outbound data frames for plaintext/tamper/replay assertions.
+        // asserting all wire frames are sealed (no cleartext control frames) and capturing
+        // outbound data frames for plaintext/tamper/replay assertions.
         let captured_tx = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let srv_rx_inject = srv_bridge.rx_tx.clone();
+        let cli_rx_inject = cli_bridge.rx_tx.clone();
         let tap_frames = captured_tx.clone();
         let mut cli_tx_rx = cli_bridge.tx_rx;
         let mut srv_tx_rx = srv_bridge.tx_rx;
@@ -2131,14 +2331,26 @@ mod tests {
             loop {
                 tokio::select! {
                     Some(f) = cli_tx_rx.recv() => {
-                        if let Some(m) = mux::decode(&f)
-                            && matches!(m.kind, FrameKind::Data | FrameKind::SealedData)
-                        {
-                            tap_frames.lock().await.push(f.clone());
+                        if let Some(m) = mux::decode(&f) {
+                            assert_eq!(
+                                m.kind,
+                                FrameKind::SealedData,
+                                "symmetric FakeTCP must seal both control and data frames"
+                            );
+                            if !is_control_packet(TransportKind::Faketcp, m.payload) {
+                                tap_frames.lock().await.push(f.clone());
+                            }
                         }
                         let _ = srv_rx_tx.send(f).await;
                     }
                     Some(f) = srv_tx_rx.recv() => {
+                        if let Some(m) = mux::decode(&f) {
+                            assert_eq!(
+                                m.kind,
+                                FrameKind::SealedData,
+                                "symmetric FakeTCP server must seal both control and data frames"
+                            );
+                        }
                         let _ = cli_rx_tx.send(f).await;
                     }
                     _ = relay_sd.cancelled() => return,
@@ -2226,7 +2438,66 @@ mod tests {
         let downgrade = mux::encode_with_headroom(0, 77, FrameKind::Data, b"cleartext-downgrade");
         srv_rx_inject.send(downgrade).await.unwrap();
 
-        // Send a fresh follow-up packet and confirm ONLY the fresh packet arrives (proving all 3 bad frames were dropped).
+        // 4. Forged cleartext control frames (boot_id bounce to reset replay/overwrite session key,
+        //    and forged TransportPong trying to inject a 10 pps InboundGrant) MUST be rejected.
+        let forged_ping = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 999,
+                tx_transport_id: TransportKind::Faketcp.as_u8(),
+                rx_transport_id: TransportKind::Faketcp.as_u8(),
+                boot_id: [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4],
+                challenge: 12345,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        srv_rx_inject.send(forged_ping).await.unwrap();
+        let forged_confirm = mux::encode_transport_control(
+            0,
+            FrameKind::TransportConfirm,
+            &TransportControlPayload {
+                probe_id: 999,
+                tx_transport_id: TransportKind::Faketcp.as_u8(),
+                rx_transport_id: TransportKind::Faketcp.as_u8(),
+                boot_id: [0xde, 0xad, 0xbe, 0xef, 1, 2, 3, 4],
+                challenge: 0,
+                echoed_challenge: 12345,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        srv_rx_inject.send(forged_confirm).await.unwrap();
+        // Also attempt replay right after forged control bounce.
+        srv_rx_inject.send(wire_frame.clone()).await.unwrap();
+
+        let forged_pong = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPong,
+            &TransportControlPayload {
+                probe_id: 1,
+                tx_transport_id: TransportKind::Faketcp.as_u8(),
+                rx_transport_id: TransportKind::Faketcp.as_u8(),
+                boot_id: [0xaa; 8],
+                challenge: 0,
+                echoed_challenge: 1,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: Some([0x00, 0x01, 0x00, 0x01]),
+            },
+        );
+        cli_rx_inject.send(forged_pong).await.unwrap();
+        time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            cli_m.peer_inbound_grant(),
+            None,
+            "forged cleartext TransportPong must not inject peer_inbound_grant"
+        );
+
+        // Send a fresh follow-up packet and confirm ONLY the fresh packet arrives
+        // (proving tamper, replay, downgrade, and forged cleartext control frames were all dropped
+        // and peer_session_key was NOT overwritten).
         let followup = b"fresh-authenticated-followup".to_vec();
         cli_h.push_outbound(77, followup.clone()).await.unwrap();
         let next_delivered = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
@@ -2349,5 +2620,299 @@ mod tests {
         shutdown.cancel();
         srv_task.await.unwrap().unwrap();
         cli_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_obfs_roaming_rejects_replayed_control_packets_and_accepts_fresh_roam() {
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+        let server_addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), udp_port);
+
+        let psk = PskMaterial::from_bytes([0x7c; 32]);
+        let c2s_keys = psk.for_direction(Direction::ClientToServer);
+        let s2c_keys = psk.for_direction(Direction::ServerToClient);
+        let srv_cfg = CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Udp],
+            rx_candidates: vec![TransportKind::Udp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            udp_port,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+        };
+
+        let shutdown = CancellationToken::new();
+        let (srv_io, srv_h) = MemoryPacketIo::pair(16);
+        let srv_m = Metrics::new("server", "l3", false, None, 1);
+        let srv_task = tokio::spawn(run_coordinator(
+            "server-udp-roam",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            srv_cfg,
+            None,
+            srv_m.clone(),
+            shutdown.clone(),
+        ));
+        time::sleep(Duration::from_millis(40)).await;
+
+        // Establish a real authenticated client session from socket A1 and capture its control packets.
+        let sock_a1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let boot_a1 = [0x11u8; 8];
+        let ping_a1 = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 1,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: boot_a1,
+                challenge: 0x1111_2222,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        let sealed_ping_a1 = seal_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            c2s_keys,
+            &ping_a1,
+        )
+        .unwrap();
+        sock_a1.send_to(&sealed_ping_a1, server_addr).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (n, _) = time::timeout(Duration::from_secs(2), sock_a1.recv_from(&mut buf))
+            .await
+            .expect("A1 did not receive TransportPong")
+            .unwrap();
+        let pong_pt = open_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            s2c_keys,
+            &buf[..n],
+        )
+        .expect("valid sealed TransportPong");
+        let pong_ctrl = mux::decode_transport_control(mux::decode(&pong_pt).unwrap().payload)
+            .expect("valid TransportPong payload");
+        assert_ne!(pong_ctrl.challenge, 0);
+
+        let confirm_a1 = mux::encode_transport_control(
+            0,
+            FrameKind::TransportConfirm,
+            &TransportControlPayload {
+                probe_id: pong_ctrl.probe_id,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: boot_a1,
+                challenge: 0,
+                echoed_challenge: pong_ctrl.challenge,
+                timestamp_us: pong_ctrl.timestamp_us,
+                inbound_grant: None,
+            },
+        );
+        let sealed_confirm_a1 = seal_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            c2s_keys,
+            &confirm_a1,
+        )
+        .unwrap();
+        sock_a1
+            .send_to(&sealed_confirm_a1, server_addr)
+            .await
+            .unwrap();
+
+        // Wait for server's TransportPing to A1 and answer with a valid TransportPong (captured for replay).
+        let (n_ping, _) = time::timeout(Duration::from_secs(2), sock_a1.recv_from(&mut buf))
+            .await
+            .expect("A1 did not receive server TransportPing")
+            .unwrap();
+        let srv_ping_pt = open_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            s2c_keys,
+            &buf[..n_ping],
+        )
+        .unwrap();
+        let srv_ping_ctrl =
+            mux::decode_transport_control(mux::decode(&srv_ping_pt).unwrap().payload).unwrap();
+        let pong_to_srv = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPong,
+            &TransportControlPayload {
+                probe_id: srv_ping_ctrl.probe_id,
+                tx_transport_id: srv_ping_ctrl.tx_transport_id,
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: boot_a1,
+                challenge: 0,
+                echoed_challenge: srv_ping_ctrl.challenge,
+                timestamp_us: srv_ping_ctrl.timestamp_us,
+                inbound_grant: None,
+            },
+        );
+        let sealed_pong_a1 = seal_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            c2s_keys,
+            &pong_to_srv,
+        )
+        .unwrap();
+        sock_a1.send_to(&sealed_pong_a1, server_addr).await.unwrap();
+        time::sleep(Duration::from_millis(50)).await;
+
+        // Attacker at A_evil replays all 3 captured valid control packets (Ping, Confirm, Pong).
+        let sock_evil = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock_evil
+            .send_to(&sealed_ping_a1, server_addr)
+            .await
+            .unwrap();
+        sock_evil
+            .send_to(&sealed_confirm_a1, server_addr)
+            .await
+            .unwrap();
+        sock_evil
+            .send_to(&sealed_pong_a1, server_addr)
+            .await
+            .unwrap();
+        // Drain the unverified challenge Pong sent to A_evil (which A_evil cannot answer without PSK).
+        let _ = time::timeout(Duration::from_millis(200), sock_evil.recv_from(&mut buf)).await;
+
+        // Push server->client data: MUST still arrive at A1, NEVER diverted to A_evil!
+        srv_h
+            .push_outbound(55, b"still-for-a1".to_vec())
+            .await
+            .unwrap();
+        let mut a1_got_data = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok((n_pkt, _))) =
+                time::timeout(Duration::from_millis(200), sock_a1.recv_from(&mut buf)).await
+                && !is_control_packet(TransportKind::Udp, &buf[..n_pkt])
+            {
+                a1_got_data = true;
+                break;
+            }
+        }
+        assert!(
+            a1_got_data,
+            "replayed control packets from attacker hijacked server UDP peer away from A1"
+        );
+        let evil_got_data =
+            time::timeout(Duration::from_millis(150), sock_evil.recv_from(&mut buf))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|(n_pkt, _)| !is_control_packet(TransportKind::Udp, &buf[..n_pkt]));
+        assert!(
+            !evil_got_data,
+            "attacker socket must not receive server data"
+        );
+
+        // Now legitimate client roams to A2 (same boot_id) and completes the 1-RTT roam challenge!
+        let sock_a2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let ping_a2 = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 2,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: boot_a1,
+                challenge: 0x3333_4444,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        let sealed_ping_a2 = seal_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            c2s_keys,
+            &ping_a2,
+        )
+        .unwrap();
+        sock_a2.send_to(&sealed_ping_a2, server_addr).await.unwrap();
+
+        let (n_roam_pong, _) = time::timeout(Duration::from_secs(2), sock_a2.recv_from(&mut buf))
+            .await
+            .expect("A2 did not receive roaming challenge Pong")
+            .unwrap();
+        let roam_pong_pt = open_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            s2c_keys,
+            &buf[..n_roam_pong],
+        )
+        .unwrap();
+        let roam_pong_ctrl =
+            mux::decode_transport_control(mux::decode(&roam_pong_pt).unwrap().payload).unwrap();
+        assert_ne!(
+            roam_pong_ctrl.challenge, 0,
+            "server must issue non-zero roam challenge for new UDP SocketAddr"
+        );
+
+        let roam_confirm = mux::encode_transport_control(
+            0,
+            FrameKind::TransportConfirm,
+            &TransportControlPayload {
+                probe_id: roam_pong_ctrl.probe_id,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: boot_a1,
+                challenge: 0,
+                echoed_challenge: roam_pong_ctrl.challenge,
+                timestamp_us: roam_pong_ctrl.timestamp_us,
+                inbound_grant: None,
+            },
+        );
+        let sealed_roam_confirm = seal_control_packet(
+            TransportKind::Udp,
+            CipherMode::ChaCha20Poly1305,
+            c2s_keys,
+            &roam_confirm,
+        )
+        .unwrap();
+        sock_a2
+            .send_to(&sealed_roam_confirm, server_addr)
+            .await
+            .unwrap();
+        time::sleep(Duration::from_millis(50)).await;
+
+        // Server->client data MUST now flow to A2!
+        srv_h
+            .push_outbound(55, b"roamed-to-a2".to_vec())
+            .await
+            .unwrap();
+        let mut a2_got_data = false;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if let Ok(Ok((n_pkt, _))) =
+                time::timeout(Duration::from_millis(200), sock_a2.recv_from(&mut buf)).await
+                && !is_control_packet(TransportKind::Udp, &buf[..n_pkt])
+            {
+                a2_got_data = true;
+                break;
+            }
+        }
+        assert!(
+            a2_got_data,
+            "server did not migrate UDP peer to verified A2"
+        );
+
+        shutdown.cancel();
+        srv_task.await.unwrap().unwrap();
     }
 }

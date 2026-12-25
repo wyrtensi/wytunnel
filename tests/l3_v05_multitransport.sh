@@ -209,6 +209,8 @@ PIDS+=("$!")
 
 wait_json_field "${NS_CLI}" "${TMP_DIR}/cli_ftcp.sock" \
   'd["mode"]=="l3" and d["activeTxTransport"]=="faketcp" and d["activeRxTransport"]=="faketcp" and d["healthyStreams"]>=1' 15
+wait_json_field "${NS_SRV}" "${TMP_DIR}/srv_ftcp.sock" \
+  'd["mode"]=="l3" and d["activeTxTransport"]=="faketcp" and d["activeRxTransport"]=="faketcp" and d["healthyStreams"]>=1' 15
 
 ip netns exec "${NS_CLI}" ping -c 3 -i 0.1 -W 2 10.240.0.2 >/dev/null
 ip netns exec "${NS_CLI}" ping -6 -c 3 -i 0.1 -W 2 fd00:240::2 >/dev/null
@@ -320,17 +322,17 @@ wait_json_field "${NS_CLI}" "${TMP_DIR}/cli_udp.sock" \
 ip netns exec "${NS_CLI}" ping -c 3 -i 0.1 -M do -s 1252 -W 2 10.240.0.2 >/dev/null
 ip netns exec "${NS_CLI}" ping -6 -c 3 -i 0.1 -W 2 fd00:240::2 >/dev/null
 
-# Verify piggybacked InboundGrant propagated from server to client status JSON.
-srv_udp_status="$(fetch_status "${NS_SRV}" "${TMP_DIR}/srv_udp.sock")"
-cli_udp_status="$(fetch_status "${NS_CLI}" "${TMP_DIR}/cli_udp.sock")"
-python3 - "${srv_udp_status}" "${cli_udp_status}" <<'PY'
+# Wait for piggybacked InboundGrant to converge after server RTT-adjusted grant refresh (2s probe tick).
+grant_ok=0
+for _ in $(seq 1 24); do
+  srv_udp_status="$(fetch_status "${NS_SRV}" "${TMP_DIR}/srv_udp.sock")"
+  cli_udp_status="$(fetch_status "${NS_CLI}" "${TMP_DIR}/cli_udp.sock")"
+  if python3 - "${srv_udp_status}" "${cli_udp_status}" <<'PY'
 import json, sys
 srv = json.loads(sys.argv[1])
 cli = json.loads(sys.argv[2])
-assert srv["localOutboundGrant"] is not None, f"server localOutboundGrant missing: {srv}"
-assert cli["peerInboundGrant"] == srv["localOutboundGrant"], (
-    f"client peerInboundGrant {cli['peerInboundGrant']!r} != server localOutboundGrant {srv['localOutboundGrant']!r}"
-)
+if srv["localOutboundGrant"] is None or cli["peerInboundGrant"] != srv["localOutboundGrant"]:
+    sys.exit(1)
 raw = bytes.fromhex(cli["peerInboundGrant"])
 rate_pps = int.from_bytes(raw[0:2], "big") * 10
 win_pkts = int.from_bytes(raw[2:4], "big")
@@ -338,6 +340,18 @@ assert rate_pps == 2000, f"expected 2000 pps grant, got {rate_pps}"
 assert win_pkts >= 1, f"expected window_pkts >= 1, got {win_pkts}"
 print(f"  PASS: InboundGrant piggybacked cleanly ({cli['peerInboundGrant']} -> {rate_pps} pps, window={win_pkts})")
 PY
+  then
+    grant_ok=1
+    break
+  fi
+  sleep 0.25
+done
+if (( grant_ok == 0 )); then
+  echo "FAIL: client peerInboundGrant did not converge to server localOutboundGrant" >&2
+  fetch_status "${NS_SRV}" "${TMP_DIR}/srv_udp.sock" >&2 || true
+  fetch_status "${NS_CLI}" "${TMP_DIR}/cli_udp.sock" >&2 || true
+  exit 1
+fi
 
 # Verify ZERO SOCK_RAW / AF_PACKET fds held by client and server in UDP transport mode.
 for pair in "${NS_CLI}:${CLI_UDP_PID}:client" "${NS_SRV}:${SRV_UDP_PID}:server"; do
