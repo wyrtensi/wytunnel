@@ -7,7 +7,9 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce, XChaCha20Poly1305, XNonce};
 use rand::RngCore;
 
 pub const IPV4_HDR_LEN: usize = 20;
+pub const IPV6_HDR_LEN: usize = 40;
 pub const TCP_HDR_LEN: usize = 20;
+pub const UDP_HDR_LEN: usize = 8;
 pub const OUTER_MTU_MAX: usize = 1500;
 pub const AEAD_IV_LEN: usize = 8;
 pub const AEAD_TAG_LEN: usize = 16;
@@ -20,15 +22,16 @@ pub const fn transport_header_len(kind: TransportKind) -> usize {
         TransportKind::Esp => 8,     // SPI(4) + Seq(4)
         TransportKind::L2tpv3 => 16, // SessionID(4) + Cookie(8) + Seq(4)
         TransportKind::Faketcp => 8, // Tag(4) + Seq(4) inside TCP payload
+        TransportKind::Udp => 8,     // Tag(4) + Seq(4) inside UDP payload
     }
 }
 
 pub const fn max_inner_payload_len(kind: TransportKind, cipher: CipherMode) -> usize {
     let outer = IPV4_HDR_LEN
-        + if matches!(kind, TransportKind::Faketcp) {
-            TCP_HDR_LEN
-        } else {
-            0
+        + match kind {
+            TransportKind::Faketcp => TCP_HDR_LEN,
+            TransportKind::Udp => UDP_HDR_LEN,
+            TransportKind::Esp | TransportKind::L2tpv3 => 0,
         };
     let hdr = transport_header_len(kind);
     let crypto = match cipher {
@@ -36,6 +39,34 @@ pub const fn max_inner_payload_len(kind: TransportKind, cipher: CipherMode) -> u
         CipherMode::None => NONE_MAC_LEN,
     };
     OUTER_MTU_MAX - outer - hdr - crypto
+}
+
+/// Maximum inner L3 IP packet payload carried inside symmetric FakeTCP `FrameKind::SealedData`.
+///
+/// Overhead breakdown (1500B outer MTU):
+/// - Outer IPv4 (20B) or IPv6 (40B) + Outer TCP (20B)
+/// - Outer `FrameKind::SealedData` mux header (6B)
+/// - `TransportKind::Faketcp` wire header (8B: tag + seq32)
+/// - AEAD IV (8B) + Tag (16B) for `ChaCha20Poly1305` (or 8B MAC for `None`)
+/// - Inner `FrameKind::Data` mux header (6B)
+///
+/// Yields 1416B over IPv4 / 1396B over IPv6 with `ChaCha20Poly1305`.
+pub const fn max_symmetric_faketcp_sealed_inner_payload_len(
+    cipher: CipherMode,
+    ipv6_outer: bool,
+) -> usize {
+    let outer_ip = if ipv6_outer {
+        IPV6_HDR_LEN
+    } else {
+        IPV4_HDR_LEN
+    };
+    let outer = outer_ip + TCP_HDR_LEN + crate::mux::MUX_HEADER_LEN;
+    let hdr = transport_header_len(TransportKind::Faketcp);
+    let crypto = match cipher {
+        CipherMode::ChaCha20Poly1305 => AEAD_IV_LEN + AEAD_TAG_LEN,
+        CipherMode::None => NONE_MAC_LEN,
+    };
+    OUTER_MTU_MAX - outer - hdr - crypto - crate::mux::MUX_HEADER_LEN
 }
 
 fn write_transport_header(
@@ -54,7 +85,7 @@ fn write_transport_header(
             dst.extend_from_slice(&dir_keys.l2tp_cookie.to_be_bytes());
             dst.extend_from_slice(&seq32.to_be_bytes());
         }
-        TransportKind::Faketcp => {
+        TransportKind::Faketcp | TransportKind::Udp => {
             dst.extend_from_slice(&dir_keys.utcp_tag.to_be_bytes());
             dst.extend_from_slice(&seq32.to_be_bytes());
         }
@@ -86,7 +117,7 @@ fn verify_and_extract_seq32(
             }
             Some(u32::from_be_bytes(packet[12..16].try_into().ok()?))
         }
-        TransportKind::Faketcp => {
+        TransportKind::Faketcp | TransportKind::Udp => {
             let tag = u32::from_be_bytes(packet[0..4].try_into().ok()?);
             if tag != dir_keys.utcp_tag {
                 return None;
@@ -307,6 +338,7 @@ mod tests {
             TransportKind::Esp,
             TransportKind::L2tpv3,
             TransportKind::Faketcp,
+            TransportKind::Udp,
         ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 assert!(max_inner_payload_len(kind, cipher) >= 1400);
@@ -319,6 +351,18 @@ mod tests {
                 assert_eq!(opened, payload);
             }
         }
+        assert_eq!(
+            max_inner_payload_len(TransportKind::Udp, CipherMode::ChaCha20Poly1305),
+            1440
+        );
+        assert_eq!(
+            max_symmetric_faketcp_sealed_inner_payload_len(CipherMode::ChaCha20Poly1305, false),
+            1416
+        );
+        assert_eq!(
+            max_symmetric_faketcp_sealed_inner_payload_len(CipherMode::ChaCha20Poly1305, true),
+            1396
+        );
     }
 
     #[test]
@@ -333,6 +377,7 @@ mod tests {
             TransportKind::Esp,
             TransportKind::L2tpv3,
             TransportKind::Faketcp,
+            TransportKind::Udp,
         ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 let pkt = seal_data_packet(kind, cipher, c2s, &sess_c2s, 1, b"secret-data")
@@ -361,6 +406,7 @@ mod tests {
             TransportKind::Esp,
             TransportKind::L2tpv3,
             TransportKind::Faketcp,
+            TransportKind::Udp,
         ] {
             for cipher in [CipherMode::ChaCha20Poly1305, CipherMode::None] {
                 let pkt = seal_control_packet(kind, cipher, c2s, ctrl).expect("seal control");

@@ -85,7 +85,7 @@ pub fn args() -> [Arg; 4] {
             .help("Enables forward error correction: after every K packets, M parity packets are \
                    sent so that up to M lost packets can be recovered by the peer. \
                    Must be enabled on both ends, K:M can differ per direction. \
-                   Reduce the WireGuard MTU by another 10 bytes when enabled"),
+                   Reduce the inner UDP tunnel MTU by another 10 bytes when enabled"),
         Arg::new("fec_timeout")
             .long("fec-timeout")
             .required(false)
@@ -2027,7 +2027,7 @@ mod tests {
 
     #[test]
     fn peer_without_fec() {
-        // WireGuard packets start with their type, 1 to 4, followed by 3 zero bytes
+        // Encapsulated inner UDP tunnel packets starting with a 1..=4 type byte and 3 zero bytes
         let mut decoder = Decoder::default();
         let mut mismatch = 0;
         for i in 0..20u8 {

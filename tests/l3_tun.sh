@@ -33,18 +33,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== [1/4] L3 guard rejections (cipher=none, FEC, fallback, FakeTCP) ==="
+echo "=== [1/4] L3 guard rejections (cipher=none, FEC, missing PSK, colliding TUN names) ==="
 if "${CLIENT_BIN}" --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --peer-ip 10.99.1.2 --transport esp --cipher none --psk-file "${PSK_FILE}" >/dev/null 2>&1; then
   echo "FAIL: --cipher none must be rejected in L3 mode" >&2; exit 1
 fi
 if "${CLIENT_BIN}" --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --peer-ip 10.99.1.2 --transport esp --fec 4:1 --psk-file "${PSK_FILE}" >/dev/null 2>&1; then
-  echo "FAIL: --fec must be rejected in L3 pilot mode" >&2; exit 1
+  echo "FAIL: --fec must be rejected in L3 mode" >&2; exit 1
 fi
-if "${CLIENT_BIN}" --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --peer-ip 10.99.1.2 --transport esp --fallback-transport l2tpv3 --psk-file "${PSK_FILE}" >/dev/null 2>&1; then
-  echo "FAIL: --fallback-transport must be rejected in L3 pilot mode" >&2; exit 1
+if "${CLIENT_BIN}" --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --peer-ip 10.99.1.2 --transport esp >/dev/null 2>&1; then
+  echo "FAIL: missing --psk/--psk-file must be rejected in L3 mode" >&2; exit 1
 fi
-if "${CLIENT_BIN}" --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --peer-ip 10.99.1.2 --transport faketcp --psk-file "${PSK_FILE}" >/dev/null 2>&1; then
-  echo "FAIL: faketcp must be rejected in L3 pilot mode" >&2; exit 1
+if "${CLIENT_BIN}" --tun wl3c --l3-tun wl3c --l3-local 10.240.0.1 --l3-peer 10.240.0.2 --remote 10.99.1.2:14567 --transport faketcp --psk-file "${PSK_FILE}" >/dev/null 2>&1; then
+  echo "FAIL: identical --tun and --l3-tun names must be rejected" >&2; exit 1
 fi
 echo "  PASS: all forbidden L3 configurations rejected"
 

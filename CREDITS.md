@@ -9,7 +9,7 @@ WyTunnel builds directly upon the pioneering open-source work of the `phantun` a
 - **`oexi` — [`oexi/phantun`](https://github.com/oexi/phantun)**
   - eBPF `clsact` in-kernel NIC offload (`offload.bpf.c`, `offload/`), SIMD Reed-Solomon FEC (`fec.rs`), GSO/GRO batching (`udp.rs`, `tun.rs`), `4 MiB` UDP receive buffers, post-handshake conntrack window `ACK` fix, `PSH` handling, and handshake loss resilience.
 - **Jacques De SAGAN (`sagan`) — [`sagan/phantun`](https://github.com/sagan/phantun)**
-  - Randomized initial TCP sequence numbers (ISN), `--handshake-packet-data` (lenient Base64 decoder) & `--filter-handshake` DPI hardening, and `--fwmark` support.
+  - Randomized initial TCP sequence numbers (ISN), `--handshake-packet-data` (lenient Base64 decoder) & `--filter-handshake` framing customization, and `--fwmark` support.
 - **`b1gbr0` — [`b1gbr0/phantun`](https://github.com/b1gbr0/phantun)** (+ Andrea Daoud for initial TCP keepalive support)
   - Generation-tracked session lifecycle (`session.rs`), incoming-packet-anchored TCP keepalive scheduler (`keepalive.rs`), clean I/O error teardown, and structured termination logging.
 - **`mYmNeo` (`thomassong`) — [`mYmNeo/phantun`](https://github.com/mYmNeo/phantun)**

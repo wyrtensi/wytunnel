@@ -4,6 +4,8 @@
 //! memory footprint (< 200 KiB RSS, zero external HTTP crate dependencies).
 
 use crate::fec::FecConfig;
+use crate::l3::budget::BudgetObserver;
+use crate::l3::confidence::DiagEventLogger;
 use crate::transport::{CipherMode, TransportKind};
 use log::{debug, info, warn};
 use std::fs;
@@ -11,7 +13,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -23,6 +25,64 @@ use wytunnel_faketcp::StackStats;
 const MAX_METRICS_CONCURRENT_CONNS: usize = 16;
 const METRICS_CONN_TIMEOUT: Duration = Duration::from_secs(2);
 const METRICS_MAX_REQ_BYTES: usize = 4096;
+const GRANT_VALID_BIT: u64 = 1u64 << 63;
+
+pub const US_HIST_BUCKETS: usize = 16;
+
+/// Lock-free log2 microsecond latency histogram for opt-in TX/RX diagnostics (`WYTUNNEL_TX_HIST=1`).
+pub struct UsHist {
+    buckets: [AtomicU64; US_HIST_BUCKETS],
+    count: AtomicU64,
+    sum_us: AtomicU64,
+    max_us: AtomicU64,
+}
+
+impl Default for UsHist {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UsHist {
+    pub fn new() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record(&self, us: u64) {
+        let idx = if us == 0 {
+            0
+        } else {
+            (64 - us.leading_zeros() as usize).min(US_HIST_BUCKETS - 1)
+        };
+        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_us.fetch_add(us, Ordering::Relaxed);
+        self.max_us.fetch_max(us, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub fn to_json(&self) -> String {
+        let count = self.count.load(Ordering::Relaxed);
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let max_us = self.max_us.load(Ordering::Relaxed);
+        let b_str = self
+            .buckets
+            .iter()
+            .map(|a| a.load(Ordering::Relaxed).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{\"count\":{count},\"sumUs\":{sum_us},\"maxUs\":{max_us},\"buckets\":[{b_str}]}}")
+    }
+}
 
 /// FakeTCP initiation mode for pool transport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +150,8 @@ impl StreamDirection {
 /// Shared atomic runtime metrics updated across direct or pool data paths.
 pub struct Metrics {
     started_at: Instant,
+    pid: u32,
+    boot_id: u64,
     role: &'static str,
     mode: &'static str,
     ebpf_enabled: bool,
@@ -128,6 +190,7 @@ pub struct Metrics {
     cipher_mode: AtomicU8,
     transport_failovers_total: AtomicU64,
     transport_failbacks_total: AtomicU64,
+    rekeys_completed: AtomicU64,
     downlink_queue_drops_full: AtomicU64,
     downlink_queue_drops_closed: AtomicU64,
     raw_rx_queue_drops_full: AtomicU64,
@@ -146,7 +209,47 @@ pub struct Metrics {
     l3_fragment_drops: AtomicU64,
     l3_oversized_drops: AtomicU64,
     l3_policy_drops: AtomicU64,
+    l3_policy_version: AtomicU64,
+    l3_policy_hwm_version: AtomicU64,
+    l3_policy_state_errors: AtomicU64,
+    l3_policy_state_ok: AtomicBool,
     l3_tun_write_drops: AtomicU64,
+    wire_data_tx_packets: AtomicU64,
+    wire_data_tx_bytes: AtomicU64,
+    wire_data_rx_packets: AtomicU64,
+    wire_data_rx_bytes: AtomicU64,
+    wire_control_tx_packets: AtomicU64,
+    wire_control_tx_bytes: AtomicU64,
+    wire_control_rx_packets: AtomicU64,
+    wire_control_rx_bytes: AtomicU64,
+    wire_fec_tx_packets: AtomicU64,
+    wire_fec_tx_bytes: AtomicU64,
+    dp_queue_enqueued: AtomicU64,
+    dp_queue_dequeued: AtomicU64,
+    dp_queue_policy_rechecked: AtomicU64,
+    dp_queue_cancelled: AtomicU64,
+    dp_queue_dispatched: AtomicU64,
+    dp_queue_drop_capacity: AtomicU64,
+    dp_queue_drop_aqm: AtomicU64,
+    dp_queue_drop_age: AtomicU64,
+    dp_queue_drop_policy: AtomicU64,
+    egress_verified_packets: AtomicU64,
+    egress_rejected_packets: AtomicU64,
+    rust_pacer_packets: AtomicU64,
+    rust_pacer_bytes: AtomicU64,
+    rust_pacer_delayed: AtomicU64,
+    l3_tx_ipv4_udp_packets: AtomicU64,
+    l3_tx_ipv4_icmp_packets: AtomicU64,
+    l3_tx_ipv4_other_packets: AtomicU64,
+    tx_hist_enabled: AtomicBool,
+    tx_prep_hist: UsHist,
+    tx_send_hist: UsHist,
+    rx_proc_hist: UsHist,
+    peer_inbound_grant: AtomicU64,
+    local_outbound_grant: AtomicU64,
+    adaptive_ingress_pps: AtomicU64,
+    budget_observer: OnceLock<Arc<BudgetObserver>>,
+    diag_logger: OnceLock<Arc<DiagEventLogger>>,
     stack: OnceLock<Arc<StackStats>>,
 }
 
@@ -160,6 +263,8 @@ impl Metrics {
     ) -> Arc<Self> {
         Arc::new(Self {
             started_at: Instant::now(),
+            pid: std::process::id(),
+            boot_id: rand::random::<u64>(),
             role,
             mode,
             ebpf_enabled,
@@ -195,6 +300,7 @@ impl Metrics {
             cipher_mode: AtomicU8::new(CipherMode::ChaCha20Poly1305.as_u8()),
             transport_failovers_total: AtomicU64::new(0),
             transport_failbacks_total: AtomicU64::new(0),
+            rekeys_completed: AtomicU64::new(0),
             downlink_queue_drops_full: AtomicU64::new(0),
             downlink_queue_drops_closed: AtomicU64::new(0),
             raw_rx_queue_drops_full: AtomicU64::new(0),
@@ -213,7 +319,49 @@ impl Metrics {
             l3_fragment_drops: AtomicU64::new(0),
             l3_oversized_drops: AtomicU64::new(0),
             l3_policy_drops: AtomicU64::new(0),
+            l3_policy_version: AtomicU64::new(0),
+            l3_policy_hwm_version: AtomicU64::new(0),
+            l3_policy_state_errors: AtomicU64::new(0),
+            l3_policy_state_ok: AtomicBool::new(true),
             l3_tun_write_drops: AtomicU64::new(0),
+            wire_data_tx_packets: AtomicU64::new(0),
+            wire_data_tx_bytes: AtomicU64::new(0),
+            wire_data_rx_packets: AtomicU64::new(0),
+            wire_data_rx_bytes: AtomicU64::new(0),
+            wire_control_tx_packets: AtomicU64::new(0),
+            wire_control_tx_bytes: AtomicU64::new(0),
+            wire_control_rx_packets: AtomicU64::new(0),
+            wire_control_rx_bytes: AtomicU64::new(0),
+            wire_fec_tx_packets: AtomicU64::new(0),
+            wire_fec_tx_bytes: AtomicU64::new(0),
+            dp_queue_enqueued: AtomicU64::new(0),
+            dp_queue_dequeued: AtomicU64::new(0),
+            dp_queue_policy_rechecked: AtomicU64::new(0),
+            dp_queue_cancelled: AtomicU64::new(0),
+            dp_queue_dispatched: AtomicU64::new(0),
+            dp_queue_drop_capacity: AtomicU64::new(0),
+            dp_queue_drop_aqm: AtomicU64::new(0),
+            dp_queue_drop_age: AtomicU64::new(0),
+            dp_queue_drop_policy: AtomicU64::new(0),
+            egress_verified_packets: AtomicU64::new(0),
+            egress_rejected_packets: AtomicU64::new(0),
+            rust_pacer_packets: AtomicU64::new(0),
+            rust_pacer_bytes: AtomicU64::new(0),
+            rust_pacer_delayed: AtomicU64::new(0),
+            l3_tx_ipv4_udp_packets: AtomicU64::new(0),
+            l3_tx_ipv4_icmp_packets: AtomicU64::new(0),
+            l3_tx_ipv4_other_packets: AtomicU64::new(0),
+            tx_hist_enabled: AtomicBool::new(
+                std::env::var("WYTUNNEL_TX_HIST").as_deref() == Ok("1"),
+            ),
+            tx_prep_hist: UsHist::new(),
+            tx_send_hist: UsHist::new(),
+            rx_proc_hist: UsHist::new(),
+            peer_inbound_grant: AtomicU64::new(0),
+            local_outbound_grant: AtomicU64::new(0),
+            adaptive_ingress_pps: AtomicU64::new(0),
+            budget_observer: OnceLock::new(),
+            diag_logger: OnceLock::new(),
             stack: OnceLock::new(),
         })
     }
@@ -293,12 +441,39 @@ impl Metrics {
             .store(elapsed_ms.saturating_add(1), Ordering::Relaxed);
     }
 
+    /// Returns the current exponentially smoothed RTT in milliseconds (`0` if not yet measured).
+    pub fn pool_rtt_ms(&self) -> u32 {
+        let rtt_us = self.pool_rtt_us.load(Ordering::Relaxed);
+        if rtt_us == 0 {
+            0
+        } else {
+            (rtt_us / 1000).clamp(1, u64::from(u32::MAX)) as u32
+        }
+    }
+
     pub fn add_rx_packets(&self, n: u64) {
         self.rx_packets.fetch_add(n, Ordering::Relaxed);
     }
 
     pub fn add_tx_packets(&self, n: u64) {
         self.tx_packets.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn rx_packets_total(&self) -> u64 {
+        self.rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn raw_rx_queue_drops_full_total(&self) -> u64 {
+        self.raw_rx_queue_drops_full.load(Ordering::Relaxed)
+    }
+
+    pub fn set_adaptive_ingress_pps(&self, pps: u32) {
+        self.adaptive_ingress_pps
+            .store(u64::from(pps), Ordering::Relaxed);
+    }
+
+    pub fn adaptive_ingress_pps(&self) -> u32 {
+        self.adaptive_ingress_pps.load(Ordering::Relaxed) as u32
     }
 
     pub fn add_fec_recovered(&self, n: u64) {
@@ -361,6 +536,14 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_rekeys_completed(&self) {
+        self.rekeys_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn rekeys_completed(&self) -> u64 {
+        self.rekeys_completed.load(Ordering::Relaxed)
+    }
+
     pub fn inc_rotations(&self) {
         self.rotations_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -408,6 +591,62 @@ impl Metrics {
         self.raw_tx_send_max_us.fetch_max(us, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn tx_hist_enabled(&self) -> bool {
+        self.tx_hist_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_tx_hist_enabled(&self, enabled: bool) {
+        self.tx_hist_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn record_tx_prep_us(&self, us: u64) {
+        self.tx_prep_hist.record(us);
+    }
+
+    pub fn record_tx_send_us(&self, us: u64) {
+        self.tx_send_hist.record(us);
+    }
+
+    pub fn record_rx_proc_us(&self, us: u64) {
+        self.rx_proc_hist.record(us);
+    }
+
+    /// Stores the latest 4-byte inbound budget grant received from the remote peer via `TransportPong`.
+    pub fn set_peer_inbound_grant(&self, raw: [u8; 4]) {
+        let encoded = GRANT_VALID_BIT | u64::from(u32::from_be_bytes(raw));
+        self.peer_inbound_grant.store(encoded, Ordering::Release);
+    }
+
+    /// Returns the latest 4-byte inbound budget grant received from the remote peer, if any.
+    pub fn peer_inbound_grant(&self) -> Option<[u8; 4]> {
+        let val = self.peer_inbound_grant.load(Ordering::Acquire);
+        if (val & GRANT_VALID_BIT) == 0 {
+            None
+        } else {
+            Some((val as u32).to_be_bytes())
+        }
+    }
+
+    /// Sets (or clears with `None`) the 4-byte local outbound grant piggybacked onto `TransportPong`.
+    pub fn set_local_outbound_grant(&self, raw: Option<[u8; 4]>) {
+        let encoded = match raw {
+            Some(bytes) => GRANT_VALID_BIT | u64::from(u32::from_be_bytes(bytes)),
+            None => 0,
+        };
+        self.local_outbound_grant.store(encoded, Ordering::Release);
+    }
+
+    /// Returns the 4-byte local outbound grant to piggyback onto `TransportPong`, if configured.
+    pub fn local_outbound_grant(&self) -> Option<[u8; 4]> {
+        let val = self.local_outbound_grant.load(Ordering::Acquire);
+        if (val & GRANT_VALID_BIT) == 0 {
+            None
+        } else {
+            Some((val as u32).to_be_bytes())
+        }
+    }
+
     pub fn inc_backend_send_errors(&self) {
         self.backend_send_errors.fetch_add(1, Ordering::Relaxed);
     }
@@ -440,8 +679,153 @@ impl Metrics {
         self.l3_policy_drops.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn set_l3_policy_version(&self, version: u64) {
+        self.l3_policy_version.store(version, Ordering::Relaxed);
+    }
+
+    pub fn set_l3_policy_hwm_version(&self, version: u64) {
+        self.l3_policy_hwm_version.store(version, Ordering::Relaxed);
+    }
+
+    pub fn inc_l3_policy_state_errors(&self) {
+        self.l3_policy_state_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_l3_policy_state_ok(&self, ok: bool) {
+        self.l3_policy_state_ok.store(ok, Ordering::Relaxed);
+    }
+
     pub fn inc_l3_tun_write_drops(&self) {
         self.l3_tun_write_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_data_tx(&self, bytes: usize) {
+        self.wire_data_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_data_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_data_rx(&self, bytes: usize) {
+        self.wire_data_rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_data_rx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_control_tx(&self, bytes: usize) {
+        self.wire_control_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_control_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_control_rx(&self, bytes: usize) {
+        self.wire_control_rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_control_rx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_wire_fec_tx(&self, bytes: usize) {
+        self.wire_fec_tx_packets.fetch_add(1, Ordering::Relaxed);
+        self.wire_fec_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_enqueued(&self) {
+        self.dp_queue_enqueued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_dequeued(&self) {
+        self.dp_queue_dequeued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_policy_rechecked(&self) {
+        self.dp_queue_policy_rechecked
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_cancelled(&self) {
+        self.dp_queue_cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_dispatched(&self) {
+        self.dp_queue_dispatched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_capacity(&self) {
+        self.dp_queue_drop_capacity.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_aqm(&self) {
+        self.dp_queue_drop_aqm.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_age(&self) {
+        self.dp_queue_drop_age.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_dp_queue_drop_policy(&self) {
+        self.dp_queue_drop_policy.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_egress_verified(&self) {
+        self.egress_verified_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_egress_rejected(&self) {
+        self.egress_rejected_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_rust_pacer_dispatch(&self, bytes: usize, was_delayed: bool) {
+        self.rust_pacer_packets.fetch_add(1, Ordering::Relaxed);
+        self.rust_pacer_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        if was_delayed {
+            self.rust_pacer_delayed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn record_l3_tx_ipv4_proto(&self, proto: u8) {
+        match proto {
+            17 => {
+                self.l3_tx_ipv4_udp_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            1 => {
+                self.l3_tx_ipv4_icmp_packets.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.l3_tx_ipv4_other_packets
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn wire_data_tx_bytes_total(&self) -> u64 {
+        self.wire_data_tx_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_diag_logger(&self, logger: Arc<DiagEventLogger>) {
+        let _ = self.diag_logger.set(logger);
+    }
+
+    pub fn log_diag_stage(&self, ipv4_pkt: &[u8], stage: &str, wire_bytes: usize) {
+        if let Some(logger) = self.diag_logger.get() {
+            logger.record_if_tagged(ipv4_pkt, stage, wire_bytes);
+        }
+    }
+
+    pub fn flush_diag(&self) {
+        if let Some(logger) = self.diag_logger.get() {
+            logger.flush();
+        }
+    }
+
+    pub fn set_budget_observer(&self, observer: Arc<BudgetObserver>) {
+        let _ = self.budget_observer.set(observer);
+    }
+
+    pub fn observe_budget_outbound(&self, payload_bytes: usize) {
+        if let Some(obs) = self.budget_observer.get() {
+            obs.observe_outbound(payload_bytes);
+        }
     }
 
     pub fn l3_drop_counters(&self) -> (u64, u64, u64, u64, u64) {
@@ -572,6 +956,7 @@ impl Metrics {
         let cipher = CipherMode::from_u8(self.cipher_mode.load(Ordering::Relaxed)).as_str();
         let transport_failovers_total = self.transport_failovers_total.load(Ordering::Relaxed);
         let transport_failbacks_total = self.transport_failbacks_total.load(Ordering::Relaxed);
+        let rekeys_completed = self.rekeys_completed.load(Ordering::Relaxed);
         let downlink_queue_drops_full = self.downlink_queue_drops_full.load(Ordering::Relaxed);
         let downlink_queue_drops_closed = self.downlink_queue_drops_closed.load(Ordering::Relaxed);
         let raw_rx_queue_drops_full = self.raw_rx_queue_drops_full.load(Ordering::Relaxed);
@@ -590,12 +975,78 @@ impl Metrics {
         let l3_fragment_drops = self.l3_fragment_drops.load(Ordering::Relaxed);
         let l3_oversized_drops = self.l3_oversized_drops.load(Ordering::Relaxed);
         let l3_policy_drops = self.l3_policy_drops.load(Ordering::Relaxed);
+        let l3_policy_version = self.l3_policy_version.load(Ordering::Relaxed);
+        let l3_policy_hwm_version = self.l3_policy_hwm_version.load(Ordering::Relaxed);
+        let l3_policy_state_errors = self.l3_policy_state_errors.load(Ordering::Relaxed);
+        let l3_policy_state_ok = self.l3_policy_state_ok.load(Ordering::Relaxed);
         let l3_tun_write_drops = self.l3_tun_write_drops.load(Ordering::Relaxed);
+        let wire_data_tx_packets = self.wire_data_tx_packets.load(Ordering::Relaxed);
+        let wire_data_tx_bytes = self.wire_data_tx_bytes.load(Ordering::Relaxed);
+        let wire_data_rx_packets = self.wire_data_rx_packets.load(Ordering::Relaxed);
+        let wire_data_rx_bytes = self.wire_data_rx_bytes.load(Ordering::Relaxed);
+        let wire_control_tx_packets = self.wire_control_tx_packets.load(Ordering::Relaxed);
+        let wire_control_tx_bytes = self.wire_control_tx_bytes.load(Ordering::Relaxed);
+        let wire_control_rx_packets = self.wire_control_rx_packets.load(Ordering::Relaxed);
+        let wire_control_rx_bytes = self.wire_control_rx_bytes.load(Ordering::Relaxed);
+        let wire_fec_tx_packets = self.wire_fec_tx_packets.load(Ordering::Relaxed);
+        let wire_fec_tx_bytes = self.wire_fec_tx_bytes.load(Ordering::Relaxed);
+        let dp_queue_enqueued = self.dp_queue_enqueued.load(Ordering::Relaxed);
+        let dp_queue_dequeued = self.dp_queue_dequeued.load(Ordering::Relaxed);
+        let dp_queue_policy_rechecked = self.dp_queue_policy_rechecked.load(Ordering::Relaxed);
+        let dp_queue_cancelled = self.dp_queue_cancelled.load(Ordering::Relaxed);
+        let dp_queue_dispatched = self.dp_queue_dispatched.load(Ordering::Relaxed);
+        let dp_queue_drop_capacity = self.dp_queue_drop_capacity.load(Ordering::Relaxed);
+        let dp_queue_drop_aqm = self.dp_queue_drop_aqm.load(Ordering::Relaxed);
+        let dp_queue_drop_age = self.dp_queue_drop_age.load(Ordering::Relaxed);
+        let dp_queue_drop_policy = self.dp_queue_drop_policy.load(Ordering::Relaxed);
+        let egress_verified_packets = self.egress_verified_packets.load(Ordering::Relaxed);
+        let egress_rejected_packets = self.egress_rejected_packets.load(Ordering::Relaxed);
+        let rust_pacer_packets = self.rust_pacer_packets.load(Ordering::Relaxed);
+        let rust_pacer_bytes = self.rust_pacer_bytes.load(Ordering::Relaxed);
+        let rust_pacer_delayed = self.rust_pacer_delayed.load(Ordering::Relaxed);
+        let l3_tx_ipv4_udp_packets = self.l3_tx_ipv4_udp_packets.load(Ordering::Relaxed);
+        let l3_tx_ipv4_icmp_packets = self.l3_tx_ipv4_icmp_packets.load(Ordering::Relaxed);
+        let l3_tx_ipv4_other_packets = self.l3_tx_ipv4_other_packets.load(Ordering::Relaxed);
+        let (
+            diag_events_written,
+            diag_events_dropped,
+            diag_events_write_errors,
+            diag_events_flush_errors,
+        ) = self.diag_logger.get().map_or((0, 0, 0, 0), |l| l.counts());
+        let pid = self.pid;
+        let boot_id = format!("{:016x}", self.boot_id);
+        let budget_observer_json = self
+            .budget_observer
+            .get()
+            .map_or_else(|| "null".to_string(), |obs| obs.to_json());
+        let tx_hist_json = if self.tx_hist_enabled()
+            || self.tx_prep_hist.count() > 0
+            || self.tx_send_hist.count() > 0
+            || self.rx_proc_hist.count() > 0
+        {
+            format!(
+                "{{\"txPrep\":{},\"txSend\":{},\"rxProc\":{}}}",
+                self.tx_prep_hist.to_json(),
+                self.tx_send_hist.to_json(),
+                self.rx_proc_hist.to_json(),
+            )
+        } else {
+            "null".to_string()
+        };
+        let fmt_grant = |opt: Option<[u8; 4]>| -> String {
+            match opt {
+                Some(b) => format!("\"{:02x}{:02x}{:02x}{:02x}\"", b[0], b[1], b[2], b[3]),
+                None => "null".to_string(),
+            }
+        };
+        let peer_inbound_grant_json = fmt_grant(self.peer_inbound_grant());
+        let local_outbound_grant_json = fmt_grant(self.local_outbound_grant());
+        let adaptive_ingress_pps = self.adaptive_ingress_pps();
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
             concat!(
-                "{{\"version\":\"{version}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
+                "{{\"version\":\"{version}\",\"pid\":{pid},\"bootId\":\"{boot_id}\",\"role\":\"{role}\",\"mode\":\"{mode}\",",
                 "\"connectMode\":\"{connect_mode}\",\"activeDirection\":\"{active_direction}\",",
                 "\"txTransport\":\"{tx_transport}\",\"rxTransport\":\"{rx_transport}\",",
                 "\"activeTxTransport\":\"{active_tx_transport}\",\"activeRxTransport\":\"{active_rx_transport}\",",
@@ -603,6 +1054,7 @@ impl Metrics {
                 "\"cipher\":\"{cipher}\",",
                 "\"transportFailoversTotal\":{transport_failovers_total},",
                 "\"transportFailbacksTotal\":{transport_failbacks_total},",
+                "\"rekeysCompleted\":{rekeys_completed},",
                 "\"uptimeSec\":{uptime_sec},\"activeSessions\":{active_sessions},",
                 "\"ebpfMode\":\"{ebpf_mode}\",\"fecConfig\":{fec_json},",
                 "\"healthyStreams\":{healthy_streams},",
@@ -641,9 +1093,31 @@ impl Metrics {
                 "\"l3FragmentDrops\":{l3_fragment_drops},",
                 "\"l3OversizedDrops\":{l3_oversized_drops},",
                 "\"l3PolicyDrops\":{l3_policy_drops},",
-                "\"l3TunWriteDrops\":{l3_tun_write_drops}}}"
+                "\"l3PolicyVersion\":{l3_policy_version},",
+                "\"l3PolicyHwmVersion\":{l3_policy_hwm_version},",
+                "\"l3PolicyStateErrors\":{l3_policy_state_errors},",
+                "\"l3PolicyStateOk\":{l3_policy_state_ok},",
+                "\"l3TunWriteDrops\":{l3_tun_write_drops},",
+                "\"wireDataTxPackets\":{wire_data_tx_packets},\"wireDataTxBytes\":{wire_data_tx_bytes},",
+                "\"wireDataRxPackets\":{wire_data_rx_packets},\"wireDataRxBytes\":{wire_data_rx_bytes},",
+                "\"wireControlTxPackets\":{wire_control_tx_packets},\"wireControlTxBytes\":{wire_control_tx_bytes},",
+                "\"wireControlRxPackets\":{wire_control_rx_packets},\"wireControlRxBytes\":{wire_control_rx_bytes},",
+                "\"wireFecTxPackets\":{wire_fec_tx_packets},\"wireFecTxBytes\":{wire_fec_tx_bytes},",
+                "\"dpQueueEnqueued\":{dp_queue_enqueued},\"dpQueueDequeued\":{dp_queue_dequeued},",
+                "\"dpQueuePolicyRechecked\":{dp_queue_policy_rechecked},\"dpQueueCancelled\":{dp_queue_cancelled},",
+                "\"dpQueueDispatched\":{dp_queue_dispatched},\"dpQueueDropCapacity\":{dp_queue_drop_capacity},\"dpQueueDropAqm\":{dp_queue_drop_aqm},",
+                "\"dpQueueDropAge\":{dp_queue_drop_age},\"dpQueueDropPolicy\":{dp_queue_drop_policy},",
+                "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
+                "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
+                "\"l3TxIpv4UdpPackets\":{l3_tx_ipv4_udp_packets},\"l3TxIpv4IcmpPackets\":{l3_tx_ipv4_icmp_packets},\"l3TxIpv4OtherPackets\":{l3_tx_ipv4_other_packets},",
+                "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},\"diagEventsWriteErrors\":{diag_events_write_errors},\"diagEventsFlushErrors\":{diag_events_flush_errors},",
+                "\"txHist\":{tx_hist_json},",
+                "\"peerInboundGrant\":{peer_inbound_grant_json},\"localOutboundGrant\":{local_outbound_grant_json},\"adaptiveIngressPps\":{adaptive_ingress_pps},",
+                "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
+            pid = pid,
+            boot_id = boot_id,
             role = self.role,
             mode = self.mode,
             connect_mode = connect_mode,
@@ -657,6 +1131,7 @@ impl Metrics {
             cipher = cipher,
             transport_failovers_total = transport_failovers_total,
             transport_failbacks_total = transport_failbacks_total,
+            rekeys_completed = rekeys_completed,
             uptime_sec = uptime_sec,
             active_sessions = active_sessions,
             ebpf_mode = ebpf_mode,
@@ -702,7 +1177,47 @@ impl Metrics {
             l3_fragment_drops = l3_fragment_drops,
             l3_oversized_drops = l3_oversized_drops,
             l3_policy_drops = l3_policy_drops,
+            l3_policy_version = l3_policy_version,
+            l3_policy_hwm_version = l3_policy_hwm_version,
+            l3_policy_state_errors = l3_policy_state_errors,
+            l3_policy_state_ok = l3_policy_state_ok,
             l3_tun_write_drops = l3_tun_write_drops,
+            wire_data_tx_packets = wire_data_tx_packets,
+            wire_data_tx_bytes = wire_data_tx_bytes,
+            wire_data_rx_packets = wire_data_rx_packets,
+            wire_data_rx_bytes = wire_data_rx_bytes,
+            wire_control_tx_packets = wire_control_tx_packets,
+            wire_control_tx_bytes = wire_control_tx_bytes,
+            wire_control_rx_packets = wire_control_rx_packets,
+            wire_control_rx_bytes = wire_control_rx_bytes,
+            wire_fec_tx_packets = wire_fec_tx_packets,
+            wire_fec_tx_bytes = wire_fec_tx_bytes,
+            dp_queue_enqueued = dp_queue_enqueued,
+            dp_queue_dequeued = dp_queue_dequeued,
+            dp_queue_policy_rechecked = dp_queue_policy_rechecked,
+            dp_queue_cancelled = dp_queue_cancelled,
+            dp_queue_dispatched = dp_queue_dispatched,
+            dp_queue_drop_capacity = dp_queue_drop_capacity,
+            dp_queue_drop_aqm = dp_queue_drop_aqm,
+            dp_queue_drop_age = dp_queue_drop_age,
+            dp_queue_drop_policy = dp_queue_drop_policy,
+            egress_verified_packets = egress_verified_packets,
+            egress_rejected_packets = egress_rejected_packets,
+            rust_pacer_packets = rust_pacer_packets,
+            rust_pacer_bytes = rust_pacer_bytes,
+            rust_pacer_delayed = rust_pacer_delayed,
+            l3_tx_ipv4_udp_packets = l3_tx_ipv4_udp_packets,
+            l3_tx_ipv4_icmp_packets = l3_tx_ipv4_icmp_packets,
+            l3_tx_ipv4_other_packets = l3_tx_ipv4_other_packets,
+            diag_events_written = diag_events_written,
+            diag_events_dropped = diag_events_dropped,
+            diag_events_write_errors = diag_events_write_errors,
+            diag_events_flush_errors = diag_events_flush_errors,
+            tx_hist_json = tx_hist_json,
+            peer_inbound_grant_json = peer_inbound_grant_json,
+            local_outbound_grant_json = local_outbound_grant_json,
+            adaptive_ingress_pps = adaptive_ingress_pps,
+            budget_observer_json = budget_observer_json,
         )
     }
 }
@@ -1016,5 +1531,41 @@ mod tests {
         assert!(json.contains("\"backendRefusedReads\":1"));
         assert!(json.contains("\"backendReaderRestarts\":1"));
         assert!(json.contains("\"backendSessionsDenied\":1"));
+    }
+
+    #[test]
+    fn inbound_grant_atomic_slots_and_tx_hist_json() {
+        let m = Metrics::new("server", "l3", false, None, 1);
+        assert_eq!(m.peer_inbound_grant(), None);
+        assert_eq!(m.local_outbound_grant(), None);
+        let init_json = m.to_json();
+        assert!(init_json.contains("\"peerInboundGrant\":null"));
+        assert!(init_json.contains("\"localOutboundGrant\":null"));
+
+        // Zero bytes [0, 0, 0, 0] must be distinguished from None via valid bit.
+        m.set_peer_inbound_grant([0, 0, 0, 0]);
+        assert_eq!(m.peer_inbound_grant(), Some([0, 0, 0, 0]));
+        m.set_peer_inbound_grant([0x01, 0x2c, 0x00, 0x40]);
+        assert_eq!(m.peer_inbound_grant(), Some([0x01, 0x2c, 0x00, 0x40]));
+
+        m.set_local_outbound_grant(Some([0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!(m.local_outbound_grant(), Some([0xde, 0xad, 0xbe, 0xef]));
+
+        m.set_tx_hist_enabled(true);
+        m.record_tx_prep_us(0);
+        m.record_tx_prep_us(12);
+        m.record_tx_send_us(55);
+        m.record_rx_proc_us(8);
+
+        let json = m.to_json();
+        assert!(json.contains("\"peerInboundGrant\":\"012c0040\""));
+        assert!(json.contains("\"localOutboundGrant\":\"deadbeef\""));
+        assert!(json.contains("\"txHist\":{\"txPrep\":{\"count\":2,\"sumUs\":12,\"maxUs\":12"));
+        assert!(json.contains("\"txSend\":{\"count\":1,\"sumUs\":55,\"maxUs\":55"));
+        assert!(json.contains("\"rxProc\":{\"count\":1,\"sumUs\":8,\"maxUs\":8"));
+
+        m.set_local_outbound_grant(None);
+        assert_eq!(m.local_outbound_grant(), None);
+        assert!(m.to_json().contains("\"localOutboundGrant\":null"));
     }
 }

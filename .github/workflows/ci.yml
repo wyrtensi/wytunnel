@@ -52,3 +52,5 @@ jobs:
         run: sudo BIN_DIR=target/debug bash tests/l3_tun.sh
       - name: End-to-end Linux netns (Personal L3 routing policies, exit IP, DNS, IPv6)
         run: sudo BIN_DIR=target/debug bash tests/l3_personal_routing.sh
+      - name: End-to-end Linux netns (v0.5 L3 dual-stack ESP + sealed FakeTCP + unprivileged UDP)
+        run: sudo BIN_DIR=target/debug bash tests/l3_v05_multitransport.sh

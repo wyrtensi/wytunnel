@@ -1,4 +1,4 @@
-//! Customizable post-FakeTCP first-packet DPI mimicry (`--handshake-mode`).
+//! Customizable post-FakeTCP first-packet protocol framing (`--handshake-mode`).
 //!
 //! Supported modes:
 //! - `none`: no extra packet after the 3-way FakeTCP handshake.
@@ -36,7 +36,7 @@ pub enum PeerRole {
 }
 
 impl PeerRole {
-    /// Selects the DPI handshake role from TCP SYN initiation: the active dialer always speaks
+    /// Selects the protocol framing handshake role from TCP SYN initiation: the active dialer always speaks
     /// `Client` (ClientHello / HTTP GET), while the passive listener always speaks `Server`
     /// (ServerHello / HTTP 101), regardless of whether the process is `wytunnel_client` or
     /// `wytunnel_server`.
@@ -262,7 +262,7 @@ pub fn args() -> [Arg; 6] {
             .value_name("MODE")
             .value_parser(["none", "tls13", "http-ws", "custom"])
             .default_value("none")
-            .help("Post-FakeTCP first-packet mimicry mode (none | tls13 | http-ws | custom)"),
+            .help("Post-FakeTCP first-packet framing mode (none | tls13 | http-ws | custom)"),
         Arg::new("handshake_sni")
             .long("handshake-sni")
             .required(false)
@@ -761,7 +761,7 @@ mod tests {
         // Same-direction messages and non-TLS payloads must be rejected
         assert!(!server_spec.matches_incoming(PeerRole::Server, &sh));
         assert!(!client_spec.matches_incoming(PeerRole::Client, &ch));
-        assert!(!server_spec.matches_incoming(PeerRole::Server, b"random-wireguard-payload"));
+        assert!(!server_spec.matches_incoming(PeerRole::Server, b"random-inner-udp-payload"));
         assert!(!server_spec.matches_incoming(PeerRole::Server, &ch[..ch.len() - 1]));
     }
 
@@ -834,7 +834,7 @@ mod tests {
                 "--handshake-mode",
                 "http-ws",
                 "--handshake-path",
-                "/ws/awg",
+                "/ws/stream",
             ])
             .unwrap();
         let cfg = HandshakeConfig::from_matches(&m).unwrap();
@@ -842,7 +842,7 @@ mod tests {
             cfg.spec,
             HandshakeSpec::HttpWsUpgrade {
                 host: None,
-                path: "/ws/awg".to_owned()
+                path: "/ws/stream".to_owned()
             }
         );
 

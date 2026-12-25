@@ -8,8 +8,8 @@
 #
 # Usage: sudo tests/ebpf.sh [directory with the server and client binaries, default target/debug]
 #
-# Needs root, iproute2, iptables, python3 and the netem qdisc. With wg (wireguard-tools), it also
-# tests a network interface without an Ethernet header, by running Phantun over WireGuard, with
+# Needs root, iproute2, iptables, python3 and the netem qdisc. With `wg` available, it also
+# tests an L3 point-to-point tunnel interface without an Ethernet header, with
 # the ipip module, one that is not supported, and with clang, frames padded like on Ethernet.
 
 set -euo pipefail
@@ -170,7 +170,7 @@ setup() {
   ip netns exec $NS_S python3 "$WORK/echo.py" sink 127.0.0.1 7778 &
 }
 
-# setup_wg: a WireGuard link between both namespaces, over the veth link, for fake TCP
+# setup_wg: an L3 point-to-point tunnel interface between both namespaces, over the veth link, for fake TCP
 setup_wg() {
   wg genkey > "$WORK/wg-c"
   wg genkey > "$WORK/wg-s"
@@ -565,12 +565,12 @@ fi
 
 if command -v wg > /dev/null && setup_wg 2> /dev/null; then
   NIC_C=phantun-wc NIC_S=phantun-ws NIC_PROG=nic_ingress_l3
-  run "Over WireGuard" 10.198.0.2:4567 127.0.0.1:7777 127.0.0.1:1984 nic
+  run "Over L3 point-to-point tunnel interface" 10.198.0.2:4567 127.0.0.1:7777 127.0.0.1:1984 nic
   loss 5
-  run "Over WireGuard, FEC with 5% loss" 10.198.0.2:4567 127.0.0.1:7777 127.0.0.1:1984 nic --fec 4:2
+  run "Over L3 point-to-point tunnel interface, FEC with 5% loss" 10.198.0.2:4567 127.0.0.1:7777 127.0.0.1:1984 nic --fec 4:2
   loss 0
 else
-  echo "=== Over WireGuard: skipped, WireGuard is not available"
+  echo "=== Over L3 point-to-point tunnel interface: skipped, kernel L3 tunnel tool is not available"
 fi
 
 # Connections on an unsupported network interface pass through Phantun, in batches

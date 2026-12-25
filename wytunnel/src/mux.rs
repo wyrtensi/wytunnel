@@ -25,6 +25,9 @@ pub enum FrameKind {
     TransportPing = 0x06,
     TransportPong = 0x07,
     TransportConfirm = 0x08,
+    SealedData = 0x09,
+    TransportRekeyOffer = 0x0a,
+    TransportRekeyAck = 0x0b,
 }
 
 impl FrameKind {
@@ -38,6 +41,9 @@ impl FrameKind {
             0x06 => Some(Self::TransportPing),
             0x07 => Some(Self::TransportPong),
             0x08 => Some(Self::TransportConfirm),
+            0x09 => Some(Self::SealedData),
+            0x0a => Some(Self::TransportRekeyOffer),
+            0x0b => Some(Self::TransportRekeyAck),
             _ => None,
         }
     }
@@ -53,23 +59,64 @@ pub struct TransportControlPayload {
     pub challenge: u64,
     pub echoed_challenge: u64,
     pub timestamp_us: u64,
+    /// Optional 4-byte peer inbound budget grant piggybacked on `TransportPong`.
+    pub inbound_grant: Option<[u8; 4]>,
 }
 
 pub const TRANSPORT_CONTROL_PAYLOAD_LEN: usize = 38;
+pub const TRANSPORT_CONTROL_GRANT_LEN: usize = 4;
+
+/// Payload for sealed `TransportRekeyOffer` and `TransportRekeyAck` control frames (20 bytes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransportRekeyPayload {
+    pub epoch: u32,
+    pub boot_id: [u8; 8],
+    pub nonce: u64,
+}
+
+pub const TRANSPORT_REKEY_PAYLOAD_LEN: usize = 20;
+
+pub fn encode_transport_rekey(
+    headroom: usize,
+    kind: FrameKind,
+    p: &TransportRekeyPayload,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(TRANSPORT_REKEY_PAYLOAD_LEN);
+    body.extend_from_slice(&p.epoch.to_be_bytes());
+    body.extend_from_slice(&p.boot_id);
+    body.extend_from_slice(&p.nonce.to_be_bytes());
+    encode_with_headroom(headroom, 0, kind, &body)
+}
+
+pub fn decode_transport_rekey(payload: &[u8]) -> Option<TransportRekeyPayload> {
+    if payload.len() != TRANSPORT_REKEY_PAYLOAD_LEN {
+        return None;
+    }
+    Some(TransportRekeyPayload {
+        epoch: u32::from_be_bytes(payload[0..4].try_into().ok()?),
+        boot_id: payload[4..12].try_into().ok()?,
+        nonce: u64::from_be_bytes(payload[12..20].try_into().ok()?),
+    })
+}
 
 pub fn encode_transport_control(
     headroom: usize,
     kind: FrameKind,
     p: &TransportControlPayload,
 ) -> Vec<u8> {
-    let mut body = [0u8; TRANSPORT_CONTROL_PAYLOAD_LEN];
-    body[0..4].copy_from_slice(&p.probe_id.to_be_bytes());
-    body[4] = p.tx_transport_id;
-    body[5] = p.rx_transport_id;
-    body[6..14].copy_from_slice(&p.boot_id);
-    body[14..22].copy_from_slice(&p.challenge.to_be_bytes());
-    body[22..30].copy_from_slice(&p.echoed_challenge.to_be_bytes());
-    body[30..38].copy_from_slice(&p.timestamp_us.to_be_bytes());
+    let mut body = Vec::with_capacity(TRANSPORT_CONTROL_PAYLOAD_LEN + TRANSPORT_CONTROL_GRANT_LEN);
+    body.extend_from_slice(&p.probe_id.to_be_bytes());
+    body.push(p.tx_transport_id);
+    body.push(p.rx_transport_id);
+    body.extend_from_slice(&p.boot_id);
+    body.extend_from_slice(&p.challenge.to_be_bytes());
+    body.extend_from_slice(&p.echoed_challenge.to_be_bytes());
+    body.extend_from_slice(&p.timestamp_us.to_be_bytes());
+    if kind == FrameKind::TransportPong
+        && let Some(grant) = p.inbound_grant
+    {
+        body.extend_from_slice(&grant);
+    }
     encode_with_headroom(headroom, 0, kind, &body)
 }
 
@@ -77,6 +124,17 @@ pub fn decode_transport_control(payload: &[u8]) -> Option<TransportControlPayloa
     if payload.len() < TRANSPORT_CONTROL_PAYLOAD_LEN {
         return None;
     }
+    let inbound_grant =
+        if payload.len() >= TRANSPORT_CONTROL_PAYLOAD_LEN + TRANSPORT_CONTROL_GRANT_LEN {
+            Some(
+                payload[TRANSPORT_CONTROL_PAYLOAD_LEN
+                    ..TRANSPORT_CONTROL_PAYLOAD_LEN + TRANSPORT_CONTROL_GRANT_LEN]
+                    .try_into()
+                    .ok()?,
+            )
+        } else {
+            None
+        };
     Some(TransportControlPayload {
         probe_id: u32::from_be_bytes(payload[0..4].try_into().ok()?),
         tx_transport_id: payload[4],
@@ -85,6 +143,7 @@ pub fn decode_transport_control(payload: &[u8]) -> Option<TransportControlPayloa
         challenge: u64::from_be_bytes(payload[14..22].try_into().ok()?),
         echoed_challenge: u64::from_be_bytes(payload[22..30].try_into().ok()?),
         timestamp_us: u64::from_be_bytes(payload[30..38].try_into().ok()?),
+        inbound_grant,
     })
 }
 
@@ -291,6 +350,7 @@ mod tests {
             challenge: 0x0102_0304_0506_0708,
             echoed_challenge: 0xa1a2_a3a4_a5a6_a7a8,
             timestamp_us: 987_654_321,
+            inbound_grant: None,
         };
         for kind in [
             FrameKind::TransportPing,
@@ -301,8 +361,60 @@ mod tests {
             let frame = decode(&buf[4..]).expect("valid control frame");
             assert_eq!(frame.session_id, 0);
             assert_eq!(frame.kind, kind);
+            assert_eq!(frame.payload.len(), TRANSPORT_CONTROL_PAYLOAD_LEN);
             assert_eq!(decode_transport_control(frame.payload), Some(payload));
         }
         assert!(decode_transport_control(&[0u8; TRANSPORT_CONTROL_PAYLOAD_LEN - 1]).is_none());
+
+        // Backward-compatible trailing 4-byte inbound_grant on TransportPong.
+        let grant = [0x01, 0x2c, 0x00, 0x40];
+        let with_grant = TransportControlPayload {
+            inbound_grant: Some(grant),
+            ..payload
+        };
+        let pong_buf = encode_transport_control(0, FrameKind::TransportPong, &with_grant);
+        let pong_frame = decode(&pong_buf).expect("valid pong with grant");
+        assert_eq!(
+            pong_frame.payload.len(),
+            TRANSPORT_CONTROL_PAYLOAD_LEN + TRANSPORT_CONTROL_GRANT_LEN
+        );
+        assert_eq!(
+            decode_transport_control(pong_frame.payload),
+            Some(with_grant)
+        );
+
+        // Partial trailing bytes (< 4) decode safely as None.
+        let mut short_tail = pong_frame.payload[..TRANSPORT_CONTROL_PAYLOAD_LEN].to_vec();
+        short_tail.extend_from_slice(&[0xaa, 0xbb]);
+        assert_eq!(decode_transport_control(&short_tail), Some(payload));
+    }
+
+    #[test]
+    fn roundtrip_sealed_data_frame() {
+        let ciphertext = b"\xde\xad\xbe\xef-sealed-payload";
+        let buf = encode_with_headroom(6, 0x4242_0001, FrameKind::SealedData, ciphertext);
+        assert_eq!(buf[6 + 4], 0x09);
+        let decoded = decode(&buf[6..]).expect("valid sealed data frame");
+        assert_eq!(decoded.session_id, 0x4242_0001);
+        assert_eq!(decoded.kind, FrameKind::SealedData);
+        assert_eq!(decoded.payload, ciphertext);
+    }
+
+    #[test]
+    fn roundtrip_transport_rekey_offer_and_ack() {
+        let p = TransportRekeyPayload {
+            epoch: 3,
+            boot_id: [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+            nonce: 0x0123_4567_89ab_cdef,
+        };
+        for kind in [FrameKind::TransportRekeyOffer, FrameKind::TransportRekeyAck] {
+            let buf = encode_transport_rekey(0, kind, &p);
+            let frame = decode(&buf).expect("valid rekey mux frame");
+            assert_eq!(frame.session_id, 0);
+            assert_eq!(frame.kind, kind);
+            assert_eq!(decode_transport_rekey(frame.payload), Some(p));
+        }
+        assert!(decode_transport_rekey(&[0u8; TRANSPORT_REKEY_PAYLOAD_LEN - 1]).is_none());
+        assert!(decode_transport_rekey(&[0u8; TRANSPORT_REKEY_PAYLOAD_LEN + 1]).is_none());
     }
 }
