@@ -72,15 +72,15 @@ impl IcmpErrorResponder {
     }
 
     fn allow(&mut self, peer: IpAddr, now: Instant) -> bool {
-        if !self.buckets.contains_key(&peer) && self.buckets.len() >= ICMP_ERR_MAX_PEERS {
-            if let Some(oldest) = self
+        if !self.buckets.contains_key(&peer)
+            && self.buckets.len() >= ICMP_ERR_MAX_PEERS
+            && let Some(oldest) = self
                 .buckets
                 .iter()
                 .min_by_key(|(_, (ts, _))| *ts)
                 .map(|(ip, _)| *ip)
-            {
-                self.buckets.remove(&oldest);
-            }
+        {
+            self.buckets.remove(&oldest);
         }
         let entry = self.buckets.entry(peer).or_insert((now, ICMP_ERR_BURST));
         let elapsed_ms = now.saturating_duration_since(entry.0).as_millis() as u64;

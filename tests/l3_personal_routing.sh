@@ -493,4 +493,41 @@ if ip netns exec "${NS_CLI}" curl -fsS --max-time 1.2 --interface 10.250.1.3 htt
 fi
 echo "  PASS: autonomous kernel nftables timeout dropped both established and new flows without re-render"
 
-echo "ALL 12 PERSONAL L3 ROUTING LIFECYCLE SCENARIOS PASSED"
+echo "=== [13/13] Dual-Stack render-bridge/render-node, DNS6 (53/853), MSS clamping, and resolve --dst6 ==="
+DS_NOW="$(date +%s)"
+DS_EXP="$((DS_NOW + 600))"
+DS_POLICY="${TMP_DIR}/dual_stack.policy"
+cat > "${DS_POLICY}" <<EOF
+meta version=20 min_grant_gen=1 issued_at=${DS_NOW} expires_at=${DS_EXP}
+geo_cidr country=NL cidr=198.18.10.0/24
+geo_cidr6 country=NL cidr=2001:db8:10::/48
+exit id=nl-1a node=nl-1 bridge=br-1 if=wl3_nl1a ip=203.0.113.11 ip6=2001:db8:113::11 country=NL geo=verified status=healthy
+scope level=global id=* allow_countries=NL allow_ipv6=true
+key id=alice-ds user=alice client_ip=10.250.1.2 client_ip6=fd00:250::2 grant_gen=1
+rule key=alice-ds match=dns:198.18.53.53/32 action=pin_ip:nl-1a
+rule key=alice-ds match=dns action=drop
+rule key=alice-ds match=dns6:2001:db8:53::53/128 action=pin_ip:nl-1a
+rule key=alice-ds match=dns6 action=drop
+rule key=alice-ds match=default action=pin_ip:nl-1a
+EOF
+"${POLICY_BIN}" validate --policy "${DS_POLICY}" >/dev/null
+ds_res="$("${POLICY_BIN}" resolve --policy "${DS_POLICY}" --now "${DS_NOW}" --key alice-ds --dst6 2001:db8:10::10)"
+python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["decision"]=="FORWARD_L3" and d["publicIp6"]=="2001:db8:113::11", d' "${ds_res}"
+"${POLICY_BIN}" render-bridge --policy "${DS_POLICY}" --now "${DS_NOW}" \
+  --ingress-if "ing_br,tun+" --local-gw 192.0.2.1 --local-gw6 2001:db8:99::1 > "${TMP_DIR}/ds_bridge.sh"
+"${POLICY_BIN}" render-node --policy "${DS_POLICY}" --now "${DS_NOW}" \
+  --node-id nl-1 --wan-if wan_nl > "${TMP_DIR}/ds_node.sh"
+bash -n "${TMP_DIR}/ds_bridge.sh"
+bash -n "${TMP_DIR}/ds_node.sh"
+grep -q 'set active_grants6 {' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'ip -6 rule add pref' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'tcp flags syn tcp option maxseg size set rt mtu' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'packet-too-big' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'th dport { 53, 853 }' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'iifname "tun\*"' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'table inet wt_node {' "${TMP_DIR}/ds_node.sh"
+grep -q 'snat ip6 to 2001:db8:113::11' "${TMP_DIR}/ds_node.sh"
+grep -q 'ip -6 route replace fd00:250::2/128 dev wl3_nl1a' "${TMP_DIR}/ds_node.sh"
+echo "  PASS: Dual-Stack render-bridge/render-node, DNS6 (53/853), MSS clamping, and resolve --dst6 verified"
+
+echo "ALL 13 PERSONAL L3 ROUTING LIFECYCLE SCENARIOS PASSED"

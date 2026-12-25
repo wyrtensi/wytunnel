@@ -43,11 +43,11 @@ fn fold_ones_complement(mut sum: u32) -> u16 {
 }
 
 fn sum_bytes_be(mut sum: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for c in &mut chunks {
-        sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+    let (chunks, rem) = data.as_chunks::<2>();
+    for &c in chunks {
+        sum += u32::from(u16::from_be_bytes(c));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = rem.first() {
         sum += u32::from(u16::from_be_bytes([last, 0]));
     }
     sum
@@ -211,7 +211,7 @@ pub fn clamp_tcp_mss_in_place(pkt: &mut [u8], l3_mtu: u16) -> bool {
                     }
                     tcp[val_pos..val_pos + 2].copy_from_slice(&max_mss.to_be_bytes());
                     let old_csum = u16::from_be_bytes([tcp[16], tcp[17]]);
-                    let new_csum = if val_pos % 2 == 0 {
+                    let new_csum = if val_pos.is_multiple_of(2) {
                         rfc1624_update_u16(old_csum, old_mss, max_mss)
                     } else {
                         // Odd byte offset inside TCP header: bytes straddle two 16-bit words.
@@ -482,7 +482,7 @@ mod tests {
 
     fn build_ipv4_tcp_syn(flags: u8, tcp_opts: &[u8]) -> Vec<u8> {
         let tcp_len = 20 + tcp_opts.len();
-        assert_eq!(tcp_len % 4, 0);
+        assert!(tcp_len.is_multiple_of(4));
         let tot_len = 20 + tcp_len;
         let mut pkt = vec![0u8; tot_len];
         pkt[0] = 0x45;
@@ -509,7 +509,7 @@ mod tests {
 
     fn build_ipv6_tcp_syn(flags: u8, tcp_opts: &[u8]) -> Vec<u8> {
         let tcp_len = 20 + tcp_opts.len();
-        assert_eq!(tcp_len % 4, 0);
+        assert!(tcp_len.is_multiple_of(4));
         let mut pkt = vec![0u8; 40 + tcp_len];
         pkt[0] = 0x60;
         pkt[4..6].copy_from_slice(&(tcp_len as u16).to_be_bytes());

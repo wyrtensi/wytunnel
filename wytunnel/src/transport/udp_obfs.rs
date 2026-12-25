@@ -136,10 +136,10 @@ impl PeerEndpointRing {
             }
             return false;
         }
-        if self.endpoints.len() >= MAX_UDP_POOL_PORTS {
-            if let Some(evicted) = self.endpoints.pop_front() {
-                self.flow_map.retain(|_, v| *v != evicted);
-            }
+        if self.endpoints.len() >= MAX_UDP_POOL_PORTS
+            && let Some(evicted) = self.endpoints.pop_front()
+        {
+            self.flow_map.retain(|_, v| *v != evicted);
         }
         self.endpoints.push_back(addr);
         true
