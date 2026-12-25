@@ -790,6 +790,10 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                                                 TUN_DRAIN_BURST - 1,
                                                 check_src,
                                             )?;
+                                            // Yield after each drained burst so `run_coordinator`'s
+                                            // outer `tokio::select!` can service inbound RX, control
+                                            // ticks, and shutdown under sustained TUN flood.
+                                            tokio::task::yield_now().await;
                                         }
                                     }
                                 }
@@ -856,6 +860,7 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                                                         TUN_DRAIN_BURST - 1,
                                                         check_src,
                                                     )?;
+                                                    tokio::task::yield_now().await;
                                                 }
                                             }
                                         }
@@ -2389,6 +2394,135 @@ mod tests {
             "expected >=15ms pacing via shared budget pool, got {elapsed:?}"
         );
         assert!(tun.recv_outbound().await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pacer_wait_drain_yields_cooperatively_under_sustained_tun_flood() {
+        struct AlwaysFloodSource {
+            src: Ipv4Addr,
+            dst: Ipv4Addr,
+            seq: u32,
+        }
+
+        impl L3RawSource for AlwaysFloodSource {
+            async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.seq = self.seq.wrapping_add(1);
+                let pkt = make_ipv4_udp_pkt(self.src, self.dst, self.seq, 300);
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                Ok(pkt.len())
+            }
+
+            fn try_read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+                self.seq = self.seq.wrapping_add(1);
+                let pkt = make_ipv4_udp_pkt(self.src, self.dst, self.seq, 300);
+                buf[..pkt.len()].copy_from_slice(&pkt);
+                Ok(Some(pkt.len()))
+            }
+
+            fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+                Ok(pkt.len())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wt_lab48_coop_yield_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_sec = now_epoch_sec();
+        let policy_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        std::fs::write(
+            &policy_path,
+            format!(
+                "meta version=1 min_grant_gen=1 issued_at={} expires_at={}\n\
+                 exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip1} if=wl3c0 status=healthy geo=verified\n\
+                 scope level=global id=* allow_countries=NL\n\
+                 key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+                 rule key=alice-k match=default action=pin_ip:nl-1a\n",
+                base_sec - 10,
+                base_sec + 300
+            ),
+        )
+        .unwrap();
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let gate = LivePolicyTxGate::open(
+            &LivePolicyConfig {
+                policy_path,
+                state_dir: None,
+                init_state: true,
+                exit_id: "nl-1a".to_string(),
+                expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
+                expected_public_ip: None,
+                expected_public_ip6: None,
+                queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
+                    max_packets: 16,
+                    max_bytes: 64 * 1024,
+                    max_wait_ms: 2000,
+                },
+                audit: None,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        // Slow 2 pps / burst 1 pacer => 500ms wait after the first packet!
+        let pacer = DualTokenPacer::new_with_burst_bytes(2, 0, 1, 0);
+        let mut tun = L3TunIo {
+            name: "wl_coop_yield".to_string(),
+            source: AlwaysFloodSource {
+                src: Ipv4Addr::new(10, 240, 0, 2),
+                dst: Ipv4Addr::new(198, 51, 100, 10),
+                seq: 0,
+            },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: Some(gate),
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: Some(pacer),
+            pacer_is_lazy: false,
+            shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
+            source_eof: false,
+            pending_paced: None,
+            epoch_clock: Arc::new(move || base_sec),
+        };
+
+        // Drain the single initial burst token so the next recv_outbound enters the 500ms pacer wait.
+        let first = tun.recv_outbound().await.unwrap().expect("first burst pkt");
+        assert!(!first.payload.is_empty());
+
+        // Under continuous always-ready TUN flood, a sibling future in `tokio::select!` (representing
+        // `raw_rx.recv()`, `probe_tick.tick()`, or `shutdown.cancelled()`) MUST win promptly rather
+        // than being starved for the 500ms pacer sleep!
+        let t0 = Instant::now();
+        let sibling_won = tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => true,
+            _ = tun.recv_outbound() => false,
+        };
+        let elapsed = t0.elapsed();
+        assert!(sibling_won, "sibling select arm must preempt pacer wait");
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "TUN flood starved cooperative select loop for {elapsed:?}"
+        );
+        // `pending_paced` must remain preserved across cancellation (cancel-safe).
+        assert!(tun.pending_paced.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -540,6 +540,7 @@ pub fn make_symmetric_faketcp_bridge(
 
 struct TxEpochState {
     epoch: u32,
+    local_boot_id: [u8; 8],
     dir_keys: DirectionalKeys,
     session: SessionKeyMaterial,
 }
@@ -547,8 +548,8 @@ struct TxEpochState {
 struct TxEngine {
     cfg: CoordinatorConfig,
     tx_dir: Direction,
+    tx_base_dir_keys: DirectionalKeys,
     tx_state: std::sync::RwLock<TxEpochState>,
-    local_boot_id: [u8; 8],
     tx_seq: AtomicU64,
     probe_id: AtomicU64,
     raw_tx: HashMap<TransportKind, Arc<RawTxSocket>>,
@@ -627,12 +628,13 @@ impl TxEngine {
             Arc::new(Self {
                 cfg: cfg.clone(),
                 tx_dir,
+                tx_base_dir_keys: tx_dir_keys.clone(),
                 tx_state: std::sync::RwLock::new(TxEpochState {
                     epoch: 0,
+                    local_boot_id,
                     dir_keys: tx_dir_keys,
                     session: tx_session,
                 }),
-                local_boot_id,
                 tx_seq: AtomicU64::new(1),
                 probe_id: AtomicU64::new(1),
                 raw_tx,
@@ -646,6 +648,13 @@ impl TxEngine {
         ))
     }
 
+    fn local_boot_id(&self) -> [u8; 8] {
+        self.tx_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_boot_id
+    }
+
     fn current_tx_epoch(&self) -> u32 {
         self.tx_state
             .read()
@@ -655,15 +664,39 @@ impl TxEngine {
 
     fn activate_tx_epoch(&self, new_epoch: u32) {
         let dir_keys = self.cfg.psk.derive_epoch_keys(self.tx_dir, new_epoch);
+        let mut st = self.tx_state.write().unwrap_or_else(|e| e.into_inner());
         let session =
             self.cfg
                 .psk
-                .derive_epoch_session_key(self.tx_dir, self.local_boot_id, new_epoch);
-        let mut st = self.tx_state.write().unwrap_or_else(|e| e.into_inner());
+                .derive_epoch_session_key(self.tx_dir, st.local_boot_id, new_epoch);
         st.epoch = new_epoch;
         st.dir_keys = dir_keys;
         st.session = session;
         self.tx_seq.store(1, Ordering::Release);
+    }
+
+    /// Resets TX back to SA epoch 0 with a freshly generated `local_boot_id` and session key so
+    /// restarting peers starting at epoch 0 can re-handshake without ChaCha20-Poly1305 nonce reuse.
+    fn reset_tx_to_epoch0_fresh_boot(&self) -> [u8; 8] {
+        let mut st = self.tx_state.write().unwrap_or_else(|e| e.into_inner());
+        let old_boot = st.local_boot_id;
+        let mut new_boot = [0u8; 8];
+        loop {
+            rand::rng().fill_bytes(&mut new_boot);
+            if new_boot != old_boot {
+                break;
+            }
+        }
+        let session = self
+            .cfg
+            .psk
+            .derive_epoch_session_key(self.tx_dir, new_boot, 0);
+        st.epoch = 0;
+        st.local_boot_id = new_boot;
+        st.dir_keys = self.tx_base_dir_keys.clone();
+        st.session = session;
+        self.tx_seq.store(1, Ordering::Release);
+        new_boot
     }
 
     fn next_data_seq(&self) -> u64 {
@@ -852,13 +885,17 @@ impl TxEngine {
         kind: TransportKind,
         frame: &[u8],
         override_udp_target: Option<SocketAddr>,
+        use_epoch0: bool,
     ) -> bool {
-        let dir_keys = self
-            .tx_state
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .dir_keys
-            .clone();
+        let dir_keys = if use_epoch0 {
+            self.tx_base_dir_keys.clone()
+        } else {
+            self.tx_state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .dir_keys
+                .clone()
+        };
         if kind == TransportKind::Faketcp && self.cfg.symmetric_faketcp {
             if self
                 .faketcp_control
@@ -920,18 +957,19 @@ impl TxEngine {
         frame_kind: FrameKind,
         ctrl: &TransportControlPayload,
     ) -> bool {
-        self.send_control_with_udp_target(kind, frame_kind, ctrl, None)
+        self.send_control_with_options(kind, frame_kind, ctrl, None, false)
     }
 
-    fn send_control_with_udp_target(
+    fn send_control_with_options(
         &self,
         kind: TransportKind,
         frame_kind: FrameKind,
         ctrl: &TransportControlPayload,
         override_udp_target: Option<SocketAddr>,
+        use_epoch0: bool,
     ) -> bool {
         let frame = mux::encode_transport_control(0, frame_kind, ctrl);
-        self.send_control_frame_bytes(kind, &frame, override_udp_target)
+        self.send_control_frame_bytes(kind, &frame, override_udp_target, use_epoch0)
     }
 
     fn send_rekey(
@@ -941,7 +979,7 @@ impl TxEngine {
         payload: &TransportRekeyPayload,
     ) -> bool {
         let frame = mux::encode_transport_rekey(0, frame_kind, payload);
-        self.send_control_frame_bytes(kind, &frame, None)
+        self.send_control_frame_bytes(kind, &frame, None, false)
     }
 
     fn send_ping(
@@ -958,7 +996,7 @@ impl TxEngine {
             probe_id,
             tx_transport_id: kind.as_u8(),
             rx_transport_id: active_rx.unwrap_or(self.cfg.rx_candidates[0]).as_u8(),
-            boot_id: self.local_boot_id,
+            boot_id: self.local_boot_id(),
             challenge,
             echoed_challenge: 0,
             timestamp_us: now_epoch_us(),
@@ -1126,7 +1164,7 @@ impl CoordRuntime {
     ) -> Self {
         let cfg = &tx.cfg;
         let rx_base_dir_keys = cfg.psk.derive_epoch_keys(rx_dir, 0);
-        let rx_handshake = BootHandshakeState::new(rx_dir, tx.local_boot_id);
+        let rx_handshake = BootHandshakeState::new(rx_dir, tx.local_boot_id());
         let fc = FailoverController::new(
             cfg.tx_candidates.clone(),
             cfg.symmetric_faketcp,
@@ -1208,6 +1246,28 @@ impl CoordRuntime {
         self.update_rx_filters(&[dir_keys]);
     }
 
+    /// Resets RX epochs for a freshly authenticated peer boot and, if TX had already rotated
+    /// past epoch 0 (or had a rekey offer in flight), atomically rotates our own `local_boot_id`
+    /// and resets TX back to epoch 0 with a fresh session key (preventing nonce reuse).
+    /// Returns `true` when TX was reset and an immediate epoch-0 `TransportPing` should be sent
+    /// (after any UDP peer address update completes).
+    fn on_peer_freshly_installed(&mut self, peer_boot_id: [u8; 8], now: Instant) -> bool {
+        self.reset_rx_epochs_for_peer(peer_boot_id);
+        if self.tx.current_tx_epoch() > 0 || self.tx_rekey_pending.is_some() {
+            let new_boot_id = self.tx.reset_tx_to_epoch0_fresh_boot();
+            self.rx_handshake.local_boot_id = new_boot_id;
+            self.tx_rekey_pending = None;
+            self.last_tx_rekey_at = Some(now);
+            info!(
+                "Reset TX SA to epoch 0 with fresh local_boot_id={:02x?} after peer restart",
+                new_boot_id
+            );
+            true
+        } else {
+            false
+        }
+    }
+
     fn rekey_drain_duration(&self) -> Duration {
         let rtt = Duration::from_millis(u64::from(self.metrics.pool_rtt_ms()));
         (rtt * 2).clamp(REKEY_DRAIN_MIN, REKEY_DRAIN_MAX)
@@ -1283,31 +1343,34 @@ impl CoordRuntime {
         }
     }
 
+    /// Opens an inbound control packet without mutating `rx_pending` state.
+    /// Returns `(plaintext, matched_pending)` so callers promote `rx_pending` ONLY after verifying
+    /// that the decoded control frame belongs to the active authenticated peer.
     fn open_rx_control_packet(
-        &mut self,
+        &self,
         rx_kind: TransportKind,
         pkt: &[u8],
-        now: Instant,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(Vec<u8>, bool)> {
         let cipher = self.tx.cfg.cipher;
         if let Some(ref active) = self.rx_active
             && let Some(pt) = open_control_packet(rx_kind, cipher, &active.dir_keys, pkt)
         {
-            return Some(pt);
+            return Some((pt, false));
         }
         if let Some(ref pending) = self.rx_pending
             && let Some(pt) = open_control_packet(rx_kind, cipher, &pending.slot.dir_keys, pkt)
         {
-            self.promote_pending_rx_epoch(now);
-            return Some(pt);
+            return Some((pt, true));
         }
         if let Some(ref prev) = self.rx_previous
             && let Some(pt) = open_control_packet(rx_kind, cipher, &prev.slot.dir_keys, pkt)
         {
-            return Some(pt);
+            return Some((pt, false));
         }
-        if self.rx_active.as_ref().is_none_or(|a| a.epoch != 0) {
-            return open_control_packet(rx_kind, cipher, &self.rx_base_dir_keys, pkt);
+        if self.rx_active.as_ref().is_none_or(|a| a.epoch != 0)
+            && let Some(pt) = open_control_packet(rx_kind, cipher, &self.rx_base_dir_keys, pkt)
+        {
+            return Some((pt, false));
         }
         None
     }
@@ -1359,6 +1422,7 @@ impl CoordRuntime {
         rx_kind: TransportKind,
         offer: &TransportRekeyPayload,
         src_addr: Option<SocketAddr>,
+        matched_pending: bool,
         now: Instant,
     ) {
         if rx_kind == TransportKind::Udp
@@ -1378,6 +1442,9 @@ impl CoordRuntime {
         if offer.boot_id != peer_boot_id {
             debug!("Ignoring TransportRekeyOffer with mismatched peer boot_id");
             return;
+        }
+        if matched_pending {
+            self.promote_pending_rx_epoch(now);
         }
         self.maybe_finish_rx_drain(now);
         let Some(ref active) = self.rx_active else {
@@ -1446,6 +1513,7 @@ impl CoordRuntime {
         rx_kind: TransportKind,
         ack: &TransportRekeyPayload,
         src_addr: Option<SocketAddr>,
+        matched_pending: bool,
         now: Instant,
     ) {
         if rx_kind == TransportKind::Udp
@@ -1459,8 +1527,9 @@ impl CoordRuntime {
             debug!("Ignoring TransportRekeyAck from unverified UDP source {src}");
             return;
         }
+        let local_boot_id = self.tx.local_boot_id();
         let matches = self.tx_rekey_pending.as_ref().is_some_and(|p| {
-            p.epoch == ack.epoch && p.nonce == ack.nonce && ack.boot_id == self.tx.local_boot_id
+            p.epoch == ack.epoch && p.nonce == ack.nonce && ack.boot_id == local_boot_id
         });
         if !matches {
             debug!(
@@ -1468,6 +1537,9 @@ impl CoordRuntime {
                 ack.epoch
             );
             return;
+        }
+        if matched_pending {
+            self.promote_pending_rx_epoch(now);
         }
         self.tx_rekey_pending = None;
         self.tx.activate_tx_epoch(ack.epoch);
@@ -1508,7 +1580,7 @@ impl CoordRuntime {
             if now.saturating_duration_since(pending.last_sent_at) >= REKEY_OFFER_RETRY_INTERVAL {
                 let offer = TransportRekeyPayload {
                     epoch: pending.epoch,
-                    boot_id: self.tx.local_boot_id,
+                    boot_id: self.tx.local_boot_id(),
                     nonce: pending.nonce,
                 };
                 pending.last_sent_at = now;
@@ -1531,7 +1603,7 @@ impl CoordRuntime {
             }
             let offer = TransportRekeyPayload {
                 epoch: next_epoch,
-                boot_id: self.tx.local_boot_id,
+                boot_id: self.tx.local_boot_id(),
                 nonce,
             };
             self.tx_rekey_pending = Some(TxRekeyPending {
@@ -1585,6 +1657,7 @@ impl CoordRuntime {
         rx_kind: TransportKind,
         frame: &[u8],
         src_addr: Option<SocketAddr>,
+        matched_pending: bool,
     ) {
         let Some(mux_frame) = mux::decode(frame) else {
             return;
@@ -1593,14 +1666,14 @@ impl CoordRuntime {
         match mux_frame.kind {
             FrameKind::TransportRekeyOffer => {
                 if let Some(offer) = mux::decode_transport_rekey(mux_frame.payload) {
-                    self.handle_rekey_offer(rx_kind, &offer, src_addr, now);
+                    self.handle_rekey_offer(rx_kind, &offer, src_addr, matched_pending, now);
                 }
                 self.publish_health(now);
                 return;
             }
             FrameKind::TransportRekeyAck => {
                 if let Some(ack) = mux::decode_transport_rekey(mux_frame.payload) {
-                    self.handle_rekey_ack(rx_kind, &ack, src_addr, now);
+                    self.handle_rekey_ack(rx_kind, &ack, src_addr, matched_pending, now);
                 }
                 self.publish_health(now);
                 return;
@@ -1626,8 +1699,9 @@ impl CoordRuntime {
                 let (mut b_chal, accepted, freshly_installed) = self
                     .rx_handshake
                     .on_peer_ping_detailed(&self.tx.cfg.psk, &ctrl);
+                let mut send_post_reset_ping = false;
                 if freshly_installed {
-                    self.reset_rx_epochs_for_peer(ctrl.boot_id);
+                    send_post_reset_ping = self.on_peer_freshly_installed(ctrl.boot_id, now);
                 }
 
                 let udp_reply_target = if let Some(roam_src) = udp_unverified_src {
@@ -1635,9 +1709,11 @@ impl CoordRuntime {
                         if let Some(ref udp) = self.tx.udp_tx {
                             let had_peer = udp.has_peer();
                             udp.update_authenticated_peer(roam_src);
-                            if !had_peer && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp)
+                            if (!had_peer || send_post_reset_ping)
+                                && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp)
                             {
                                 self.send_ping(TransportKind::Udp);
+                                send_post_reset_ping = false;
                             }
                         }
                         self.active_rx = Some(rx_kind);
@@ -1654,37 +1730,58 @@ impl CoordRuntime {
                     }
                 } else {
                     if accepted {
+                        if matched_pending && !freshly_installed {
+                            self.promote_pending_rx_epoch(now);
+                        }
                         self.active_rx = Some(rx_kind);
                         self.last_rx_at = Some(now);
                     }
                     None
                 };
+                if send_post_reset_ping {
+                    self.send_ping(self.fc.active_tx);
+                }
 
+                // When challenging an unknown/restarted peer (`!accepted`), seal the challenge
+                // Pong with epoch-0 base wire IDs (without mutating `tx_state` or `udp.peer`)
+                // so a freshly booted peer at epoch 0 can receive it and complete 1-RTT confirm.
+                let use_epoch0_reply = !accepted;
                 let pong = TransportControlPayload {
                     probe_id: ctrl.probe_id,
                     tx_transport_id: ctrl.tx_transport_id,
                     rx_transport_id: rx_kind.as_u8(),
-                    boot_id: self.tx.local_boot_id,
+                    boot_id: self.tx.local_boot_id(),
                     challenge: b_chal,
                     echoed_challenge: ctrl.challenge,
                     timestamp_us: ctrl.timestamp_us,
                     inbound_grant: self.metrics.local_outbound_grant(),
                 };
                 if let Some(target) = udp_reply_target {
-                    let _ = self.tx.send_control_with_udp_target(
+                    let _ = self.tx.send_control_with_options(
                         TransportKind::Udp,
                         FrameKind::TransportPong,
                         &pong,
                         Some(target),
+                        use_epoch0_reply,
                     );
                 } else if self.fc.is_confirmed() {
-                    let _ =
-                        self.tx
-                            .send_control(self.fc.active_tx, FrameKind::TransportPong, &pong);
+                    let _ = self.tx.send_control_with_options(
+                        self.fc.active_tx,
+                        FrameKind::TransportPong,
+                        &pong,
+                        None,
+                        use_epoch0_reply,
+                    );
                 } else {
                     // Unconfirmed own TX: blast Pong across all candidates so peer gets it.
                     for &k in &self.tx.cfg.tx_candidates {
-                        let _ = self.tx.send_control(k, FrameKind::TransportPong, &pong);
+                        let _ = self.tx.send_control_with_options(
+                            k,
+                            FrameKind::TransportPong,
+                            &pong,
+                            None,
+                            use_epoch0_reply,
+                        );
                     }
                 }
             }
@@ -1702,6 +1799,9 @@ impl CoordRuntime {
                         ctrl.probe_id, confirmed_tx
                     );
                     return;
+                }
+                if matched_pending {
+                    self.promote_pending_rx_epoch(now);
                 }
                 if rx_kind == TransportKind::Udp
                     && let Some(peer) = src_addr
@@ -1746,7 +1846,7 @@ impl CoordRuntime {
                         probe_id: ctrl.probe_id,
                         tx_transport_id: confirmed_tx.as_u8(),
                         rx_transport_id: rx_kind.as_u8(),
-                        boot_id: self.tx.local_boot_id,
+                        boot_id: self.tx.local_boot_id(),
                         challenge: 0,
                         echoed_challenge: ctrl.challenge,
                         timestamp_us: ctrl.timestamp_us,
@@ -1777,8 +1877,9 @@ impl CoordRuntime {
                 let (accepted, freshly_installed) = self
                     .rx_handshake
                     .on_peer_confirm_detailed(&self.tx.cfg.psk, &ctrl);
+                let mut send_post_reset_ping = false;
                 if freshly_installed {
-                    self.reset_rx_epochs_for_peer(ctrl.boot_id);
+                    send_post_reset_ping = self.on_peer_freshly_installed(ctrl.boot_id, now);
                 }
                 let udp_unverified_src = if rx_kind == TransportKind::Udp {
                     src_addr.filter(|&src| {
@@ -1792,12 +1893,16 @@ impl CoordRuntime {
                 };
                 if let Some(roam_src) = udp_unverified_src {
                     if freshly_installed || roam_verified {
-                        let mut trigger_cold_ping = false;
+                        if matched_pending && !freshly_installed {
+                            self.promote_pending_rx_epoch(now);
+                        }
+                        let mut trigger_ping = send_post_reset_ping;
                         if let Some(ref udp) = self.tx.udp_tx {
                             let had_peer = udp.has_peer();
                             udp.update_authenticated_peer(roam_src);
-                            trigger_cold_ping = !had_peer
-                                && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp);
+                            if !had_peer || freshly_installed {
+                                trigger_ping = true;
+                            }
                         }
                         self.active_rx = Some(rx_kind);
                         self.last_rx_at = Some(now);
@@ -1807,7 +1912,7 @@ impl CoordRuntime {
                                 ctrl.boot_id, rx_kind
                             );
                         }
-                        if trigger_cold_ping {
+                        if trigger_ping && self.tx.cfg.tx_candidates.contains(&TransportKind::Udp) {
                             self.send_ping(TransportKind::Udp);
                         }
                     } else {
@@ -1817,6 +1922,9 @@ impl CoordRuntime {
                         return;
                     }
                 } else if accepted || roam_verified {
+                    if matched_pending && !freshly_installed {
+                        self.promote_pending_rx_epoch(now);
+                    }
                     self.active_rx = Some(rx_kind);
                     self.last_rx_at = Some(now);
                     if !was_installed && freshly_installed {
@@ -1824,6 +1932,9 @@ impl CoordRuntime {
                             "Installed peer session key for boot_id={:02x?} via {:?}",
                             ctrl.boot_id, rx_kind
                         );
+                    }
+                    if send_post_reset_ping {
+                        self.send_ping(self.fc.active_tx);
                     }
                 }
             }
@@ -1841,9 +1952,9 @@ impl CoordRuntime {
     ) {
         let now = Instant::now();
         if is_control_packet(rx_kind, pkt) {
-            if let Some(pt) = self.open_rx_control_packet(rx_kind, pkt, now) {
+            if let Some((pt, matched_pending)) = self.open_rx_control_packet(rx_kind, pkt) {
                 self.metrics.record_wire_control_rx(pkt.len());
-                self.handle_control_frame(rx_kind, &pt, src_addr);
+                self.handle_control_frame(rx_kind, &pt, src_addr, matched_pending);
             }
             return;
         }
@@ -1902,11 +2013,16 @@ impl CoordRuntime {
             FrameKind::SealedData => {
                 let now = Instant::now();
                 if is_control_packet(TransportKind::Faketcp, mux_frame.payload) {
-                    if let Some(pt) =
-                        self.open_rx_control_packet(TransportKind::Faketcp, mux_frame.payload, now)
+                    if let Some((pt, matched_pending)) =
+                        self.open_rx_control_packet(TransportKind::Faketcp, mux_frame.payload)
                     {
                         self.metrics.record_wire_control_rx(frame.len());
-                        self.handle_control_frame(TransportKind::Faketcp, &pt, None);
+                        self.handle_control_frame(
+                            TransportKind::Faketcp,
+                            &pt,
+                            None,
+                            matched_pending,
+                        );
                     }
                     return;
                 }
@@ -3769,5 +3885,264 @@ mod tests {
         let _ = relay_task.await;
         srv_task.await.unwrap().unwrap();
         cli_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn peer_restart_after_sa_epoch_rekey_recovers_with_fresh_boot_id_and_zero_deadlock() {
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let psk = PskMaterial::from_bytes([0xb4; 32]);
+        let make_cfg = || CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Udp],
+            rx_candidates: vec![TransportKind::Udp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            udp_port,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+            rekey_interval: Some(Duration::from_millis(150)),
+        };
+
+        let srv_shutdown = CancellationToken::new();
+        let (srv_io, mut srv_h) = MemoryPacketIo::pair(64);
+        let srv_m = Metrics::new("server", "l3", false, None, 1);
+        let srv_task = tokio::spawn(run_coordinator(
+            "server-restart-rekey",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            make_cfg(),
+            None,
+            srv_m.clone(),
+            srv_shutdown.clone(),
+        ));
+        time::sleep(Duration::from_millis(30)).await;
+
+        // Boot client #1 and let BOTH sides rotate to SA epoch >= 1.
+        let cli1_shutdown = CancellationToken::new();
+        let (cli1_io, cli1_h) = MemoryPacketIo::pair(64);
+        let cli1_m = Metrics::new("client1", "l3", false, None, 1);
+        let cli1_task = tokio::spawn(run_coordinator(
+            "client1-restart-rekey",
+            cli1_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            make_cfg(),
+            None,
+            cli1_m.clone(),
+            cli1_shutdown.clone(),
+        ));
+
+        time::timeout(Duration::from_secs(5), async {
+            while cli1_m.rekeys_completed() < 1 || srv_m.rekeys_completed() < 1 {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("initial client #1 and server did not rotate to epoch >= 1");
+
+        cli1_h.push_outbound(1, b"gen1-c2s".to_vec()).await.unwrap();
+        let g1 = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(g1.payload, b"gen1-c2s");
+
+        // Stop client #1 (simulating peer crash/restart) while server stays alive at tx_epoch >= 1.
+        cli1_shutdown.cancel();
+        cli1_task.await.unwrap().unwrap();
+        drop(cli1_h);
+        let srv_rekeys_before_restart = srv_m.rekeys_completed();
+
+        // Start a brand-new client #2 at epoch 0 on a new ephemeral UDP port.
+        let cli2_shutdown = CancellationToken::new();
+        let (cli2_io, mut cli2_h) = MemoryPacketIo::pair(64);
+        let cli2_m = Metrics::new("client2", "l3", false, None, 1);
+        let cli2_task = tokio::spawn(run_coordinator(
+            "client2-restart-rekey",
+            cli2_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            make_cfg(),
+            None,
+            cli2_m.clone(),
+            cli2_shutdown.clone(),
+        ));
+
+        // Client #2 MUST complete 1-RTT boot handshake with surviving server without deadlocking.
+        time::timeout(Duration::from_secs(5), async {
+            while !cli2_m.to_json().contains("\"healthyStreams\":1") {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restarted client #2 deadlocked handshaking with server at tx_epoch >= 1");
+
+        // Bidirectional traffic MUST flow immediately across the recovered tunnel.
+        cli2_h
+            .push_outbound(2, b"gen2-c2s-after-restart".to_vec())
+            .await
+            .unwrap();
+        let g2_srv = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+            .await
+            .expect("server did not receive post-restart client packet")
+            .unwrap();
+        assert_eq!(g2_srv.payload, b"gen2-c2s-after-restart");
+
+        srv_h
+            .push_outbound(2, b"gen2-s2c-after-restart".to_vec())
+            .await
+            .unwrap();
+        let g2_cli = time::timeout(Duration::from_secs(2), cli2_h.recv_inbound())
+            .await
+            .expect("restarted client #2 did not receive server packet")
+            .unwrap();
+        assert_eq!(g2_cli.payload, b"gen2-s2c-after-restart");
+
+        // And BOTH sides must cleanly rekey again on the recovered generation!
+        time::timeout(Duration::from_secs(5), async {
+            while cli2_m.rekeys_completed() < 1
+                || srv_m.rekeys_completed() <= srv_rekeys_before_restart
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("post-restart tunnel did not complete subsequent SA epoch rekeys");
+
+        cli2_shutdown.cancel();
+        srv_shutdown.cancel();
+        cli2_task.await.unwrap().unwrap();
+        srv_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn replayed_prior_boot_epoch1_control_packet_does_not_promote_rx_pending() {
+        let psk = PskMaterial::from_bytes([0xc5; 32]);
+        let cfg = CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Faketcp],
+            rx_candidates: vec![TransportKind::Faketcp],
+            symmetric_faketcp: true,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: None,
+            raw_fwmark: None,
+            uni_tcp_dst_port: 443,
+            uni_tcp_listen_port: 443,
+            udp_port: 4500,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+            rekey_interval: None,
+        };
+        let (tx_tx, _tx_rx) = mpsc::channel(16);
+        let ctrl = PoolControl::new(false);
+        ctrl.set_healthy_streams(1);
+        let metrics = Metrics::new("server", "l3", false, None, 1);
+        let (tx_engine, _) = TxEngine::open(
+            &cfg,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            Some(tx_tx),
+            Some(ctrl),
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut rt = CoordRuntime::new(
+            tx_engine,
+            Direction::ClientToServer,
+            HashMap::new(),
+            metrics,
+        );
+
+        // Install authenticated peer boot_id = [0x11; 8] at epoch 0 and open rx_pending(epoch = 1).
+        let live_boot = [0x11u8; 8];
+        rt.rx_handshake.install_peer(&psk, live_boot);
+        rt.reset_rx_epochs_for_peer(live_boot);
+        let offer = TransportRekeyPayload {
+            epoch: 1,
+            boot_id: live_boot,
+            nonce: 42,
+        };
+        rt.handle_rekey_offer(TransportKind::Faketcp, &offer, None, false, Instant::now());
+        assert_eq!(rt.rx_active.as_ref().unwrap().epoch, 0);
+        assert_eq!(rt.rx_pending.as_ref().unwrap().slot.epoch, 1);
+        assert!(rt.rx_previous.is_none());
+
+        // Craft a replayed prior-boot TransportPing sealed with epoch-1 wire IDs and stale boot_id.
+        let c2s_e1 = psk.derive_epoch_keys(Direction::ClientToServer, 1);
+        let stale_ping = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 7,
+                tx_transport_id: TransportKind::Faketcp.as_u8(),
+                rx_transport_id: TransportKind::Faketcp.as_u8(),
+                boot_id: [0x99; 8],
+                challenge: 111,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        let sealed_stale = seal_control_packet(
+            TransportKind::Faketcp,
+            CipherMode::ChaCha20Poly1305,
+            &c2s_e1,
+            &stale_ping,
+        )
+        .unwrap();
+        let outer_stale = mux::encode_with_headroom(0, 0, FrameKind::SealedData, &sealed_stale);
+        rt.process_faketcp_bridge_frame(&outer_stale, |_| {});
+
+        // Stale prior-boot control frame MUST NOT promote rx_pending or start drain timer!
+        assert_eq!(rt.rx_active.as_ref().unwrap().epoch, 0);
+        assert_eq!(rt.rx_pending.as_ref().unwrap().slot.epoch, 1);
+        assert!(rt.rx_previous.is_none());
+
+        // Now a genuine epoch-1 TransportPing from live_boot DOES promote rx_pending -> rx_active!
+        let live_ping = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 8,
+                tx_transport_id: TransportKind::Faketcp.as_u8(),
+                rx_transport_id: TransportKind::Faketcp.as_u8(),
+                boot_id: live_boot,
+                challenge: 222,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        let sealed_live = seal_control_packet(
+            TransportKind::Faketcp,
+            CipherMode::ChaCha20Poly1305,
+            &c2s_e1,
+            &live_ping,
+        )
+        .unwrap();
+        let outer_live = mux::encode_with_headroom(0, 0, FrameKind::SealedData, &sealed_live);
+        rt.process_faketcp_bridge_frame(&outer_live, |_| {});
+
+        assert_eq!(rt.rx_active.as_ref().unwrap().epoch, 1);
+        assert!(rt.rx_pending.is_none());
+        assert_eq!(rt.rx_previous.as_ref().unwrap().slot.epoch, 0);
     }
 }
