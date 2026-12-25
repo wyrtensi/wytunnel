@@ -132,7 +132,7 @@ fn main() {
                 .arg(Arg::new("policy").long("policy").required(false).value_name("PATH"))
                 .arg(Arg::new("cache").long("cache").required(false).value_name("PATH"))
                 .arg(Arg::new("now").long("now").required(false).value_name("EPOCH"))
-                .arg(Arg::new("awg_if").long("awg-if").required(true).value_name("IFACE"))
+                .arg(Arg::new("ingress_if").long("ingress-if").required(true).value_name("IFACE"))
                 .arg(Arg::new("local_gw").long("local-gw").required(true).value_name("IPV4")),
         )
         .subcommand(
@@ -327,9 +327,15 @@ fn main() {
                 .get_one::<String>("now")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or_else(now_epoch_secs);
-            let awg_if = sub.get_one::<String>("awg_if").unwrap();
+            let ingress_if = sub.get_one::<String>("ingress_if").unwrap();
             let local_gw = sub.get_one::<String>("local_gw").unwrap();
-            render_bridge_script(primary.as_deref(), cache.as_deref(), now, awg_if, local_gw);
+            render_bridge_script(
+                primary.as_deref(),
+                cache.as_deref(),
+                now,
+                ingress_if,
+                local_gw,
+            );
         }
         Some(("render-node", sub)) => {
             let primary = sub.get_one::<String>("policy").map(PathBuf::from);
@@ -350,7 +356,7 @@ fn render_bridge_script(
     primary: Option<&std::path::Path>,
     cache: Option<&std::path::Path>,
     now: u64,
-    awg_if: &str,
+    ingress_if: &str,
     local_gw: &str,
 ) {
     println!("#!/usr/bin/env bash");
@@ -376,7 +382,7 @@ fn render_bridge_script(
             );
             println!("    chain forward {{");
             println!("        type filter hook forward priority 0; policy drop;");
-            println!("        iifname \"{awg_if}\" drop");
+            println!("        iifname \"{ingress_if}\" drop");
             println!("    }}");
             println!(
                 "    chain postrouting {{ type nat hook postrouting priority 100; policy accept; }}"
@@ -398,7 +404,7 @@ fn render_bridge_script(
         println!("delete table inet wt_policy");
         println!("table inet wt_policy {{");
         println!(
-            "    chain forward {{ type filter hook forward priority 0; policy drop; iifname \"{awg_if}\" drop; }}"
+            "    chain forward {{ type filter hook forward priority 0; policy drop; iifname \"{ingress_if}\" drop; }}"
         );
         println!("}}");
         println!("NFT_EOF");
@@ -525,7 +531,7 @@ fn render_bridge_script(
     nft.push("    chain prerouting {".to_string());
     nft.push("        type filter hook prerouting priority -150; policy accept;".to_string());
     nft.push(format!(
-        "        iifname \"{awg_if}\" ct state established,related meta mark set ct mark"
+        "        iifname \"{ingress_if}\" ct state established,related meta mark set ct mark"
     ));
 
     let mut check_dest_deny_rules: Vec<String> = Vec::new();
@@ -592,7 +598,7 @@ fn render_bridge_script(
             emit_bridge_rule(
                 &mut nft,
                 &mut check_dest_deny_rules,
-                awg_if,
+                ingress_if,
                 key,
                 Some(format!("ip daddr {c} {proto_kw} dport {dport}")),
                 &dec,
@@ -614,7 +620,7 @@ fn render_bridge_script(
             emit_bridge_rule(
                 &mut nft,
                 &mut check_dest_deny_rules,
-                awg_if,
+                ingress_if,
                 key,
                 Some(format!("ip daddr {dc} th dport 53")),
                 &dec,
@@ -635,7 +641,7 @@ fn render_bridge_script(
         emit_bridge_rule(
             &mut nft,
             &mut check_dest_deny_rules,
-            awg_if,
+            ingress_if,
             key,
             Some("th dport 53".to_string()),
             &dns_def,
@@ -656,7 +662,7 @@ fn render_bridge_script(
             emit_bridge_rule(
                 &mut nft,
                 &mut check_dest_deny_rules,
-                awg_if,
+                ingress_if,
                 key,
                 Some(format!("ip daddr {c}")),
                 &dec,
@@ -678,7 +684,7 @@ fn render_bridge_script(
             emit_bridge_rule(
                 &mut nft,
                 &mut check_dest_deny_rules,
-                awg_if,
+                ingress_if,
                 key,
                 Some(format!("ip daddr @geo_cc_{cc}")),
                 &dec,
@@ -700,7 +706,7 @@ fn render_bridge_script(
             emit_bridge_rule(
                 &mut nft,
                 &mut check_dest_deny_rules,
-                awg_if,
+                ingress_if,
                 key,
                 Some("ip daddr != @geo_known".to_string()),
                 &dec,
@@ -722,7 +728,7 @@ fn render_bridge_script(
         emit_bridge_rule(
             &mut nft,
             &mut check_dest_deny_rules,
-            awg_if,
+            ingress_if,
             key,
             None,
             &def_dec,
@@ -744,24 +750,26 @@ fn render_bridge_script(
     nft.push("        type filter hook forward priority 0; policy drop;".to_string());
     if ipv6_allowed_clients.is_empty() {
         nft.push(format!(
-            "        iifname \"{awg_if}\" meta nfproto ipv6 drop"
+            "        iifname \"{ingress_if}\" meta nfproto ipv6 drop"
         ));
     }
     nft.push(format!(
-        "        iifname \"{awg_if}\" meta mark {DROP_MARK} drop"
+        "        iifname \"{ingress_if}\" meta mark {DROP_MARK} drop"
     ));
-    nft.push(format!("        iifname \"{awg_if}\" jump check_dest_deny"));
+    nft.push(format!(
+        "        iifname \"{ingress_if}\" jump check_dest_deny"
+    ));
     // Outbound client -> pinned exit: MUST be in @active_grants AND exit via exact tunnel_if.
     for (eid, ep) in &snap.exits {
         let tid = exit_tables[eid];
         nft.push(format!(
-            "        iifname \"{awg_if}\" meta mark and 0x0000ffff == 0x{tid:04x} ip saddr . meta mark @active_grants oifname \"{}\" accept",
+            "        iifname \"{ingress_if}\" meta mark and 0x0000ffff == 0x{tid:04x} ip saddr . meta mark @active_grants oifname \"{}\" accept",
             ep.tunnel_if
         ));
     }
     // Return traffic -> client: MUST belong to an active, non-expired, non-revoked grant!
     nft.push(format!(
-        "        oifname \"{awg_if}\" ct state established,related ip daddr . ct mark @active_grants accept"
+        "        oifname \"{ingress_if}\" ct state established,related ip daddr . ct mark @active_grants accept"
     ));
     nft.push("    }".to_string());
 
@@ -791,7 +799,7 @@ fn render_bridge_script(
     println!("delete table inet wt_policy");
     println!("table inet wt_policy {{");
     println!(
-        "    chain forward {{ type filter hook forward priority 0; policy drop; iifname \"{awg_if}\" drop; }}"
+        "    chain forward {{ type filter hook forward priority 0; policy drop; iifname \"{ingress_if}\" drop; }}"
     );
     println!("}}");
     println!("NFT_EXPIRED_EOF");
@@ -824,7 +832,7 @@ fn render_bridge_script(
 fn emit_bridge_rule(
     nft: &mut Vec<String>,
     check_dest_deny_rules: &mut Vec<String>,
-    awg_if: &str,
+    ingress_if: &str,
     key: &ClientKey,
     extra_match: Option<String>,
     dec: &RouteDecision,
@@ -845,7 +853,7 @@ fn emit_bridge_rule(
             if let Some(&tid) = exit_tables.get(exit_id) {
                 let mark = full_flow_mark(key, *grant_generation, tid);
                 nft.push(format!(
-                    "        iifname \"{awg_if}\" ct state new ip saddr {}{m} meta mark == 0 meta mark set 0x{mark:08x} ct mark set meta mark",
+                    "        iifname \"{ingress_if}\" ct state new ip saddr {}{m} meta mark == 0 meta mark set 0x{mark:08x} ct mark set meta mark",
                     key.client_ip
                 ));
                 if !m.is_empty() {
@@ -856,7 +864,7 @@ fn emit_bridge_rule(
         }
         RouteDecision::Drop { reason, .. } => {
             nft.push(format!(
-                "        iifname \"{awg_if}\" ct state new ip saddr {}{m} meta mark == 0 meta mark set {DROP_MARK} ct mark set {DROP_MARK} comment \"drop:{}\"",
+                "        iifname \"{ingress_if}\" ct state new ip saddr {}{m} meta mark == 0 meta mark set {DROP_MARK} ct mark set {DROP_MARK} comment \"drop:{}\"",
                 key.client_ip,
                 reason.as_str()
             ));

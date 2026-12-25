@@ -230,7 +230,7 @@ impl EffectivePermissions {
     }
 }
 
-/// Registered device/key (1:1 with an official AmneziaVPN WireGuard/AWG peer `/32`).
+/// Registered device/key (1:1 with a tunnel peer `/32`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientKey {
     pub key_id: String,
@@ -2100,18 +2100,18 @@ mod tests {
 
     const SAMPLE_POLICY: &str = r#"
 meta version=7 min_grant_gen=1 issued_at=1000 expires_at=2000
-geo_cidr country=RU cidr=198.18.30.0/24
+geo_cidr country=GB cidr=198.18.30.0/24
 geo_cidr country=US cidr=198.18.10.0/24
 geo_cidr country=US cidr=198.18.20.0/24
 geo_cidr country=DE cidr=198.18.40.0/24
-exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
-exit id=nl-1b node=nl-1 bridge=msk-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
-exit id=de-1a node=de-1 bridge=msk-1 if=wl3_de1a ip=198.51.100.21 country=DE geo=verified status=healthy
-exit id=unk-1 node=unk-n bridge=msk-1 if=wl3_unk ip=198.51.100.99 country=UNKNOWN geo=unknown status=healthy
-exit id=ru-local node=msk-1 bridge=msk-1 if=wan0 ip=192.0.2.10 country=RU geo=verified status=healthy local=true
+exit id=nl-1a node=nl-1 bridge=br-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
+exit id=nl-1b node=nl-1 bridge=br-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
+exit id=de-1a node=de-1 bridge=br-1 if=wl3_de1a ip=198.51.100.21 country=DE geo=verified status=healthy
+exit id=unk-1 node=unk-n bridge=br-1 if=wl3_unk ip=198.51.100.99 country=UNKNOWN geo=unknown status=healthy
+exit id=local-1 node=br-1 bridge=br-1 if=wan0 ip=192.0.2.10 country=GB geo=verified status=healthy local=true
 
 scope level=global id=* deny_ipv6=true allow_country_failover=false
-scope level=group id=vip allow_countries=NL,DE,RU
+scope level=group id=vip allow_countries=NL,DE,GB
 scope level=user id=alice deny_countries=DE
 
 key id=alice-phone user=alice groups=vip client_ip=10.250.1.2 grant_gen=1
@@ -2120,7 +2120,7 @@ key id=charlie-revoked user=charlie groups=vip client_ip=10.250.1.4 revoked=true
 
 rule key=alice-phone match=cidr:198.18.10.0/24 action=pin_ip:nl-1a
 rule key=alice-phone match=cidr:198.18.20.0/24 action=pin_ip:nl-1b
-rule key=alice-phone match=country:RU action=pin_local:ru-local
+rule key=alice-phone match=country:GB action=pin_local:local-1
 rule key=alice-phone match=cidr:198.18.40.0/24 action=pin_ip:de-1a
 rule key=alice-phone match=dns:198.18.53.53/32 action=pin_ip:nl-1a
 rule key=alice-phone match=dns action=drop
@@ -2140,7 +2140,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
         let grouped = snap.grouped_by_country();
         assert_eq!(grouped["NL"]["nl-1"].len(), 2);
         assert_eq!(grouped["DE"]["de-1"].len(), 1);
-        assert_eq!(grouped["RU"]["msk-1"].len(), 1);
+        assert_eq!(grouped["GB"]["br-1"].len(), 1);
         assert_eq!(grouped["UNKNOWN"]["unk-n"].len(), 1);
     }
 
@@ -2176,8 +2176,8 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             RouteDecision::ForwardL3 { public_ip, .. } if public_ip == Ipv4Addr::new(203, 0, 113, 12)
         ));
 
-        // Destination country RU resolved directly from geo_cidrs (no dst_country hint needed).
-        let d_ru = snap.resolve(&RouteQuery {
+        // Destination country GB resolved directly from geo_cidrs (no dst_country hint needed).
+        let d_local = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
             dst_ip: Some(Ipv4Addr::new(198, 18, 30, 30)),
             dst_country: None,
@@ -2187,7 +2187,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             now_epoch_sec: 1500,
         });
         assert!(matches!(
-            d_ru,
+            d_local,
             RouteDecision::LocalBridge { public_ip, .. } if public_ip == Ipv4Addr::new(192, 0, 2, 10)
         ));
 
@@ -2209,7 +2209,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             }
         );
 
-        // Deny overrides allow: alice has user-level deny_countries=DE despite group allow_countries=NL,DE,RU.
+        // Deny overrides allow: alice has user-level deny_countries=DE despite group allow_countries=NL,DE,GB.
         let d_de = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
             dst_ip: Some(Ipv4Addr::new(198, 18, 40, 40)),
@@ -2242,7 +2242,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
             RouteDecision::ForwardL3 { public_ip, .. } if public_ip == Ipv4Addr::new(198, 51, 100, 21)
         ));
 
-        // Pinned exit outage: mark nl-1a DOWN -> Alice site A MUST DROP (never switch to nl-1b or ru-local!).
+        // Pinned exit outage: mark nl-1a DOWN -> Alice site A MUST DROP (never switch to nl-1b or local-1!).
         snap.exits.get_mut("nl-1a").unwrap().status = ExitStatus::Down;
         let d_down = snap.resolve(&RouteQuery {
             key_id: "alice-phone",
@@ -2516,7 +2516,7 @@ rule key=bob-laptop match=default action=pin_countries:DE,NL auto_switch=true
     fn rejects_unsupported_country_rules_and_ambiguous_equal_specificity_conflicts() {
         let missing_geo = r#"
 meta version=1 issued_at=100 expires_at=200
-exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
+exit id=nl-1a node=nl-1 bridge=br-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
 key id=k1 user=u1 client_ip=10.250.1.2
 rule key=k1 match=country:FR action=pin_ip:nl-1a
 "#;
@@ -2528,8 +2528,8 @@ rule key=k1 match=country:FR action=pin_ip:nl-1a
 
         let ambiguous = r#"
 meta version=1 issued_at=100 expires_at=200
-exit id=nl-1a node=nl-1 bridge=msk-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
-exit id=nl-1b node=nl-1 bridge=msk-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
+exit id=nl-1a node=nl-1 bridge=br-1 if=wl3_nl1a ip=203.0.113.11 country=NL geo=verified status=healthy
+exit id=nl-1b node=nl-1 bridge=br-1 if=wl3_nl1b ip=203.0.113.12 country=NL geo=verified status=healthy
 key id=k1 user=u1 client_ip=10.250.1.2
 rule key=k1 match=default action=pin_ip:nl-1a
 rule key=k1 match=default action=pin_ip:nl-1b

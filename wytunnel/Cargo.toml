@@ -8,7 +8,7 @@ repository = "https://github.com/wyrtensi/wytunnel"
 readme = "../README.md"
 description = """
 High-performance FakeTCP UDP tunnel with eBPF clsact offload, SIMD Reed-Solomon FEC,
-DPI hardening, eBPF-aware keepalive/session recovery, and an optional persistent
+framing customization, eBPF-aware keepalive/session recovery, and an optional persistent
 multi-stream tunnel pool with seamless auto-rotation.
 """
 

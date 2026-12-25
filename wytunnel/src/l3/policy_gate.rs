@@ -2624,8 +2624,8 @@ mod tests {
              exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de_a} if=wl3c0 status=healthy geo=verified\n\
              exit id=de-1b bridge=br-1 node=de-2 country=DE ip={ip_de_b} if=wl3c1 status=healthy geo=verified\n\
              exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip_nl_a} if=wl3c2 status=healthy geo=verified\n\
-             exit id=br-local bridge=br-1 node=br-1 country=RU ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
-             scope level=global id=* allow_countries=DE,NL,RU allow_local_bridge=true\n\
+             exit id=br-local bridge=br-1 node=br-1 country=US ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
+             scope level=global id=* allow_countries=DE,NL,US allow_local_bridge=true\n\
              key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
              key id=bob-k user=bob client_ip=10.240.0.3 revoked=false grant_gen=1\n\
              rule key=alice-k match=tcp:198.18.0.10/32:443 action=pin_ip:de-1a\n\
@@ -3160,8 +3160,8 @@ mod tests {
         let ip_br = Ipv4Addr::new(192, 0, 2, 10);
         let pol = format!(
             "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
-             exit id=same-exit bridge=br-1 node=br-1 country=RU ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
-             scope level=global id=* allow_countries=RU allow_local_bridge=true\n\
+             exit id=same-exit bridge=br-1 node=br-1 country=US ip={ip_br} if=eth0 status=healthy geo=verified local=true\n\
+             scope level=global id=* allow_countries=US allow_local_bridge=true\n\
              key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
              rule key=alice-k match=default action=pin_local:same-exit\n"
         );
@@ -3659,13 +3659,13 @@ mod tests {
             Err("ambiguous_client_ip")
         );
 
-        // 2) Destination country vs exit country: rule requires country:RU without geo_cidrs -> rejected!
+        // 2) Destination country vs exit country: rule requires country:US without geo_cidrs -> rejected!
         let missing_geo_pol = format!(
             "meta version=1 min_grant_gen=1 issued_at={now} expires_at={exp}\n\
              exit id=de-1a bridge=br-1 node=de-1 country=DE ip={ip_de} if=wl3c0 status=healthy geo=verified\n\
              scope level=global id=* allow_countries=DE\n\
              key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
-             rule key=alice-k match=country:RU action=pin_ip:de-1a\n"
+             rule key=alice-k match=country:US action=pin_ip:de-1a\n"
         );
         let pol_path = dir.join("missing_geo.txt");
         fs::write(&pol_path, &missing_geo_pol).unwrap();

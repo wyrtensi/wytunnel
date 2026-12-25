@@ -49,7 +49,7 @@ pub struct ForwardOptions {
     pub metrics: Option<Arc<Metrics>>,
 }
 
-/// Outcome of awaiting the peer's optional post-handshake DPI packet before attaching eBPF.
+/// Outcome of awaiting the peer's optional post-handshake protocol framing packet before attaching eBPF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitialHandshakeStatus {
     /// Consumed the matching handshake packet (and flushed any coalesced data datagrams).

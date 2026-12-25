@@ -248,7 +248,7 @@ pub fn raise_fd_limit() {
     }
 }
 
-/// 4 MiB receive buffer to absorb WireGuard/AWG burst traffic without dropping datagrams.
+/// 4 MiB receive buffer to absorb inner UDP tunnel burst traffic without dropping datagrams.
 const UDP_RECV_BUFFER: usize = 4 * 1024 * 1024;
 
 fn raise_recv_buffer(sock: &socket2::Socket) {

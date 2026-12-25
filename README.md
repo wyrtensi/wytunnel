@@ -1,13 +1,13 @@
 # WyTunnel
 
-**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory UDP tunnel written in Rust supporting **FakeTCP**, raw **IPsec ESP (`IP proto 50`)**, and **L2TPv3 over IP (`IP proto 115`)** with **independent TX/RX transport selection** and **optional automatic failover/failback**. It is designed for bridging UDP protocols (WireGuard, QUIC, custom UDP encapsulations) across links where raw UDP or TCP is throttled, filtered, or asymmetrically blocked.
+**WyTunnel** (`wyrtensi/wytunnel`) is a high-performance, low-memory L3/UDP packet overlay and multi-path transport written in Rust supporting **FakeTCP**, raw **IPsec ESP (`IP proto 50`)**, and **L2TPv3 over IP (`IP proto 115`)** with **independent TX/RX transport selection** and **optional automatic failover/failback**. It is designed for bridging UDP protocols (encrypted UDP, QUIC, custom UDP encapsulations) across links where raw UDP or TCP is throttled, filtered, or asymmetrically blocked.
 
 ## Features
 
 - **Unified FakeTCP Engine (`oexi` + `sagan` + `b1gbr0` + `mYmNeo`):**
   - **eBPF `clsact` NIC offload + GSO/GRO batching** (with automatic userspace fallback) and `4 MiB` UDP receive buffers (`oexi/phantun`).
   - **SIMD Reed-Solomon FEC** (`--fec K:M`, `x86_64` + `aarch64`) for lossy links, zero extra latency when packets arrive intact (`oexi/phantun`).
-  - **DPI Hardening:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), customizable post-FakeTCP handshake mimicry (`--handshake-mode none|tls13|http-ws|custom` with optional `--handshake-sni` / `--handshake-path`, plus legacy `--handshake-packet` / `--handshake-packet-data` and `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
+  - **Framing Customization:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), customizable post-FakeTCP handshake framing (`--handshake-mode none|tls13|http-ws|custom` with optional `--handshake-sni` / `--handshake-path`, plus legacy `--handshake-packet` / `--handshake-packet-data` and `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
   - **eBPF-aware Keepalive & Session Lifecycle:** generation-tracked sessions and incoming-packet-anchored keepalive probes that read BPF `last_rx_ns` / `rx` counters so active offloaded connections are never closed as idle (`b1gbr0/phantun` coordinated with `oexi` BPF maps).
   - **Multi-Client Server Safety:** ephemeral per-client UDP sockets without `SO_REUSEPORT` (`mYmNeo/phantun`), preventing 4-tuple collisions under concurrent client load.
 - **Optional Persistent Multi-Stream Pool (`--pool-size N` / `--pool-mode`):**
@@ -15,7 +15,7 @@
   - **Staggered Startup (`--pool-stagger-min-ms` / `--pool-stagger-max-ms`):** opens pool streams with `150–300 ms` random jitter (avoiding SYN-flood bursts), each with its own random TCP ISN and optional handshake packet.
   - **6-Byte Binary Client Multiplexing (`mux.rs`):** prepends a compact 6-byte header (`client_session_id` + `flags` + `version`) instead of text/base64 framing. Uses **deterministic sticky hashing** (`(client_ip, client_port) -> healthy stream`), never per-packet round-robin, avoiding packet reordering inside inner tunnels.
   - **Zero-Delay Failover & Seamless Scheduled Rotation:** if any stream drops or misses keepalives, affected clients immediately re-pin onto remaining healthy streams (`0 ms` pause) while a replacement reconnects asynchronously. `--pool-rotate-interval` (default `2700s`) proactively opens a fresh `(N+1)`th stream, migrates new traffic away, drains in-flight return packets for `--pool-rotate-drain` seconds, and closes the oldest stream cleanly so no single flow runs forever.
-  - **Bidirectional Initiation & Self-Healing Auto Mode (`--connect-mode forward|reverse|auto`):** supports classic client-initiated (`forward`), server-initiated (`reverse`, for firewalled or egress-filtered clients), and bidirectional self-healing (`auto`) pools. In `auto` mode both endpoints run active and passive FakeTCP stacks simultaneously (`Stack::split()`), enforce an optional `--allow-peer <IP>` SYN allowlist, refill via the reserve direction after `--auto-failover-delay` seconds if the preferred direction fails, and probe recovery back to `--auto-preferred` via a two-phase 30-second canary failback with exponential anti-flapping backoff (`--auto-failback-probe`, opt-out via `--no-auto-failback`). DPI handshake mimicry automatically follows the TCP SYN initiator on each stream.
+  - **Bidirectional Initiation & Self-Healing Auto Mode (`--connect-mode forward|reverse|auto`):** supports classic client-initiated (`forward`), server-initiated (`reverse`, for firewalled or egress-filtered clients), and bidirectional self-healing (`auto`) pools. In `auto` mode both endpoints run active and passive FakeTCP stacks simultaneously (`Stack::split()`), enforce an optional `--allow-peer <IP>` SYN allowlist, refill via the reserve direction after `--auto-failover-delay` seconds if the preferred direction fails, and probe recovery back to `--auto-preferred` via a two-phase 30-second canary failback with exponential anti-flapping backoff (`--auto-failback-probe`, opt-out via `--no-auto-failback`). Protocol handshake framing automatically follows the TCP SYN initiator on each stream.
   - **Per-Stream FEC:** Reed-Solomon FEC operates cleanly per FakeTCP pool stream because sticky hashing keeps each client's packets ordered within one stream.
 - **Raw L3 Wire Transports (`esp`, `l2tpv3`), Independent TX/RX Selection & Optional Failover (`v0.4.0`):**
   - **IPsec ESP (`IP proto 50`, RFC 4303/7634)** and **L2TPv3 over IP (`IP proto 115`, RFC 3931)** directly over Linux `AF_INET SOCK_RAW` with kernel classic-BPF receive filters (`recvmmsg` batching) and zero TUN overhead when running pure raw routes.
@@ -159,7 +159,7 @@ wytunnel_server \
   --psk-file /etc/wytunnel/route.psk
 ```
 
-Pass `--cipher none` when inner traffic (e.g. WireGuard) is already encrypted and you want minimal CPU overhead while keeping BLAKE2s-64 packet authentication and a sliding 64-packet anti-replay window with 1-RTT per-boot challenge confirmation. Use `--bind-ip <IPV4>` and `--raw-fwmark <MARK>` (decimal or `0x`-hex) on multi-homed or policy-routed hosts.
+Pass `--cipher none` when inner traffic (e.g. encrypted UDP) is already encrypted and you want minimal CPU overhead while keeping BLAKE2s-64 packet authentication and a sliding 64-packet anti-replay window with 1-RTT per-boot challenge confirmation. Use `--bind-ip <IPV4>` and `--raw-fwmark <MARK>` (decimal or `0x`-hex) on multi-homed or policy-routed hosts.
 
 #### Wire Transport Flags Reference (`v0.4.0`)
 
@@ -258,7 +258,7 @@ memory limit of the service (cgroup v2), such as 8 MiB with `MemoryMax=48M`.
 
 ## Roadmap: Raw Transport Rotation & Multi-SA Pools
 
-Unlike FakeTCP (which uses TCP ports and stateful streams that benefit from a persistent multi-stream pool to avoid HoL blocking and per-flow throttling), raw `esp` (`IP proto 50`) and `l2tpv3` (`IP proto 115`) have no transport ports and no TCP HoL blocking. Instead, network state tables and DPI identify raw flows by their wire headers:
+Unlike FakeTCP (which uses TCP ports and stateful streams that benefit from a persistent multi-stream pool to avoid HoL blocking and per-flow throttling), raw `esp` (`IP proto 50`) and `l2tpv3` (`IP proto 115`) have no transport ports and no TCP HoL blocking. Instead, network state tables and middleboxes identify raw flows by their wire headers:
 
 - **ESP**: 32-bit `SPI` + 32-bit `Seq` (IPsec Child SA)
 - **L2TPv3**: 32-bit `Session ID` + 64-bit `Cookie`
