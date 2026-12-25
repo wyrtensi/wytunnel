@@ -115,7 +115,7 @@ impl Direction {
 }
 
 /// CLI arguments configuring wire transport selection, fallbacks, PSK, and raw socket options.
-pub fn args() -> [Arg; 18] {
+pub fn args() -> [Arg; 19] {
     [
         Arg::new("transport")
             .long("transport")
@@ -218,6 +218,13 @@ pub fn args() -> [Arg; 18] {
             .value_parser(value_parser!(u16).range(1..=65535))
             .default_value("4500")
             .help("UDP port for unprivileged udp/udp-obfs transport (default: 4500)"),
+        Arg::new("udp_pool_ports")
+            .long("udp-pool-ports")
+            .required(false)
+            .value_name("N")
+            .value_parser(value_parser!(u8).range(1..=16))
+            .default_value("1")
+            .help("Number of client ephemeral UDP sockets for flow-striped udp/udp-obfs (1..=16, default: 1)"),
         Arg::new("rekey_interval_secs")
             .long("rekey-interval-secs")
             .required(false)
@@ -282,6 +289,7 @@ pub struct TransportConfig {
     pub raw_fwmark: Option<u32>,
     pub uni_tcp_port: Option<u16>,
     pub udp_port: u16,
+    pub udp_pool_ports: u8,
     pub rekey_interval: Option<Duration>,
 }
 
@@ -471,6 +479,7 @@ impl TransportConfig {
         let raw_fwmark = matches.get_one::<u32>("raw_fwmark").copied();
         let uni_tcp_port = matches.get_one::<u16>("uni_tcp_port").copied();
         let udp_port = *matches.get_one::<u16>("udp_port").unwrap_or(&4500);
+        let udp_pool_ports = *matches.get_one::<u8>("udp_pool_ports").unwrap_or(&1);
         let rekey_secs = *matches
             .get_one::<u64>("rekey_interval_secs")
             .unwrap_or(&3600);
@@ -495,6 +504,7 @@ impl TransportConfig {
             raw_fwmark,
             uni_tcp_port,
             udp_port,
+            udp_pool_ports,
             rekey_interval,
         };
 

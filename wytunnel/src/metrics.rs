@@ -247,6 +247,7 @@ pub struct Metrics {
     rx_proc_hist: UsHist,
     peer_inbound_grant: AtomicU64,
     local_outbound_grant: AtomicU64,
+    adaptive_ingress_pps: AtomicU64,
     budget_observer: OnceLock<Arc<BudgetObserver>>,
     diag_logger: OnceLock<Arc<DiagEventLogger>>,
     stack: OnceLock<Arc<StackStats>>,
@@ -358,6 +359,7 @@ impl Metrics {
             rx_proc_hist: UsHist::new(),
             peer_inbound_grant: AtomicU64::new(0),
             local_outbound_grant: AtomicU64::new(0),
+            adaptive_ingress_pps: AtomicU64::new(0),
             budget_observer: OnceLock::new(),
             diag_logger: OnceLock::new(),
             stack: OnceLock::new(),
@@ -455,6 +457,23 @@ impl Metrics {
 
     pub fn add_tx_packets(&self, n: u64) {
         self.tx_packets.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn rx_packets_total(&self) -> u64 {
+        self.rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn raw_rx_queue_drops_full_total(&self) -> u64 {
+        self.raw_rx_queue_drops_full.load(Ordering::Relaxed)
+    }
+
+    pub fn set_adaptive_ingress_pps(&self, pps: u32) {
+        self.adaptive_ingress_pps
+            .store(u64::from(pps), Ordering::Relaxed);
+    }
+
+    pub fn adaptive_ingress_pps(&self) -> u32 {
+        self.adaptive_ingress_pps.load(Ordering::Relaxed) as u32
     }
 
     pub fn add_fec_recovered(&self, n: u64) {
@@ -1022,6 +1041,7 @@ impl Metrics {
         };
         let peer_inbound_grant_json = fmt_grant(self.peer_inbound_grant());
         let local_outbound_grant_json = fmt_grant(self.local_outbound_grant());
+        let adaptive_ingress_pps = self.adaptive_ingress_pps();
         let version = env!("CARGO_PKG_VERSION");
 
         format!(
@@ -1092,7 +1112,7 @@ impl Metrics {
                 "\"l3TxIpv4UdpPackets\":{l3_tx_ipv4_udp_packets},\"l3TxIpv4IcmpPackets\":{l3_tx_ipv4_icmp_packets},\"l3TxIpv4OtherPackets\":{l3_tx_ipv4_other_packets},",
                 "\"diagEventsWritten\":{diag_events_written},\"diagEventsDropped\":{diag_events_dropped},\"diagEventsWriteErrors\":{diag_events_write_errors},\"diagEventsFlushErrors\":{diag_events_flush_errors},",
                 "\"txHist\":{tx_hist_json},",
-                "\"peerInboundGrant\":{peer_inbound_grant_json},\"localOutboundGrant\":{local_outbound_grant_json},",
+                "\"peerInboundGrant\":{peer_inbound_grant_json},\"localOutboundGrant\":{local_outbound_grant_json},\"adaptiveIngressPps\":{adaptive_ingress_pps},",
                 "\"budgetObserver\":{budget_observer_json}}}"
             ),
             version = version,
@@ -1196,6 +1216,7 @@ impl Metrics {
             tx_hist_json = tx_hist_json,
             peer_inbound_grant_json = peer_inbound_grant_json,
             local_outbound_grant_json = local_outbound_grant_json,
+            adaptive_ingress_pps = adaptive_ingress_pps,
             budget_observer_json = budget_observer_json,
         )
     }

@@ -45,6 +45,114 @@ pub struct RustPacerConfig {
     pub burst_bytes: u64,
 }
 
+/// Mode for advertising `InboundGrant` ingress PPS ceilings to peers via `TransportPong`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IngressBudgetMode {
+    Disabled,
+    Fixed(u32),
+    Auto,
+}
+
+/// AIMD adaptive ingress PPS estimator (`R_max = min(B, C_min + M/T)`) driven by live RX
+/// delivery rate, drop deltas, and RTT/queuing spikes.
+#[derive(Clone, Debug)]
+pub struct AdaptiveIngressEstimator {
+    current_pps: u32,
+    min_pps: u32,
+    max_pps: u32,
+    min_rtt_ms: u32,
+    last_window: std::time::Instant,
+    last_rx_pkts: u64,
+    last_drops: u64,
+    last_pkt_at: Option<std::time::Instant>,
+    max_gap_us: u64,
+}
+
+impl AdaptiveIngressEstimator {
+    pub const DEFAULT_INITIAL_PPS: u32 = 4000;
+    pub const MIN_PPS: u32 = 200;
+    pub const MAX_PPS: u32 = 65_000;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
+
+    pub fn new(now: std::time::Instant) -> Self {
+        Self {
+            current_pps: Self::DEFAULT_INITIAL_PPS,
+            min_pps: Self::MIN_PPS,
+            max_pps: Self::MAX_PPS,
+            min_rtt_ms: 0,
+            last_window: now,
+            last_rx_pkts: 0,
+            last_drops: 0,
+            last_pkt_at: None,
+            max_gap_us: 0,
+        }
+    }
+
+    pub fn current_pps(&self) -> u32 {
+        self.current_pps
+    }
+
+    /// Observes an inbound packet arrival to track inter-arrival jitter spikes.
+    pub fn observe_arrival(&mut self, now: std::time::Instant) {
+        if let Some(prev) = self.last_pkt_at {
+            let gap_us = now.saturating_duration_since(prev).as_micros() as u64;
+            if gap_us > self.max_gap_us {
+                self.max_gap_us = gap_us;
+            }
+        }
+        self.last_pkt_at = Some(now);
+    }
+
+    /// Evaluates one AIMD control step if at least [`Self::WINDOW`] has elapsed since the last
+    /// evaluation. Returns `Some((adaptive_pps, grant))` whenever a new grant should be published.
+    pub fn maybe_step(
+        &mut self,
+        now: std::time::Instant,
+        rx_packets_total: u64,
+        drops_total: u64,
+        rtt_ms: u32,
+    ) -> Option<(u32, wytunnel_proto::InboundGrant)> {
+        let elapsed = now.saturating_duration_since(self.last_window);
+        if elapsed < Self::WINDOW {
+            return None;
+        }
+        let elapsed_ms = (elapsed.as_millis() as u64).max(1);
+        let delta_rx = rx_packets_total.saturating_sub(self.last_rx_pkts);
+        let delta_drops = drops_total.saturating_sub(self.last_drops);
+        self.last_window = now;
+        self.last_rx_pkts = rx_packets_total;
+        self.last_drops = drops_total;
+        let _window_max_gap_us = self.max_gap_us;
+        self.max_gap_us = 0;
+
+        if rtt_ms > 0 && (self.min_rtt_ms == 0 || rtt_ms < self.min_rtt_ms) {
+            self.min_rtt_ms = rtt_ms;
+        }
+        let rtt_spike = self.min_rtt_ms > 0
+            && rtt_ms
+                > self
+                    .min_rtt_ms
+                    .saturating_add((self.min_rtt_ms / 2).max(15));
+        let observed_pps = ((delta_rx.saturating_mul(1000)) / elapsed_ms) as u32;
+
+        if delta_drops > 0 || rtt_spike {
+            // Multiplicative decrease (30% backoff on drop or queueing-RTT spike).
+            let reduced = ((u64::from(self.current_pps) * 7) / 10) as u32;
+            self.current_pps = reduced.clamp(self.min_pps, self.max_pps);
+        } else if observed_pps >= self.current_pps / 4 {
+            // Additive increase on clean active window.
+            let step = (self.current_pps / 10).clamp(50, 500);
+            self.current_pps = self
+                .current_pps
+                .saturating_add(step)
+                .clamp(self.min_pps, self.max_pps);
+        }
+
+        let grant = compute_l3_ingress_grant(self.current_pps, rtt_ms, 1);
+        Some((self.current_pps, grant))
+    }
+}
+
 /// Validated L3 pilot configuration.
 #[derive(Clone, Debug)]
 pub struct L3Config {
@@ -61,7 +169,7 @@ pub struct L3Config {
     pub rust_pacer: Option<RustPacerConfig>,
     pub shared_budget_path: Option<PathBuf>,
     pub diag_events_path: Option<PathBuf>,
-    pub ingress_budget_pps: Option<u32>,
+    pub ingress_budget_pps: IngressBudgetMode,
     pub persist_tun: bool,
     pub allowed_dns_v4: Vec<Ipv4Addr>,
     pub allowed_dns_v6: Vec<Ipv6Addr>,
@@ -301,10 +409,9 @@ pub fn args() -> [Arg; 38] {
         Arg::new("l3_ingress_budget_pps")
             .long("l3-ingress-budget-pps")
             .required(false)
-            .value_name("PPS")
+            .value_name("PPS|auto")
             .default_value("0")
-            .value_parser(value_parser!(u32))
-            .help("Optional ingress PPS budget advertised to peers via TransportPong InboundGrant (0 = disabled; also reads WYTUNNEL_INGRESS_BUDGET_PPS)"),
+            .help("Optional ingress PPS budget advertised to peers via TransportPong InboundGrant (0 = disabled, numeric PPS, or 'auto' for AIMD; also reads WYTUNNEL_INGRESS_BUDGET_PPS)"),
         Arg::new("l3_persist_tun")
             .long("l3-persist-tun")
             .required(false)
@@ -626,28 +733,37 @@ impl L3Config {
         let diag_events_path = matches
             .get_one::<String>("l3_diag_events")
             .map(PathBuf::from);
-        let cli_ingress_pps = *matches
-            .get_one::<u32>("l3_ingress_budget_pps")
-            .unwrap_or(&0);
-        let ingress_budget_pps = if cli_ingress_pps > 0 {
-            Some(cli_ingress_pps)
+        let parse_ingress_mode = |raw: &str, label: &str| -> io::Result<IngressBudgetMode> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                return Ok(IngressBudgetMode::Disabled);
+            }
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return Ok(IngressBudgetMode::Auto);
+            }
+            let parsed = trimmed.parse::<u32>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid {label} value: '{raw}' (expected 0, integer PPS, or 'auto')"),
+                )
+            })?;
+            Ok(if parsed == 0 {
+                IngressBudgetMode::Disabled
+            } else {
+                IngressBudgetMode::Fixed(parsed)
+            })
+        };
+        let cli_ingress_raw = matches
+            .get_one::<String>("l3_ingress_budget_pps")
+            .map(String::as_str)
+            .unwrap_or("0");
+        let cli_mode = parse_ingress_mode(cli_ingress_raw, "--l3-ingress-budget-pps")?;
+        let ingress_budget_pps = if cli_mode != IngressBudgetMode::Disabled {
+            cli_mode
         } else {
             match std::env::var("WYTUNNEL_INGRESS_BUDGET_PPS") {
-                Ok(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        let parsed = trimmed.parse::<u32>().map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "invalid WYTUNNEL_INGRESS_BUDGET_PPS value",
-                            )
-                        })?;
-                        (parsed > 0).then_some(parsed)
-                    }
-                }
-                Err(_) => None,
+                Ok(raw) => parse_ingress_mode(&raw, "WYTUNNEL_INGRESS_BUDGET_PPS")?,
+                Err(_) => IngressBudgetMode::Disabled,
             }
         };
 
@@ -744,6 +860,7 @@ mod tests {
             raw_fwmark: None,
             uni_tcp_port: None,
             udp_port: 4500,
+            udp_pool_ports: 1,
             rekey_interval: Some(Duration::from_secs(3600)),
         }
     }
@@ -1024,7 +1141,7 @@ mod tests {
         let c_default = L3Config::from_matches(&m_default, &esp, false)
             .unwrap()
             .unwrap();
-        assert_eq!(c_default.ingress_budget_pps, None);
+        assert_eq!(c_default.ingress_budget_pps, IngressBudgetMode::Disabled);
 
         let m_set = make_cmd()
             .try_get_matches_from([
@@ -1043,7 +1160,50 @@ mod tests {
         let c_set = L3Config::from_matches(&m_set, &esp, false)
             .unwrap()
             .unwrap();
-        assert_eq!(c_set.ingress_budget_pps, Some(2000));
+        assert_eq!(c_set.ingress_budget_pps, IngressBudgetMode::Fixed(2000));
+
+        let m_auto = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-ingress-budget-pps",
+                "auto",
+            ])
+            .unwrap();
+        let c_auto = L3Config::from_matches(&m_auto, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(c_auto.ingress_budget_pps, IngressBudgetMode::Auto);
+
+        // Adaptive AIMD estimator probes upward on clean active windows and backs off on drops/RTT spikes.
+        let t0 = std::time::Instant::now();
+        let mut est = AdaptiveIngressEstimator::new(t0);
+        let init_pps = est.current_pps();
+        // Clean active window (observed 2000 pps >= init/4, 0 drops, stable 20ms RTT) -> additive increase
+        let (up_pps, grant_up) = est
+            .maybe_step(t0 + Duration::from_millis(300), 600, 0, 20)
+            .expect("window elapsed");
+        assert!(up_pps > init_pps, "clean active window must probe upward");
+        assert!(grant_up.rate_pps > 0);
+        // Congestion window (drop delta > 0) -> multiplicative backoff
+        let (down_pps, _) = est
+            .maybe_step(t0 + Duration::from_millis(600), 1200, 3, 20)
+            .expect("window elapsed");
+        assert!(
+            down_pps < up_pps,
+            "drop spike must trigger multiplicative backoff"
+        );
+        // RTT spike (> 1.5x min_rtt) -> multiplicative backoff
+        let (down2_pps, _) = est
+            .maybe_step(t0 + Duration::from_millis(900), 1800, 3, 80)
+            .expect("window elapsed");
+        assert!(down2_pps < down_pps, "RTT spike must trigger backoff");
 
         let grant = compute_l3_ingress_grant(2000, 0, 1);
         assert_eq!(grant.rate_pps, 2000);

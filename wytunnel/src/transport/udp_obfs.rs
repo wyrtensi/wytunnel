@@ -8,16 +8,20 @@
 use crate::transport::codec::{IPV4_HDR_LEN, IPV6_HDR_LEN, OUTER_MTU_MAX, UDP_HDR_LEN};
 use log::{debug, warn};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use tokio::net::UdpSocket;
 
 const UDP_RCVBUF_BYTES: usize = 4 * 1024 * 1024;
 const UDP_SNDBUF_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum distinct client source endpoints tracked concurrently for an active authenticated peer.
+pub const MAX_UDP_POOL_PORTS: usize = 16;
+const MAX_TRACKED_FLOW_ENDPOINTS: usize = 4096;
 
-/// Configuration for opening an unprivileged [`UdpObfsTransport`] socket.
+/// Configuration for opening an unprivileged [`UdpObfsTransport`] socket (or multi-port client pool).
 #[derive(Clone, Debug)]
 pub struct UdpObfsConfig {
     /// Local address to bind (`0.0.0.0:0` / `[::]:0` on client, or `bind_ip:udp_port` on server).
@@ -30,11 +34,24 @@ pub struct UdpObfsConfig {
     pub fwmark: Option<u32>,
     /// Enables server-side authenticated peer roaming via [`UdpObfsTransport::update_authenticated_peer`].
     pub allow_peer_roaming: bool,
+    /// Number of client ephemeral UDP sockets to bind (`1..=16`, default `1`; ignored on server).
+    pub pool_ports: u8,
 }
 
 impl UdpObfsConfig {
-    /// Client-side config targeting `peer_addr`, binding an ephemeral local port of matching family.
+    /// Client-side config targeting `peer_addr`, binding `1` ephemeral local port of matching family.
     pub fn for_client(peer_addr: SocketAddr, bind_ip: Option<IpAddr>, fwmark: Option<u32>) -> Self {
+        Self::for_client_pooled(peer_addr, bind_ip, fwmark, 1)
+    }
+
+    /// Client-side config targeting `peer_addr`, binding `pool_ports` (`1..=16`) ephemeral local
+    /// UDP sockets for per-flow deterministic port striping.
+    pub fn for_client_pooled(
+        peer_addr: SocketAddr,
+        bind_ip: Option<IpAddr>,
+        fwmark: Option<u32>,
+        pool_ports: u8,
+    ) -> Self {
         let local_ip = match (bind_ip, peer_addr) {
             (Some(ip), _) => ip,
             (None, SocketAddr::V4(_)) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -46,6 +63,7 @@ impl UdpObfsConfig {
             dual_stack: false,
             fwmark,
             allow_peer_roaming: false,
+            pool_ports: pool_ports.clamp(1, MAX_UDP_POOL_PORTS as u8),
         }
     }
 
@@ -63,6 +81,7 @@ impl UdpObfsConfig {
                 dual_stack: false,
                 fwmark,
                 allow_peer_roaming: true,
+                pool_ports: 1,
             },
             None if peer_ip.is_ipv4() && !peer_ip.is_unspecified() => Self {
                 bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), udp_port),
@@ -70,6 +89,7 @@ impl UdpObfsConfig {
                 dual_stack: false,
                 fwmark,
                 allow_peer_roaming: true,
+                pool_ports: 1,
             },
             None => Self {
                 bind_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), udp_port),
@@ -77,23 +97,96 @@ impl UdpObfsConfig {
                 dual_stack: true,
                 fwmark,
                 allow_peer_roaming: true,
+                pool_ports: 1,
             },
         }
     }
 }
 
-/// Async unprivileged UDP transport with best-effort socket tuning and authenticated peer roaming.
+/// Bounded ring of up to [`MAX_UDP_POOL_PORTS`] authenticated client source endpoints plus
+/// per-flow reply affinity so multi-port clients stay reordering-free and NAT-warm.
+#[derive(Default)]
+struct PeerEndpointRing {
+    endpoints: VecDeque<SocketAddr>,
+    flow_map: HashMap<u32, SocketAddr>,
+}
+
+impl PeerEndpointRing {
+    fn new(initial: Option<SocketAddr>) -> Self {
+        let mut ring = Self::default();
+        if let Some(addr) = initial {
+            ring.record(addr);
+        }
+        ring
+    }
+
+    fn latest(&self) -> Option<SocketAddr> {
+        self.endpoints.back().copied()
+    }
+
+    fn contains(&self, addr: SocketAddr) -> bool {
+        self.endpoints.contains(&addr)
+    }
+
+    fn record(&mut self, addr: SocketAddr) -> bool {
+        if let Some(pos) = self.endpoints.iter().position(|&a| a == addr) {
+            if pos + 1 != self.endpoints.len() {
+                self.endpoints.remove(pos);
+                self.endpoints.push_back(addr);
+            }
+            return false;
+        }
+        if self.endpoints.len() >= MAX_UDP_POOL_PORTS {
+            if let Some(evicted) = self.endpoints.pop_front() {
+                self.flow_map.retain(|_, v| *v != evicted);
+            }
+        }
+        self.endpoints.push_back(addr);
+        true
+    }
+
+    fn record_flow(&mut self, flow_id: u32, addr: SocketAddr) {
+        self.record(addr);
+        if flow_id != 0 {
+            if !self.flow_map.contains_key(&flow_id)
+                && self.flow_map.len() >= MAX_TRACKED_FLOW_ENDPOINTS
+            {
+                // Bounded eviction on saturation without unbounded heap growth.
+                self.flow_map.clear();
+            }
+            self.flow_map.insert(flow_id, addr);
+        }
+    }
+
+    fn select_for_flow(&self, flow_id: u32) -> Option<SocketAddr> {
+        if flow_id != 0
+            && let Some(&mapped) = self.flow_map.get(&flow_id)
+            && self.endpoints.contains(&mapped)
+        {
+            return Some(mapped);
+        }
+        self.latest()
+    }
+
+    fn clear(&mut self) {
+        self.endpoints.clear();
+        self.flow_map.clear();
+    }
+}
+
+/// Async unprivileged UDP transport with best-effort socket tuning, multi-port client striping,
+/// and bounded authenticated server-side peer-endpoint tracking.
 pub struct UdpObfsTransport {
-    sock: UdpSocket,
+    socks: Vec<Arc<UdpSocket>>,
     is_ipv6_socket: bool,
     connected: bool,
     allow_peer_roaming: bool,
-    peer: RwLock<Option<SocketAddr>>,
+    peers: RwLock<PeerEndpointRing>,
     oversized_drops: AtomicU64,
 }
 
 impl UdpObfsTransport {
-    /// Opens a UDP transport socket according to `cfg`.
+    /// Opens a UDP transport socket (or client multi-port socket pool) according to `cfg`.
     ///
     /// If `cfg.dual_stack` is requested on `[::]` and IPv6 is unavailable on the host,
     /// falls back cleanly to `0.0.0.0:<port>`.
@@ -119,8 +212,11 @@ impl UdpObfsTransport {
         }
     }
 
-    fn open_exact(cfg: &UdpObfsConfig) -> io::Result<Self> {
-        let is_ipv6_socket = cfg.bind_addr.is_ipv6();
+    fn open_one_socket(
+        cfg: &UdpObfsConfig,
+        is_ipv6_socket: bool,
+        connect_peer: Option<SocketAddr>,
+    ) -> io::Result<Arc<UdpSocket>> {
         let domain = if is_ipv6_socket {
             Domain::IPV6
         } else {
@@ -155,35 +251,71 @@ impl UdpObfsTransport {
 
         sock.bind(&SockAddr::from(cfg.bind_addr))?;
 
-        let mut connected = false;
-        let initial_peer = cfg
-            .initial_peer
-            .map(|p| normalize_addr_for_socket(p, is_ipv6_socket));
-        if !cfg.allow_peer_roaming
-            && let Some(peer) = initial_peer
-        {
+        if let Some(peer) = connect_peer {
             sock.connect(&SockAddr::from(peer))?;
-            connected = true;
         }
 
         let std_sock: std::net::UdpSocket = sock.into();
-        let tokio_sock = UdpSocket::from_std(std_sock)?;
+        Ok(Arc::new(UdpSocket::from_std(std_sock)?))
+    }
+
+    fn open_exact(cfg: &UdpObfsConfig) -> io::Result<Self> {
+        let is_ipv6_socket = cfg.bind_addr.is_ipv6();
+        let initial_peer = cfg
+            .initial_peer
+            .map(|p| normalize_addr_for_socket(p, is_ipv6_socket));
+        let connect_peer = if !cfg.allow_peer_roaming {
+            initial_peer
+        } else {
+            None
+        };
+        let connected = connect_peer.is_some();
+        let count = if cfg.allow_peer_roaming || cfg.bind_addr.port() != 0 {
+            1usize
+        } else {
+            usize::from(cfg.pool_ports.clamp(1, MAX_UDP_POOL_PORTS as u8))
+        };
+
+        let mut socks = Vec::with_capacity(count);
+        for _ in 0..count {
+            socks.push(Self::open_one_socket(cfg, is_ipv6_socket, connect_peer)?);
+        }
+
         Ok(Self {
-            sock: tokio_sock,
+            socks,
             is_ipv6_socket,
             connected,
             allow_peer_roaming: cfg.allow_peer_roaming,
-            peer: RwLock::new(initial_peer),
+            peers: RwLock::new(PeerEndpointRing::new(initial_peer)),
             oversized_drops: AtomicU64::new(0),
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sock.local_addr()
+        self.socks[0].local_addr()
+    }
+
+    pub fn local_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        self.socks.iter().map(|s| s.local_addr()).collect()
+    }
+
+    pub fn socket_count(&self) -> usize {
+        self.socks.len()
     }
 
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        *self.peer.read().unwrap_or_else(|e| e.into_inner())
+        self.peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .latest()
+    }
+
+    pub fn authenticated_peer_count(&self) -> usize {
+        self.peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .endpoints
+            .len()
     }
 
     pub fn has_peer(&self) -> bool {
@@ -192,10 +324,25 @@ impl UdpObfsTransport {
 
     pub fn is_current_peer(&self, peer: SocketAddr) -> bool {
         let normalized = normalize_addr_for_socket(peer, self.is_ipv6_socket);
-        self.peer_addr() == Some(normalized)
+        self.peers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(normalized)
     }
 
-    /// Updates the learned remote peer address on a roaming server transport.
+    /// Clears all learned peer endpoints (called on a freshly authenticated peer restart so
+    /// stale endpoints from a prior `boot_id` cannot linger in the ring).
+    pub fn reset_authenticated_peers(&self) {
+        if !self.allow_peer_roaming {
+            return;
+        }
+        self.peers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Updates the learned remote peer endpoint ring on a roaming server transport.
     ///
     /// Callers MUST invoke this ONLY after authenticating AND verifying freshness of the inbound
     /// packet (`open_data_packet` + anti-replay, verified `TransportPong`/`TransportConfirm`
@@ -205,11 +352,23 @@ impl UdpObfsTransport {
             return;
         }
         let normalized = normalize_addr_for_socket(peer, self.is_ipv6_socket);
-        let mut guard = self.peer.write().unwrap_or_else(|e| e.into_inner());
-        if *guard != Some(normalized) {
-            debug!("UDP obfs learned authenticated peer: {normalized}");
-            *guard = Some(normalized);
+        let mut guard = self.peers.write().unwrap_or_else(|e| e.into_inner());
+        if guard.record(normalized) {
+            debug!(
+                "UDP obfs learned authenticated peer endpoint: {normalized} (ring={})",
+                guard.endpoints.len()
+            );
         }
+    }
+
+    /// Records both the authenticated peer endpoint and its per-flow reply affinity for `flow_id`.
+    pub fn record_authenticated_flow_peer(&self, flow_id: u32, peer: SocketAddr) {
+        if !self.allow_peer_roaming {
+            return;
+        }
+        let normalized = normalize_addr_for_socket(peer, self.is_ipv6_socket);
+        let mut guard = self.peers.write().unwrap_or_else(|e| e.into_inner());
+        guard.record_flow(flow_id, normalized);
     }
 
     fn exceeds_outer_mtu(&self, peer: SocketAddr, payload_len: usize) -> bool {
@@ -221,11 +380,14 @@ impl UdpObfsTransport {
         outer_ip_hdr + UDP_HDR_LEN + payload_len > OUTER_MTU_MAX
     }
 
-    /// Non-blocking packet send suitable for the coordinator hot TX path.
-    /// Returns `Ok(0)` when the packet exceeds `OUTER_MTU_MAX` (incrementing `oversized_drops`)
-    /// or when no peer address has been learned yet.
-    pub fn try_send_packet(&self, payload: &[u8]) -> io::Result<usize> {
-        let Some(peer) = self.peer_addr() else {
+    /// Non-blocking packet send deterministically striped by `flow_id % pool_ports` on clients
+    /// (keeping per-flow ordering intact) and routed to the matching authenticated endpoint on servers.
+    pub fn try_send_packet_for_flow(&self, flow_id: u32, payload: &[u8]) -> io::Result<usize> {
+        let peer = {
+            let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            guard.select_for_flow(flow_id)
+        };
+        let Some(peer) = peer else {
             return Ok(0);
         };
         if self.exceeds_outer_mtu(peer, payload.len()) {
@@ -237,11 +399,21 @@ impl UdpObfsTransport {
             );
             return Ok(0);
         }
-        if self.connected {
-            self.sock.try_send(payload)
+        let sock_idx = if self.socks.len() == 1 {
+            0
         } else {
-            self.sock.try_send_to(payload, peer)
+            (flow_id as usize) % self.socks.len()
+        };
+        if self.connected {
+            self.socks[sock_idx].try_send(payload)
+        } else {
+            self.socks[sock_idx].try_send_to(payload, peer)
         }
+    }
+
+    /// Non-blocking packet send suitable for the coordinator hot TX path (defaults to socket 0 / latest peer).
+    pub fn try_send_packet(&self, payload: &[u8]) -> io::Result<usize> {
+        self.try_send_packet_for_flow(0, payload)
     }
 
     /// Non-blocking packet send to an explicit target `SocketAddr` without modifying the
@@ -259,15 +431,19 @@ impl UdpObfsTransport {
             return Ok(0);
         }
         if self.connected {
-            self.sock.try_send(payload)
+            self.socks[0].try_send(payload)
         } else {
-            self.sock.try_send_to(payload, normalized)
+            self.socks[0].try_send_to(payload, normalized)
         }
     }
 
-    /// Async packet send awaiting socket writability.
-    pub async fn send_packet(&self, payload: &[u8]) -> io::Result<usize> {
-        let Some(peer) = self.peer_addr() else {
+    /// Async packet send deterministically striped by `flow_id % pool_ports` awaiting writability.
+    pub async fn send_packet_for_flow(&self, flow_id: u32, payload: &[u8]) -> io::Result<usize> {
+        let peer = {
+            let guard = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            guard.select_for_flow(flow_id)
+        };
+        let Some(peer) = peer else {
             return Ok(0);
         };
         if self.exceeds_outer_mtu(peer, payload.len()) {
@@ -279,30 +455,49 @@ impl UdpObfsTransport {
             );
             return Ok(0);
         }
-        if self.connected {
-            self.sock.send(payload).await
+        let sock_idx = if self.socks.len() == 1 {
+            0
         } else {
-            self.sock.send_to(payload, peer).await
+            (flow_id as usize) % self.socks.len()
+        };
+        if self.connected {
+            self.socks[sock_idx].send(payload).await
+        } else {
+            self.socks[sock_idx].send_to(payload, peer).await
         }
     }
 
-    /// Receives one datagram along with its source `SocketAddr`.
-    /// On connected client sockets, retries across transient ICMP `ConnectionRefused`.
-    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    /// Async packet send awaiting socket writability.
+    pub async fn send_packet(&self, payload: &[u8]) -> io::Result<usize> {
+        self.send_packet_for_flow(0, payload).await
+    }
+
+    /// Receives one datagram from socket `idx` along with its source `SocketAddr`.
+    pub async fn recv_from_index(
+        &self,
+        idx: usize,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr)> {
+        let sock = &self.socks[idx];
         if self.connected {
             let peer = self
                 .peer_addr()
                 .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
             loop {
-                match self.sock.recv(buf).await {
+                match sock.recv(buf).await {
                     Ok(n) => return Ok((n, peer)),
                     Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => continue,
                     Err(e) => return Err(e),
                 }
             }
         } else {
-            self.sock.recv_from(buf).await
+            sock.recv_from(buf).await
         }
+    }
+
+    /// Receives one datagram from primary socket 0 along with its source `SocketAddr`.
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.recv_from_index(0, buf).await
     }
 
     pub fn oversized_drops(&self) -> u64 {
@@ -351,6 +546,7 @@ mod tests {
             dual_stack: false,
             fwmark: Some(0x1234), // best-effort: must not fail when unprivileged
             allow_peer_roaming: true,
+            pool_ports: 1,
         })
         .expect("open server udp obfs");
         let server_addr = server.local_addr().unwrap();
@@ -525,6 +721,7 @@ mod tests {
             dual_stack: false,
             fwmark: None,
             allow_peer_roaming: true,
+            pool_ports: 1,
         }) {
             Ok(s) => s,
             Err(e)
@@ -560,5 +757,72 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"v6-reply");
+    }
+
+    #[tokio::test]
+    async fn udp_obfs_multi_port_striping_and_bounded_16_peer_ring() {
+        let server = UdpObfsTransport::open(UdpObfsConfig::for_server(
+            0,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            None,
+        ))
+        .unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        let client = UdpObfsTransport::open(UdpObfsConfig::for_client_pooled(
+            server_addr,
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            None,
+            4,
+        ))
+        .unwrap();
+        assert_eq!(client.socket_count(), 4);
+        let client_addrs = client.local_addrs().unwrap();
+        assert_eq!(client_addrs.len(), 4);
+
+        // Stripe 4 distinct flows across the 4 client sockets deterministically by flow_id % 4.
+        let mut buf = [0u8; 256];
+        for flow_id in 0..4u32 {
+            let msg = format!("flow-{flow_id}");
+            client
+                .send_packet_for_flow(flow_id + 4, msg.as_bytes())
+                .await
+                .unwrap();
+            let (n, src) = time::timeout(Duration::from_secs(1), server.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], msg.as_bytes());
+            assert_eq!(src, client_addrs[flow_id as usize]);
+            server.record_authenticated_flow_peer(flow_id + 4, src);
+        }
+        assert_eq!(server.authenticated_peer_count(), 4);
+
+        // Server replies for each flow must return to the EXACT matching client socket!
+        for flow_id in 0..4u32 {
+            let reply = format!("reply-{flow_id}");
+            server
+                .send_packet_for_flow(flow_id + 4, reply.as_bytes())
+                .await
+                .unwrap();
+            let (n, _) = time::timeout(
+                Duration::from_secs(1),
+                client.recv_from_index(flow_id as usize, &mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&buf[..n], reply.as_bytes());
+        }
+
+        // Bounded ring caps at 16 endpoints and evicts oldest cleanly.
+        for port in 30000..30025u16 {
+            server
+                .update_authenticated_peer(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        assert_eq!(server.authenticated_peer_count(), MAX_UDP_POOL_PORTS);
+        server.reset_authenticated_peers();
+        assert_eq!(server.authenticated_peer_count(), 0);
     }
 }

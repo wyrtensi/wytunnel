@@ -12,7 +12,10 @@ use crate::l3::policy_gate::{
 use crate::l3::scheduler::{DualTokenPacer, PacerError};
 use crate::l3::shm_budget::ShmBudgetPool;
 use crate::l3::validate::{L3CidrPolicy, L3CidrPolicy6, L3DropReason, validate_ip_packet};
-use crate::l3::{L3Config, RustPacerConfig, compute_l3_ingress_grant};
+use crate::l3::{
+    AdaptiveIngressEstimator, IngressBudgetMode, L3Config, RustPacerConfig,
+    compute_l3_ingress_grant,
+};
 use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
@@ -235,6 +238,24 @@ fn l3_flow_session_id(pkt: &[u8]) -> u32 {
     wytunnel_proto::inner_l3_flow_hash(pkt)
 }
 
+enum IngressBudgetState {
+    Disabled,
+    Fixed(u32),
+    Auto(AdaptiveIngressEstimator),
+}
+
+impl IngressBudgetState {
+    fn from_mode(mode: IngressBudgetMode) -> Self {
+        match mode {
+            IngressBudgetMode::Disabled => Self::Disabled,
+            IngressBudgetMode::Fixed(pps) => Self::Fixed(pps),
+            IngressBudgetMode::Auto => {
+                Self::Auto(AdaptiveIngressEstimator::new(std::time::Instant::now()))
+            }
+        }
+    }
+}
+
 /// Dedicated L3 TUN [`PacketIo`] adapter.
 pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     name: String,
@@ -256,7 +277,7 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     pacer_is_lazy: bool,
     shared_budget: Option<Arc<ShmBudgetPool>>,
     last_applied_peer_grant: Option<[u8; 4]>,
-    ingress_budget_pps: Option<u32>,
+    ingress_budget_pps: IngressBudgetState,
     last_grant_rtt_ms: Option<u32>,
     source_eof: bool,
     /// Holds a dequeued packet across `tokio::select!` cancellations while pacing waits,
@@ -473,7 +494,7 @@ impl L3TunIo<TunFdSource> {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -529,7 +550,7 @@ impl L3TunIo<TunFdSource> {
             pool.heartbeat(u64::from(std::process::id()), monotonic_now_ns());
             tun.shared_budget = Some(pool);
         }
-        tun.ingress_budget_pps = cfg.ingress_budget_pps;
+        tun.ingress_budget_pps = IngressBudgetState::from_mode(cfg.ingress_budget_pps);
         tun.sync_local_outbound_grant();
         tun.sync_peer_inbound_grant();
         Ok(tun)
@@ -557,19 +578,42 @@ impl<S: L3RawSource> L3TunIo<S> {
     }
 
     /// Synchronizes the local outbound [`wytunnel_proto::InboundGrant`] published in
-    /// `Metrics::local_outbound_grant` when an ingress PPS budget is configured.
+    /// `Metrics::local_outbound_grant` when an ingress PPS budget (`Fixed` or `Auto` AIMD) is configured.
     fn sync_local_outbound_grant(&mut self) {
-        let Some(budget_pps) = self.ingress_budget_pps else {
-            return;
-        };
         let rtt_ms = self.metrics.pool_rtt_ms();
-        if self.last_grant_rtt_ms == Some(rtt_ms) {
-            return;
+        match self.ingress_budget_pps {
+            IngressBudgetState::Disabled => {}
+            IngressBudgetState::Fixed(budget_pps) => {
+                if self.last_grant_rtt_ms == Some(rtt_ms) {
+                    return;
+                }
+                self.last_grant_rtt_ms = Some(rtt_ms);
+                let grant = compute_l3_ingress_grant(budget_pps, rtt_ms, 1);
+                self.metrics
+                    .set_local_outbound_grant(Some(grant.to_be_bytes()));
+            }
+            IngressBudgetState::Auto(ref mut est) => {
+                let now = std::time::Instant::now();
+                est.observe_arrival(now);
+                let rx_pkts = self.metrics.rx_packets_total();
+                let drops = self.metrics.l3_drop_counters().4
+                    + self.metrics.raw_rx_queue_drops_full_total();
+                if self.last_grant_rtt_ms.is_none() {
+                    // Publish initial seed grant immediately on startup.
+                    let init_pps = est.current_pps();
+                    let grant = compute_l3_ingress_grant(init_pps, rtt_ms, 1);
+                    self.last_grant_rtt_ms = Some(rtt_ms);
+                    self.metrics.set_adaptive_ingress_pps(init_pps);
+                    self.metrics
+                        .set_local_outbound_grant(Some(grant.to_be_bytes()));
+                } else if let Some((pps, grant)) = est.maybe_step(now, rx_pkts, drops, rtt_ms) {
+                    self.last_grant_rtt_ms = Some(rtt_ms);
+                    self.metrics.set_adaptive_ingress_pps(pps);
+                    self.metrics
+                        .set_local_outbound_grant(Some(grant.to_be_bytes()));
+                }
+            }
         }
-        self.last_grant_rtt_ms = Some(rtt_ms);
-        let grant = compute_l3_ingress_grant(budget_pps, rtt_ms, 1);
-        self.metrics
-            .set_local_outbound_grant(Some(grant.to_be_bytes()));
     }
 
     /// Reads the latest peer-advertised 4-byte [`wytunnel_proto::InboundGrant`] from
@@ -1537,7 +1581,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -1992,7 +2036,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2141,7 +2185,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2266,7 +2310,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2339,7 +2383,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: Some(2000),
+            ingress_budget_pps: IngressBudgetState::Fixed(2000),
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2458,7 +2502,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2546,7 +2590,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: Some(pool.clone()),
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2676,7 +2720,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
@@ -2818,7 +2862,7 @@ mod tests {
             pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
-            ingress_budget_pps: None,
+            ingress_budget_pps: IngressBudgetState::Disabled,
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,

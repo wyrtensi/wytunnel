@@ -501,6 +501,7 @@ pub struct CoordinatorConfig {
     pub uni_tcp_dst_port: u16,
     pub uni_tcp_listen_port: u16,
     pub udp_port: u16,
+    pub udp_pool_ports: u8,
     pub fallback_delay: Duration,
     pub fallback_failback: bool,
     pub fallback_probe_interval: Duration,
@@ -588,10 +589,11 @@ impl TxEngine {
             || cfg.rx_candidates.contains(&TransportKind::Udp);
         let udp_tx = if needs_udp {
             let udp_cfg = match tx_dir {
-                Direction::ClientToServer => UdpObfsConfig::for_client(
+                Direction::ClientToServer => UdpObfsConfig::for_client_pooled(
                     SocketAddr::new(cfg.peer_ip, cfg.udp_port),
                     cfg.bind_ip,
                     cfg.raw_fwmark.or(cfg.udp_fwmark),
+                    cfg.udp_pool_ports.max(1),
                 ),
                 Direction::ServerToClient => UdpObfsConfig::for_server(
                     cfg.udp_port,
@@ -754,6 +756,10 @@ impl TxEngine {
     }
 
     fn send_raw_payload(&self, kind: TransportKind, payload: &[u8]) -> bool {
+        self.send_raw_payload_for_flow(kind, 0, payload)
+    }
+
+    fn send_raw_payload_for_flow(&self, kind: TransportKind, flow_id: u32, payload: &[u8]) -> bool {
         if kind == TransportKind::Udp {
             let Some(ref udp) = self.udp_tx else {
                 return false;
@@ -783,7 +789,7 @@ impl TxEngine {
                     .record_tx_prep_us(t0.elapsed().as_micros() as u64);
             }
             let t0 = Instant::now();
-            let res = udp.try_send_packet(&sealed);
+            let res = udp.try_send_packet_for_flow(flow_id, &sealed);
             return self.record_tx_send_result(kind, false, res, t0.elapsed().as_micros() as u64);
         }
 
@@ -864,19 +870,24 @@ impl TxEngine {
             }
             return tx.try_send(mux_frame.to_vec()).is_ok();
         }
+        let flow_id = if mux_frame.len() >= 4 {
+            u32::from_be_bytes([mux_frame[0], mux_frame[1], mux_frame[2], mux_frame[3]])
+        } else {
+            0
+        };
         if let Some(ref fec) = self.fec {
             let mut buf = vec![0u8; HEADROOM + mux_frame.len()];
             buf[HEADROOM..].copy_from_slice(mux_frame);
             let parity = fec.encode_datagram(&mut buf);
-            let ok = self.send_raw_payload(active_tx, &buf);
+            let ok = self.send_raw_payload_for_flow(active_tx, flow_id, &buf);
             for p in parity {
-                if self.send_raw_payload(active_tx, &p) {
+                if self.send_raw_payload_for_flow(active_tx, flow_id, &p) {
                     self.metrics.record_wire_fec_tx(p.len());
                 }
             }
             ok
         } else {
-            self.send_raw_payload(active_tx, mux_frame)
+            self.send_raw_payload_for_flow(active_tx, flow_id, mux_frame)
         }
     }
 
@@ -1040,36 +1051,39 @@ fn spawn_raw_rx_tasks(
             let Some(udp) = udp_transport.clone() else {
                 continue;
             };
-            let tx = rx_tx.clone();
-            let rx_metrics = metrics.clone();
-            let sd = shutdown.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 2048];
-                loop {
-                    tokio::select! {
-                        res = udp.recv_from(&mut buf) => match res {
-                            Ok((n, src)) if n > 0 => {
-                                match tx.try_send((TransportKind::Udp, buf[..n].to_vec(), Some(src))) {
-                                    Ok(()) => {}
-                                    Err(mpsc::error::TrySendError::Full(_)) => {
-                                        rx_metrics.inc_raw_rx_queue_drops_full();
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(_)) => {
-                                        rx_metrics.inc_raw_rx_queue_drops_closed();
-                                        return;
+            for sock_idx in 0..udp.socket_count() {
+                let udp_i = udp.clone();
+                let tx = rx_tx.clone();
+                let rx_metrics = metrics.clone();
+                let sd = shutdown.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 2048];
+                    loop {
+                        tokio::select! {
+                            res = udp_i.recv_from_index(sock_idx, &mut buf) => match res {
+                                Ok((n, src)) if n > 0 => {
+                                    match tx.try_send((TransportKind::Udp, buf[..n].to_vec(), Some(src))) {
+                                        Ok(()) => {}
+                                        Err(mpsc::error::TrySendError::Full(_)) => {
+                                            rx_metrics.inc_raw_rx_queue_drops_full();
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            rx_metrics.inc_raw_rx_queue_drops_closed();
+                                            return;
+                                        }
                                     }
                                 }
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                warn!("UDP obfs RX recv error: {e}");
-                                time::sleep(Duration::from_millis(50)).await;
-                            }
-                        },
-                        _ = sd.cancelled() => return,
+                                Ok(_) => {}
+                                Err(e) => {
+                                    warn!("UDP obfs RX[{sock_idx}] recv error: {e}");
+                                    time::sleep(Duration::from_millis(50)).await;
+                                }
+                            },
+                            _ = sd.cancelled() => return,
+                        }
                     }
-                }
-            });
+                });
+            }
             continue;
         }
         let mut sock = RawRxSocket::open(kind, raw_cfg)?;
@@ -1253,6 +1267,9 @@ impl CoordRuntime {
     /// (after any UDP peer address update completes).
     fn on_peer_freshly_installed(&mut self, peer_boot_id: [u8; 8], now: Instant) -> bool {
         self.reset_rx_epochs_for_peer(peer_boot_id);
+        if let Some(ref udp) = self.tx.udp_tx {
+            udp.reset_authenticated_peers();
+        }
         if self.tx.current_tx_epoch() > 0 || self.tx_rekey_pending.is_some() {
             let new_boot_id = self.tx.reset_tx_to_epoch0_fresh_boot();
             self.rx_handshake.local_boot_id = new_boot_id;
@@ -1969,7 +1986,13 @@ impl CoordRuntime {
             && let Some(peer) = src_addr
             && let Some(ref udp) = self.tx.udp_tx
         {
-            udp.update_authenticated_peer(peer);
+            if self.tx.fec.is_none()
+                && let Some(m) = mux::decode(&inner)
+            {
+                udp.record_authenticated_flow_peer(m.session_id, peer);
+            } else {
+                udp.update_authenticated_peer(peer);
+            }
         }
         self.metrics.record_wire_data_rx(pkt.len());
         self.active_rx = Some(rx_kind);
@@ -2472,6 +2495,7 @@ mod tests {
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
             udp_port: 4500,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -2847,6 +2871,7 @@ mod tests {
             uni_tcp_dst_port: 443,
             uni_tcp_listen_port: 443,
             udp_port: 4500,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -2910,6 +2935,7 @@ mod tests {
             uni_tcp_dst_port: 443,
             uni_tcp_listen_port: 443,
             udp_port: 4500,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -3156,6 +3182,7 @@ mod tests {
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
             udp_port,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -3259,6 +3286,7 @@ mod tests {
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
             udp_port,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -3551,6 +3579,7 @@ mod tests {
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
             udp_port,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -3690,6 +3719,7 @@ mod tests {
             uni_tcp_dst_port: 443,
             uni_tcp_listen_port: 443,
             udp_port: 4500,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -3906,6 +3936,7 @@ mod tests {
             uni_tcp_dst_port: 0,
             uni_tcp_listen_port: 0,
             udp_port,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -4043,6 +4074,7 @@ mod tests {
             uni_tcp_dst_port: 443,
             uni_tcp_listen_port: 443,
             udp_port: 4500,
+            udp_pool_ports: 1,
             fallback_delay: Duration::from_secs(10),
             fallback_failback: false,
             fallback_probe_interval: Duration::from_secs(60),
@@ -4144,5 +4176,134 @@ mod tests {
         assert_eq!(rt.rx_active.as_ref().unwrap().epoch, 1);
         assert!(rt.rx_pending.is_none());
         assert_eq!(rt.rx_previous.as_ref().unwrap().slot.epoch, 0);
+    }
+
+    #[tokio::test]
+    async fn coordinator_udp_multi_port_pool_stripes_flows_without_reordering() {
+        let probe_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = probe_sock.local_addr().unwrap().port();
+        drop(probe_sock);
+
+        let psk = PskMaterial::from_bytes([0xd1; 32]);
+        let srv_cfg = CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Udp],
+            rx_candidates: vec![TransportKind::Udp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            udp_port,
+            udp_pool_ports: 1,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+            rekey_interval: None,
+        };
+        let mut cli_cfg = srv_cfg.clone();
+        cli_cfg.udp_pool_ports = 4;
+
+        let shutdown = CancellationToken::new();
+        let (cli_io, mut cli_h) = MemoryPacketIo::pair(64);
+        let (srv_io, mut srv_h) = MemoryPacketIo::pair(64);
+        let cli_m = Metrics::new("client", "l3", false, None, 1);
+        let srv_m = Metrics::new("server", "l3", false, None, 1);
+
+        let srv_task = tokio::spawn(run_coordinator(
+            "server-mp-udp",
+            srv_io,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            srv_cfg,
+            None,
+            srv_m.clone(),
+            shutdown.clone(),
+        ));
+        time::sleep(Duration::from_millis(30)).await;
+        let cli_task = tokio::spawn(run_coordinator(
+            "client-mp-udp",
+            cli_io,
+            Direction::ClientToServer,
+            Direction::ServerToClient,
+            cli_cfg,
+            None,
+            cli_m.clone(),
+            shutdown.clone(),
+        ));
+
+        time::timeout(Duration::from_secs(5), async {
+            while !cli_m.to_json().contains("\"healthyStreams\":1")
+                || !srv_m.to_json().contains("\"healthyStreams\":1")
+            {
+                time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("multi-port UDP coordinator handshake timed out");
+
+        // Send 4 distinct flows (sessions 100..=103) client -> server and server -> client.
+        for sid in 100..=103u32 {
+            for seq in 0..4u32 {
+                cli_h
+                    .push_outbound(sid, format!("c2s-{sid}-{seq}").into_bytes())
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut srv_got_by_flow: HashMap<u32, Vec<String>> = HashMap::new();
+        for _ in 0..16 {
+            let pkt = time::timeout(Duration::from_secs(2), srv_h.recv_inbound())
+                .await
+                .unwrap()
+                .unwrap();
+            srv_got_by_flow
+                .entry(pkt.session_id)
+                .or_default()
+                .push(String::from_utf8(pkt.payload).unwrap());
+        }
+        for sid in 100..=103u32 {
+            assert_eq!(
+                srv_got_by_flow.get(&sid).unwrap(),
+                &vec![
+                    format!("c2s-{sid}-0"),
+                    format!("c2s-{sid}-1"),
+                    format!("c2s-{sid}-2"),
+                    format!("c2s-{sid}-3"),
+                ],
+                "per-flow ordering broken for flow {sid}"
+            );
+        }
+
+        // Now send replies server -> client on all 4 flows (routed back to matching client sockets!).
+        for sid in 100..=103u32 {
+            srv_h
+                .push_outbound(sid, format!("s2c-reply-{sid}").into_bytes())
+                .await
+                .unwrap();
+        }
+        let mut cli_got: HashMap<u32, String> = HashMap::new();
+        for _ in 0..4 {
+            let pkt = time::timeout(Duration::from_secs(2), cli_h.recv_inbound())
+                .await
+                .unwrap()
+                .unwrap();
+            cli_got.insert(pkt.session_id, String::from_utf8(pkt.payload).unwrap());
+        }
+        for sid in 100..=103u32 {
+            assert_eq!(
+                cli_got.get(&sid).map(String::as_str),
+                Some(format!("s2c-reply-{sid}").as_str())
+            );
+        }
+
+        shutdown.cancel();
+        srv_task.await.unwrap().unwrap();
+        cli_task.await.unwrap().unwrap();
     }
 }
