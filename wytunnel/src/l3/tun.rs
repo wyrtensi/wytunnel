@@ -17,6 +17,7 @@ use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
 use log::{debug, info, warn};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io;
@@ -24,6 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::time::Instant;
 
@@ -36,6 +38,62 @@ const L3_TUN_BUF_LEN: usize = 2048;
 /// per burst so 2-tier DRR + 5-tuple sparse-flow credit and CoDel AQM see real backlog
 /// instead of letting excess packets stall inside the kernel TUN FIFO.
 const TUN_DRAIN_BURST: usize = 64;
+const ICMP_ERR_MAX_PEERS: usize = 256;
+const ICMP_ERR_BURST: u8 = 4;
+const ICMP_ERR_REFILL_STEP: Duration = Duration::from_millis(100);
+
+/// Per-peer rate-limited generator for synthetic ICMPv4/ICMPv6 errors injected back into
+/// the ingress TUN (`ICMPv6 Admin Prohibited` for `V4_STRICT` peers and MTU PTB/FragNeeded).
+struct IcmpErrorResponder {
+    router_ip4: Ipv4Addr,
+    router_ip6: Ipv6Addr,
+    buckets: HashMap<IpAddr, (Instant, u8)>,
+}
+
+impl Default for IcmpErrorResponder {
+    fn default() -> Self {
+        Self::new(
+            Ipv4Addr::new(10, 240, 0, 1),
+            Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+        )
+    }
+}
+
+impl IcmpErrorResponder {
+    fn new(router_ip4: Ipv4Addr, router_ip6: Ipv6Addr) -> Self {
+        Self {
+            router_ip4,
+            router_ip6,
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, peer: IpAddr, now: Instant) -> bool {
+        if !self.buckets.contains_key(&peer) && self.buckets.len() >= ICMP_ERR_MAX_PEERS {
+            if let Some(oldest) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(ip, _)| *ip)
+            {
+                self.buckets.remove(&oldest);
+            }
+        }
+        let entry = self.buckets.entry(peer).or_insert((now, ICMP_ERR_BURST));
+        let elapsed_ms = now.saturating_duration_since(entry.0).as_millis() as u64;
+        let step_ms = ICMP_ERR_REFILL_STEP.as_millis() as u64;
+        if elapsed_ms >= step_ms {
+            let added = (elapsed_ms / step_ms).min(u64::from(ICMP_ERR_BURST)) as u8;
+            entry.1 = entry.1.saturating_add(added).min(ICMP_ERR_BURST);
+            entry.0 = now;
+        }
+        if entry.1 == 0 {
+            return false;
+        }
+        entry.1 -= 1;
+        true
+    }
+}
 
 #[repr(C)]
 struct IfreqFlags {
@@ -205,6 +263,7 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     /// along with its verified policy grant + real packet context + enqueue timestamp so
     /// pre-release re-authorization runs immediately before final debit and dispatch.
     pending_paced: Option<PendingPacedPacket>,
+    icmp_responder: IcmpErrorResponder,
     epoch_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -418,6 +477,10 @@ impl L3TunIo<TunFdSource> {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::new(
+                local_ip,
+                local_ip6.unwrap_or(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            ),
             epoch_clock: Arc::new(now_epoch_sec),
         })
     }
@@ -446,6 +509,11 @@ impl L3TunIo<TunFdSource> {
             metrics,
         )?;
         tun.diag_events = diag_events;
+        if let Some(ref mut gate) = tun.tx_gate
+            && (!cfg.allowed_dns_v4.is_empty() || !cfg.allowed_dns_v6.is_empty())
+        {
+            gate.set_allowed_dns(cfg.allowed_dns_v4.clone(), cfg.allowed_dns_v6.clone());
+        }
         if let Some(ref shm_path) = cfg.shared_budget_path {
             let (pps, burst_pkts, bps, burst_bytes) = match cfg.rust_pacer {
                 Some(p) => (p.rate_pps, p.burst_pkts, p.rate_bps, p.burst_bytes),
@@ -605,6 +673,74 @@ impl<S: L3RawSource> L3TunIo<S> {
         }
     }
 
+    /// Injects a per-peer rate-limited synthetic `ICMPv6 Administratively Prohibited`
+    /// (Type 1, Code 1) directly back into the ingress TUN for `< 2 ms` IPv4 fallback on
+    /// `V4_STRICT` peers instead of silent IPv6 blackholing.
+    fn maybe_inject_icmpv6_admin_prohibited(&mut self, orig_pkt: &[u8]) {
+        if !matches!(self.role, L3Role::Client) || orig_pkt.len() < 40 || (orig_pkt[0] >> 4) != 6 {
+            return;
+        }
+        let Ok(src_bytes) = <[u8; 16]>::try_from(&orig_pkt[8..24]) else {
+            return;
+        };
+        let src_ip = IpAddr::V6(Ipv6Addr::from(src_bytes));
+        if !self.icmp_responder.allow(src_ip, Instant::now()) {
+            return;
+        }
+        let router_ip6 = self.icmp_responder.router_ip6;
+        if let Some(icmp6) =
+            wytunnel_proto::synthesize_icmpv6_admin_prohibited(orig_pkt, router_ip6)
+        {
+            let _ = self.try_write_raw_packet(&icmp6);
+        }
+    }
+
+    /// Injects a per-peer rate-limited synthetic `ICMPv4 Fragmentation Needed` or `ICMPv6 PTB`
+    /// back into the ingress TUN when an oversized outbound packet exceeds `self.mtu`.
+    fn maybe_inject_mtu_error(&mut self, orig_pkt: &[u8]) {
+        if !matches!(self.role, L3Role::Client) || orig_pkt.len() < 20 {
+            return;
+        }
+        let now = Instant::now();
+        match orig_pkt[0] >> 4 {
+            4 => {
+                let src_ip = IpAddr::V4(Ipv4Addr::new(
+                    orig_pkt[12],
+                    orig_pkt[13],
+                    orig_pkt[14],
+                    orig_pkt[15],
+                ));
+                if !self.icmp_responder.allow(src_ip, now) {
+                    return;
+                }
+                let router_ip4 = self.icmp_responder.router_ip4;
+                if let Some(icmp4) = wytunnel_proto::synthesize_icmpv4_frag_needed(
+                    orig_pkt,
+                    self.mtu as u16,
+                    router_ip4,
+                ) {
+                    let _ = self.try_write_raw_packet(&icmp4);
+                }
+            }
+            6 if orig_pkt.len() >= 40 => {
+                let Ok(src_bytes) = <[u8; 16]>::try_from(&orig_pkt[8..24]) else {
+                    return;
+                };
+                let src_ip = IpAddr::V6(Ipv6Addr::from(src_bytes));
+                if !self.icmp_responder.allow(src_ip, now) {
+                    return;
+                }
+                let router_ip6 = self.icmp_responder.router_ip6;
+                if let Some(icmp6) =
+                    wytunnel_proto::synthesize_icmpv6_ptb(orig_pkt, self.mtu as u32, router_ip6)
+                {
+                    let _ = self.try_write_raw_packet(&icmp6);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Validates a single raw packet in `self.buf[..n]` and enqueues it directly into
     /// `self.tx_gate`, auditing any policy denial, LQD eviction, or CoDel AQM drop.
     fn ingest_buf_into_tx_gate(&mut self, n: usize, check_src: bool) {
@@ -617,13 +753,24 @@ impl<S: L3RawSource> L3TunIo<S> {
         ) {
             Ok(info) => {
                 self.metrics.record_l3_tx_ipv4_proto(info.proto);
-                let raw_pkt = &self.buf[..info.total_len];
+                let mut payload = self.buf[..info.total_len].to_vec();
+                let _ = wytunnel_proto::clamp_tcp_mss_in_place(&mut payload, self.mtu as u16);
+                let now_sec = (self.epoch_clock)();
+                if let Err(outcome) = self
+                    .tx_gate
+                    .as_ref()
+                    .expect("ingest_buf_into_tx_gate requires tx_gate")
+                    .check_dns_egress(&payload, now_sec)
+                {
+                    self.metrics.inc_l3_policy_drops();
+                    self.audit_client_decision(&payload, "deny", outcome);
+                    return;
+                }
                 let pkt = OutboundPacket {
-                    session_id: l3_flow_session_id(raw_pkt),
-                    payload: raw_pkt.to_vec(),
+                    session_id: l3_flow_session_id(&payload),
+                    payload,
                 };
                 self.record_diag_stage(&pkt.payload, "tun_read");
-                let now_sec = (self.epoch_clock)();
                 let now_inst = Instant::now();
                 let ctx = PacketRouteContext::from_validated_ip(&info);
                 let raw_for_audit = if self.audit_decisions.is_some() {
@@ -649,6 +796,10 @@ impl<S: L3RawSource> L3TunIo<S> {
                 }
                 if let Err(outcome) = enq_res {
                     self.metrics.inc_l3_policy_drops();
+                    if outcome.reason == "ipv6_blocked" {
+                        let orig = self.buf[..info.total_len].to_vec();
+                        self.maybe_inject_icmpv6_admin_prohibited(&orig);
+                    }
                     if let Some(raw) = raw_for_audit {
                         self.audit_client_decision(&raw, "deny", outcome);
                     }
@@ -656,6 +807,13 @@ impl<S: L3RawSource> L3TunIo<S> {
             }
             Err(reason) => {
                 self.record_drop(reason);
+                if reason == L3DropReason::PolicyDenied && n >= 40 && (self.buf[0] >> 4) == 6 {
+                    let orig = self.buf[..n].to_vec();
+                    self.maybe_inject_icmpv6_admin_prohibited(&orig);
+                } else if reason == L3DropReason::Oversized {
+                    let orig = self.buf[..n].to_vec();
+                    self.maybe_inject_mtu_error(&orig);
+                }
                 debug!(
                     "L3 TUN '{}' dropped outbound packet ({n}B): {:?}",
                     self.name, reason
@@ -947,10 +1105,11 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
             ) {
                 Ok(info) => {
                     self.metrics.record_l3_tx_ipv4_proto(info.proto);
-                    let raw_pkt = &self.buf[..info.total_len];
+                    let mut payload = self.buf[..info.total_len].to_vec();
+                    let _ = wytunnel_proto::clamp_tcp_mss_in_place(&mut payload, self.mtu as u16);
                     let pkt = OutboundPacket {
-                        session_id: l3_flow_session_id(raw_pkt),
-                        payload: raw_pkt.to_vec(),
+                        session_id: l3_flow_session_id(&payload),
+                        payload,
                     };
                     self.record_diag_stage(&pkt.payload, "tun_read");
                     if self.has_active_pacing() {
@@ -966,6 +1125,13 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 }
                 Err(reason) => {
                     self.record_drop(reason);
+                    if reason == L3DropReason::PolicyDenied && n >= 40 && (self.buf[0] >> 4) == 6 {
+                        let orig = self.buf[..n].to_vec();
+                        self.maybe_inject_icmpv6_admin_prohibited(&orig);
+                    } else if reason == L3DropReason::Oversized {
+                        let orig = self.buf[..n].to_vec();
+                        self.maybe_inject_mtu_error(&orig);
+                    }
                     debug!(
                         "L3 TUN '{}' dropped outbound packet ({n}B): {:?}",
                         self.name, reason
@@ -975,7 +1141,12 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         }
     }
 
-    async fn deliver_inbound(&mut self, _session_id: u32, payload: Vec<u8>, _now_sec: u64) -> bool {
+    async fn deliver_inbound(
+        &mut self,
+        _session_id: u32,
+        mut payload: Vec<u8>,
+        _now_sec: u64,
+    ) -> bool {
         self.sync_local_outbound_grant();
         let check_src = matches!(self.role, L3Role::Server);
         let info = match validate_ip_packet(
@@ -1068,6 +1239,8 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                 return false;
             }
         }
+        let _ =
+            wytunnel_proto::clamp_tcp_mss_in_place(&mut payload[..info.total_len], self.mtu as u16);
         let pre_write_mono_ns = monotonic_now_ns();
         let res = match self.try_write_raw_packet(&payload[..info.total_len]) {
             Ok(written) if written == info.total_len => {
@@ -1368,6 +1541,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
         };
         (tun, tx, metrics)
@@ -1822,6 +1996,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(move || clock_ref.load(Ordering::Relaxed)),
         };
 
@@ -1970,6 +2145,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(move || {
                 let k = ci.fetch_add(1, Ordering::Relaxed);
                 if k >= 3 { exp_at } else { exp_at - 1 }
@@ -2094,6 +2270,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(now_epoch_sec),
         };
         assert_eq!(metrics.peer_inbound_grant(), None);
@@ -2166,6 +2343,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(now_epoch_sec),
         };
         // Server/local ingress budget sync populates local_outbound_grant cleanly.
@@ -2284,6 +2462,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(move || base_sec),
         };
 
@@ -2371,6 +2550,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(now_epoch_sec),
         };
         let alice = Ipv4Addr::new(10, 240, 0, 2);
@@ -2500,6 +2680,7 @@ mod tests {
             last_grant_rtt_ms: None,
             source_eof: false,
             pending_paced: None,
+            icmp_responder: IcmpErrorResponder::default(),
             epoch_clock: Arc::new(move || base_sec),
         };
 
@@ -2523,6 +2704,204 @@ mod tests {
         );
         // `pending_paced` must remain preserved across cancellation (cancel-safe).
         assert!(tun.pending_paced.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lab49_pkt_engine_clamps_mss_synthesizes_icmpv6_admin_prohibited_and_blocks_rogue_dns()
+    {
+        struct CaptureSource {
+            rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+            written: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl L3RawSource for CaptureSource {
+            async fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.rx.recv().await {
+                    Some(pkt) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok(n)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn try_read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+                match self.rx.try_recv() {
+                    Ok(pkt) => {
+                        let n = pkt.len().min(buf.len());
+                        buf[..n].copy_from_slice(&pkt[..n]);
+                        Ok(Some(n))
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Ok(Some(0)),
+                }
+            }
+
+            fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
+                self.written.lock().unwrap().push(pkt.to_vec());
+                Ok(pkt.len())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "wt_lab49_pkt_engine_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_sec = now_epoch_sec();
+        let policy_path = dir.join("policy.txt");
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        // V4_STRICT policy: allow_ipv6 is NOT granted (defaults false) -> IPv6 triggers ipv6_blocked.
+        std::fs::write(
+            &policy_path,
+            format!(
+                "meta version=1 min_grant_gen=1 issued_at={} expires_at={}\n\
+                 exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip1} if=wl3c0 status=healthy geo=verified\n\
+                 scope level=global id=* allow_countries=NL\n\
+                 key id=alice-k user=alice client_ip=10.240.0.2 client_ip6=fd00::2 revoked=false grant_gen=1\n\
+                 rule key=alice-k match=default action=pin_ip:nl-1a\n",
+                base_sec - 10,
+                base_sec + 300
+            ),
+        )
+        .unwrap();
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut gate = LivePolicyTxGate::open(
+            &LivePolicyConfig {
+                policy_path,
+                state_dir: None,
+                init_state: true,
+                exit_id: "nl-1a".to_string(),
+                expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
+                expected_public_ip: None,
+                expected_public_ip6: None,
+                queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
+                    max_packets: 32,
+                    max_bytes: 64 * 1024,
+                    max_wait_ms: 2000,
+                },
+                audit: None,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        gate.set_allowed_dns(vec![Ipv4Addr::new(1, 1, 1, 1)], vec![]);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        let written = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let mut tun = L3TunIo {
+            name: "wl49_pe".to_string(),
+            source: CaptureSource {
+                rx,
+                written: written.clone(),
+            },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::AllowAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: Some(gate),
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: None,
+            pacer_is_lazy: false,
+            shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
+            source_eof: false,
+            pending_paced: None,
+            icmp_responder: IcmpErrorResponder::new(
+                Ipv4Addr::new(10, 240, 0, 1),
+                Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1),
+            ),
+            epoch_clock: Arc::new(move || base_sec),
+        };
+
+        // 1. Send 6 inner IPv6 packets from V4_STRICT user alice (fd00::2):
+        //    all 6 must be dropped by policy, and synthetic ICMPv6 Type 1 Code 1 injected back
+        //    into TUN, rate-limited to burst 4 (anti-amplification)!
+        let mut v6_pkt = vec![0u8; 48];
+        v6_pkt[0] = 0x60;
+        v6_pkt[4..6].copy_from_slice(&8u16.to_be_bytes());
+        v6_pkt[6] = 17;
+        v6_pkt[7] = 64;
+        v6_pkt[8..24].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2).octets());
+        v6_pkt[24..40].copy_from_slice(&Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 10).octets());
+        v6_pkt[44..46].copy_from_slice(&8u16.to_be_bytes());
+        for _ in 0..6 {
+            tx.send(v6_pkt.clone()).await.unwrap();
+        }
+
+        // 2. Send a rogue DNS query to 8.8.8.8:53 (must be blocked by DNS guard).
+        let mut rogue_dns = vec![0u8; 40];
+        rogue_dns[0] = 0x45;
+        rogue_dns[2..4].copy_from_slice(&40u16.to_be_bytes());
+        rogue_dns[8] = 64;
+        rogue_dns[9] = 17;
+        rogue_dns[12..16].copy_from_slice(&[10, 240, 0, 2]);
+        rogue_dns[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        rogue_dns[20..22].copy_from_slice(&53000u16.to_be_bytes());
+        rogue_dns[22..24].copy_from_slice(&53u16.to_be_bytes());
+        rogue_dns[24..26].copy_from_slice(&20u16.to_be_bytes());
+        rogue_dns[32..34].copy_from_slice(&1u16.to_be_bytes()); // qdcount = 1
+        tx.send(rogue_dns).await.unwrap();
+
+        // 3. Send an allowed IPv4 TCP SYN with MSS=1460 -> must pass with MSS clamped to 1240!
+        let mut v4_syn = vec![0u8; 44];
+        v4_syn[0] = 0x45;
+        v4_syn[2..4].copy_from_slice(&44u16.to_be_bytes());
+        v4_syn[8] = 64;
+        v4_syn[9] = 6;
+        v4_syn[12..16].copy_from_slice(&[10, 240, 0, 2]);
+        v4_syn[16..20].copy_from_slice(&[198, 51, 100, 10]);
+        v4_syn[20..22].copy_from_slice(&44444u16.to_be_bytes());
+        v4_syn[22..24].copy_from_slice(&443u16.to_be_bytes());
+        v4_syn[32] = 0x60; // 24B TCP hdr
+        v4_syn[33] = 0x02; // SYN
+        v4_syn[40..44].copy_from_slice(&[2, 4, 0x05, 0xb4]); // MSS 1460
+        tx.send(v4_syn).await.unwrap();
+        drop(tx);
+
+        let out = tun
+            .recv_outbound()
+            .await
+            .unwrap()
+            .expect("allowed TCP SYN must pass");
+        assert_eq!(out.payload[9], 6);
+        assert_eq!(
+            u16::from_be_bytes([out.payload[42], out.payload[43]]),
+            1240,
+            "outbound TCP SYN MSS must be clamped to MTU - 40 = 1240"
+        );
+        // No rogue DNS or IPv6 packet should remain.
+        assert!(tun.recv_outbound().await.unwrap().is_none());
+
+        // Inspect synthetic ICMPv6 Admin Prohibited responses written back to TUN:
+        // burst cap = 4 out of 6 flood packets, each Type 1 Code 1!
+        let injected = written.lock().unwrap().clone();
+        assert_eq!(
+            injected.len(),
+            usize::from(ICMP_ERR_BURST),
+            "per-peer ICMPv6 error limiter must cap burst to {ICMP_ERR_BURST}"
+        );
+        for resp in &injected {
+            assert_eq!(resp[0] >> 4, 6);
+            assert_eq!(resp[6], 58); // ICMPv6
+            assert_eq!(resp[40], 1); // Dest Unreachable
+            assert_eq!(resp[41], 1); // Administratively Prohibited
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

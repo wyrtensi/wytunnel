@@ -63,6 +63,8 @@ pub struct L3Config {
     pub diag_events_path: Option<PathBuf>,
     pub ingress_budget_pps: Option<u32>,
     pub persist_tun: bool,
+    pub allowed_dns_v4: Vec<Ipv4Addr>,
+    pub allowed_dns_v6: Vec<Ipv6Addr>,
 }
 
 /// Computes a risk-bounded [`wytunnel_proto::InboundGrant`] for an advertised ingress PPS budget.
@@ -92,7 +94,7 @@ pub fn compute_l3_ingress_grant(
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 37] {
+pub fn args() -> [Arg; 38] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -308,6 +310,12 @@ pub fn args() -> [Arg; 37] {
             .required(false)
             .action(ArgAction::SetTrue)
             .help("Mark the dedicated L3 TUN persistent via TUNSETPERSIST (IFF_PERSIST) so routes and nftables bindings survive restarts"),
+        Arg::new("l3_policy_allow_dns")
+            .long("l3-policy-allow-dns")
+            .required(false)
+            .action(ArgAction::Append)
+            .value_name("IP")
+            .help("Repeatable IPv4/IPv6 resolver allowlist enforced by LivePolicyTxGate for DNS (53) and DoT/DoQ (853)"),
     ]
 }
 
@@ -644,6 +652,22 @@ impl L3Config {
         };
 
         let persist_tun = matches.get_flag("l3_persist_tun");
+        let mut allowed_dns_v4 = Vec::new();
+        let mut allowed_dns_v6 = Vec::new();
+        if let Some(vals) = matches.get_many::<String>("l3_policy_allow_dns") {
+            for raw in vals {
+                match raw.trim().parse::<std::net::IpAddr>() {
+                    Ok(std::net::IpAddr::V4(v4)) => allowed_dns_v4.push(v4),
+                    Ok(std::net::IpAddr::V6(v6)) => allowed_dns_v6.push(v6),
+                    Err(_) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("invalid --l3-policy-allow-dns IP address: '{raw}'"),
+                        ));
+                    }
+                }
+            }
+        }
 
         Ok(Some(Self {
             tun_name: tun_name.clone(),
@@ -661,6 +685,8 @@ impl L3Config {
             diag_events_path,
             ingress_budget_pps,
             persist_tun,
+            allowed_dns_v4,
+            allowed_dns_v6,
         }))
     }
 }

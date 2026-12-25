@@ -1082,6 +1082,10 @@ pub struct LivePolicyTxGate<T> {
     flow_seq: u64,
     total_packets: usize,
     total_bytes: usize,
+    /// Optional DNS (`53`) and DoT/DoQ (`853`) allowed resolver IP lists.
+    /// Empty slices allow all resolvers (safe default for non-policy pilot mode).
+    allowed_dns_v4: Vec<Ipv4Addr>,
+    allowed_dns_v6: Vec<Ipv6Addr>,
 }
 
 impl<T> LivePolicyTxGate<T> {
@@ -1108,7 +1112,54 @@ impl<T> LivePolicyTxGate<T> {
             flow_seq: 0,
             total_packets: 0,
             total_bytes: 0,
+            allowed_dns_v4: Vec::new(),
+            allowed_dns_v6: Vec::new(),
         })
+    }
+
+    /// Configures allowed IPv4/IPv6 DNS (`53`) and DoT/DoQ (`853`) resolver addresses.
+    pub fn set_allowed_dns(&mut self, allowed_v4: Vec<Ipv4Addr>, allowed_v6: Vec<Ipv6Addr>) {
+        self.allowed_dns_v4 = allowed_v4;
+        self.allowed_dns_v6 = allowed_v6;
+    }
+
+    /// Enforces RFC 1035 DNS (`UDP/TCP 53`) and DoT/DoQ (`TCP/UDP 853`) resolver allowlisting
+    /// when configured (safe allow-all when both allowlists are empty).
+    pub fn check_dns_egress(
+        &self,
+        raw_pkt: &[u8],
+        now_sec: u64,
+    ) -> Result<(), PolicyDecisionOutcome> {
+        if self.allowed_dns_v4.is_empty() && self.allowed_dns_v6.is_empty() {
+            return Ok(());
+        }
+        match wytunnel_proto::inspect_dns_egress(
+            raw_pkt,
+            &self.allowed_dns_v4,
+            &self.allowed_dns_v6,
+        ) {
+            wytunnel_proto::DnsVerdict::NotDns | wytunnel_proto::DnsVerdict::Allowed => Ok(()),
+            wytunnel_proto::DnsVerdict::BlockedRogueResolver => {
+                self.metrics.inc_dp_queue_drop_policy();
+                Err(PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: self.holder.active_version(),
+                    reason: "dns_rogue_resolver",
+                    decision_epoch_sec: now_sec,
+                    expires_at: 0,
+                })
+            }
+            wytunnel_proto::DnsVerdict::MalformedDns => {
+                self.metrics.inc_dp_queue_drop_policy();
+                Err(PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: self.holder.active_version(),
+                    reason: "dns_malformed",
+                    decision_epoch_sec: now_sec,
+                    expires_at: 0,
+                })
+            }
+        }
     }
 
     pub fn active_policy_version(&self) -> u64 {
