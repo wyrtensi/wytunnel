@@ -873,7 +873,9 @@ fn render_bridge_script_to_string(
                 &mut check_dest_deny_rules,
                 &iif_exprs,
                 key,
-                Some(format!("ip daddr {dc} th dport {{ 53, 853 }}")),
+                Some(format!(
+                    "ip daddr {dc} meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }}"
+                )),
                 &dec,
                 &exit_tables,
             );
@@ -894,7 +896,7 @@ fn render_bridge_script_to_string(
             &mut check_dest_deny_rules,
             &iif_exprs,
             key,
-            Some("th dport { 53, 853 }".to_string()),
+            Some("meta l4proto { tcp, udp } th dport { 53, 853 }".to_string()),
             &dns_def,
             &exit_tables,
         );
@@ -1026,16 +1028,18 @@ fn render_bridge_script_to_string(
                     &iif_exprs,
                     key,
                     client_ip6,
-                    Some(format!("ip6 daddr {dc6} th dport {{ 53, 853 }}")),
+                    Some(format!(
+                        "ip6 daddr {dc6} meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }}"
+                    )),
                     &dec,
                     &exit_tables,
                 );
             }
 
-            // Catch-all IPv6 DNS/DoT (53 and 853)
+            // Catch-all IPv6 DNS/DoT (53 and 853) using RFC 6666 discard-only sentinel (100::/64).
             let dns6_def = snap.resolve_v6(&RouteQueryV6 {
                 key_id: kid,
-                dst_ip6: Ipv6Addr::new(0x2001, 0x0db8, 0xffff, 0, 0, 0, 0, 0x53),
+                dst_ip6: Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0x53),
                 dst_country: Some("__DEFAULT__"),
                 proto: 17,
                 dport: 53,
@@ -1047,7 +1051,7 @@ fn render_bridge_script_to_string(
                 &iif_exprs,
                 key,
                 client_ip6,
-                Some("th dport { 53, 853 }".to_string()),
+                Some("meta l4proto { tcp, udp } th dport { 53, 853 }".to_string()),
                 &dns6_def,
                 &exit_tables,
             );
@@ -1147,15 +1151,10 @@ fn render_bridge_script_to_string(
     }
     nft.push("    }".to_string());
 
-    // Forward chain (strict fail-closed, TCP MSS clamp, ICMP/ICMPv6 PTB, autonomous TTL + dual-stack grants).
+    // Forward chain (strict fail-closed, TCP MSS clamp, grant-scoped ICMP/ICMPv6 PTB, autonomous TTL + dual-stack grants).
     nft.push("    chain forward {".to_string());
     nft.push("        type filter hook forward priority 0; policy drop;".to_string());
     nft.push("        tcp flags syn tcp option maxseg size set rt mtu".to_string());
-    nft.push("        ct state related icmp type destination-unreachable accept".to_string());
-    nft.push(
-        "        ct state related icmpv6 type { packet-too-big, destination-unreachable, time-exceeded } accept"
-            .to_string(),
-    );
     if ipv6_allowed_clients.is_empty() {
         for iif in &iif_exprs {
             nft.push(format!("        {iif} meta nfproto ipv6 drop"));
@@ -1164,6 +1163,13 @@ fn render_bridge_script_to_string(
     for iif in &iif_exprs {
         nft.push(format!("        {iif} meta mark {DROP_MARK} drop"));
         nft.push(format!("        {iif} jump check_dest_deny"));
+        // Grant-scoped related ICMP/ICMPv6 PMTUD errors from client side (fail-closed on expiry/revocation).
+        nft.push(format!(
+            "        {iif} ct state related icmp type destination-unreachable ip saddr . ct mark @active_grants accept"
+        ));
+        nft.push(format!(
+            "        {iif} ct state related icmpv6 type {{ packet-too-big, destination-unreachable, time-exceeded }} ip6 saddr . ct mark @active_grants6 accept"
+        ));
     }
     // Outbound client -> pinned exit: MUST be in @active_grants / @active_grants6 AND exit via exact tunnel_if.
     for (eid, ep) in &snap.exits {
@@ -1181,8 +1187,14 @@ fn render_bridge_script_to_string(
             }
         }
     }
-    // Return traffic -> client: MUST belong to an active, non-expired, non-revoked grant!
+    // Return traffic -> client (including grant-scoped related ICMP/ICMPv6 PTB): MUST belong to an active grant!
     for oif in &oif_exprs {
+        nft.push(format!(
+            "        {oif} ct state related icmp type destination-unreachable ip daddr . ct mark @active_grants accept"
+        ));
+        nft.push(format!(
+            "        {oif} ct state related icmpv6 type {{ packet-too-big, destination-unreachable, time-exceeded }} ip6 daddr . ct mark @active_grants6 accept"
+        ));
         nft.push(format!(
             "        {oif} ct state established,related ip daddr . ct mark @active_grants accept"
         ));
@@ -1566,6 +1578,8 @@ fn render_node_script_to_string(
     let _ = writeln!(out, "  exit 0");
     let _ = writeln!(out, "fi");
     let _ = writeln!(out, "cat > \"${{NFT_TMP}}\" <<'NFT_EOF'");
+    let _ = writeln!(out, "add table ip wt_node");
+    let _ = writeln!(out, "delete table ip wt_node");
     let _ = writeln!(out, "add table inet wt_node");
     let _ = writeln!(out, "delete table inet wt_node");
     let _ = writeln!(out, "table inet wt_node {{");
@@ -1609,11 +1623,19 @@ fn render_node_script_to_string(
     );
     let _ = writeln!(
         out,
-        "        ct state related icmp type destination-unreachable accept"
+        "        iifname . ip saddr @node_active_grants ct state related icmp type destination-unreachable oifname \"{wan_if}\" accept"
     );
     let _ = writeln!(
         out,
-        "        ct state related icmpv6 type {{ packet-too-big, destination-unreachable, time-exceeded }} accept"
+        "        oifname . ip daddr @node_active_grants ct state related icmp type destination-unreachable accept"
+    );
+    let _ = writeln!(
+        out,
+        "        iifname . ip6 saddr @node_active_grants6 ct state related icmpv6 type {{ packet-too-big, destination-unreachable, time-exceeded }} oifname \"{wan_if}\" accept"
+    );
+    let _ = writeln!(
+        out,
+        "        oifname . ip6 daddr @node_active_grants6 ct state related icmpv6 type {{ packet-too-big, destination-unreachable, time-exceeded }} accept"
     );
     let _ = writeln!(
         out,
@@ -1740,21 +1762,30 @@ mod tests {
         assert!(bridge.contains("ip -6 route replace default dev wl3_nl1a"));
         assert!(bridge.contains("blackhole"));
         assert!(bridge.contains("tcp flags syn tcp option maxseg size set rt mtu"));
-        assert!(bridge.contains("ct state related icmp type destination-unreachable accept"));
         assert!(bridge.contains(
-            "ct state related icmpv6 type { packet-too-big, destination-unreachable, time-exceeded } accept"
+            "ct state related icmp type destination-unreachable ip saddr . ct mark @active_grants accept"
         ));
-        assert!(bridge.contains("th dport { 53, 853 }"));
+        assert!(bridge.contains(
+            "ct state related icmpv6 type { packet-too-big, destination-unreachable, time-exceeded } ip6 saddr . ct mark @active_grants6 accept"
+        ));
+        assert!(
+            !bridge.contains("        ct state related icmp type destination-unreachable accept\n"),
+            "related ICMP must be grant-scoped (never unconditional)"
+        );
+        assert!(bridge.contains("meta l4proto { tcp, udp } th dport { 53, 853 }"));
         assert!(bridge.contains("iifname { \"wg0\", \"wg1\" }"));
         assert!(bridge.contains("iifname \"tun*\""));
 
         let node = render_node_script_to_string(Some(&pol_path), None, now, "nl-1", "wan_nl");
+        assert!(node.contains("delete table ip wt_node"));
         assert!(node.contains("table inet wt_node {"));
         assert!(node.contains("set node_active_grants6 {"));
         assert!(node.contains("ip -6 route replace fd00:250::2/128 dev wl3_nl1a"));
         assert!(node.contains("snat ip to 203.0.113.11"));
         assert!(node.contains("snat ip6 to 2001:db8:113::11"));
         assert!(node.contains("tcp flags syn tcp option maxseg size set rt mtu"));
+        assert!(node.contains("@node_active_grants ct state related icmp"));
+        assert!(node.contains("@node_active_grants6 ct state related icmpv6"));
 
         // Verify public_ip6 & client_ip6 changes mutate table_id and grant tag!
         let snap1 =

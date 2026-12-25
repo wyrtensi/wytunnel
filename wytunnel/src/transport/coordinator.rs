@@ -1746,6 +1746,15 @@ impl CoordRuntime {
                         Some(roam_src)
                     }
                 } else {
+                    if freshly_installed
+                        && rx_kind == TransportKind::Udp
+                        && let Some(src) = src_addr
+                        && let Some(ref udp) = self.tx.udp_tx
+                    {
+                        // Re-add the restarted peer's endpoint after `on_peer_freshly_installed`
+                        // cleared the prior boot's ring (handles fixed NAT port reuse).
+                        udp.update_authenticated_peer(src);
+                    }
                     if accepted {
                         if matched_pending && !freshly_installed {
                             self.promote_pending_rx_epoch(now);
@@ -1939,6 +1948,13 @@ impl CoordRuntime {
                         return;
                     }
                 } else if accepted || roam_verified {
+                    if freshly_installed
+                        && rx_kind == TransportKind::Udp
+                        && let Some(src) = src_addr
+                        && let Some(ref udp) = self.tx.udp_tx
+                    {
+                        udp.update_authenticated_peer(src);
+                    }
                     if matched_pending && !freshly_installed {
                         self.promote_pending_rx_epoch(now);
                     }
@@ -4305,5 +4321,110 @@ mod tests {
         shutdown.cancel();
         srv_task.await.unwrap().unwrap();
         cli_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_port_udp_peer_restart_via_ping_repopulates_authenticated_peer_ring() {
+        let psk = PskMaterial::from_bytes([0xe2; 32]);
+        let cfg = CoordinatorConfig {
+            tx_candidates: vec![TransportKind::Udp],
+            rx_candidates: vec![TransportKind::Udp],
+            symmetric_faketcp: false,
+            cipher: CipherMode::ChaCha20Poly1305,
+            psk: psk.clone(),
+            peer_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            bind_ip: Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            raw_fwmark: None,
+            uni_tcp_dst_port: 0,
+            uni_tcp_listen_port: 0,
+            udp_port: 0,
+            udp_pool_ports: 1,
+            fallback_delay: Duration::from_secs(10),
+            fallback_failback: false,
+            fallback_probe_interval: Duration::from_secs(60),
+            fec: None,
+            client_ttl: Duration::from_secs(60),
+            udp_fwmark: None,
+            rekey_interval: None,
+        };
+        let metrics = Metrics::new("server", "l3", false, None, 1);
+        let (tx_engine, _) = TxEngine::open(
+            &cfg,
+            Direction::ServerToClient,
+            Direction::ClientToServer,
+            None,
+            None,
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut rt = CoordRuntime::new(
+            tx_engine,
+            Direction::ClientToServer,
+            HashMap::new(),
+            metrics,
+        );
+        let fixed_nat_src = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 41234);
+        rt.rx_handshake.install_peer(&psk, [0x11; 8]);
+        rt.reset_rx_epochs_for_peer([0x11; 8]);
+        rt.tx
+            .udp_tx
+            .as_ref()
+            .unwrap()
+            .update_authenticated_peer(fixed_nat_src);
+        rt.tx.activate_tx_epoch(1);
+
+        // Peer restarts on the EXACT SAME fixed NAT port with new boot_id [0x22; 8]:
+        // 1. Initial Ping -> challenge issued.
+        let ping1 = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 1,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: [0x22; 8],
+                challenge: 100,
+                echoed_challenge: 0,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        rt.handle_control_frame(TransportKind::Udp, &ping1, Some(fixed_nat_src), false);
+        let issued_chal = rt
+            .rx_handshake
+            .pending_challenges
+            .iter()
+            .find(|(b, _)| *b == [0x22; 8])
+            .unwrap()
+            .1;
+
+        // 2. Peer echoes challenge in TransportPing from the SAME fixed_nat_src -> freshly_installed!
+        let ping2 = mux::encode_transport_control(
+            0,
+            FrameKind::TransportPing,
+            &TransportControlPayload {
+                probe_id: 2,
+                tx_transport_id: TransportKind::Udp.as_u8(),
+                rx_transport_id: TransportKind::Udp.as_u8(),
+                boot_id: [0x22; 8],
+                challenge: 200,
+                echoed_challenge: issued_chal,
+                timestamp_us: now_epoch_us(),
+                inbound_grant: None,
+            },
+        );
+        rt.handle_control_frame(TransportKind::Udp, &ping2, Some(fixed_nat_src), false);
+        assert_eq!(rt.tx.current_tx_epoch(), 0);
+        assert!(
+            rt.tx.udp_tx.as_ref().unwrap().has_peer(),
+            "same-port UDP peer must be re-added after reset_authenticated_peers()"
+        );
+        assert!(
+            rt.tx
+                .udp_tx
+                .as_ref()
+                .unwrap()
+                .is_current_peer(fixed_nat_src)
+        );
     }
 }

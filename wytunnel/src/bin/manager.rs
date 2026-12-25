@@ -12,11 +12,11 @@
 
 use clap::{Arg, ArgAction, Command, value_parser};
 use log::{debug, info, warn};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -102,6 +102,7 @@ impl CoprimeC192Scheduler {
     }
 
     /// Interval in ms until the next scheduled probe tick.
+    #[cfg(test)]
     pub fn next_interval_ms(&self) -> u64 {
         self.tick_time_ms(self.tick_index + 1)
             .saturating_sub(self.tick_time_ms(self.tick_index))
@@ -820,6 +821,52 @@ async fn handle_client(mut stream: UnixStream, state: Arc<RwLock<ManagerState>>)
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
+fn spawn_c192_probe_loop(
+    mut scheduler: CoprimeC192Scheduler,
+    target_map: HashMap<String, PathBuf>,
+    probe_state: Arc<RwLock<ManagerState>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let sched_start = tokio::time::Instant::now();
+        let in_flight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        loop {
+            let Some((ts_ms, exit_id)) = scheduler.next_probe() else {
+                return;
+            };
+            let deadline = sched_start + Duration::from_millis(ts_ms);
+            time::sleep_until(deadline).await;
+            let Some(sock) = target_map.get(&exit_id).cloned() else {
+                continue;
+            };
+            let acquired = in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(exit_id.clone());
+            if !acquired {
+                // Prior probe to this slow/hung socket is still timing out; do not stack
+                // duplicates or stall probes to healthy paths.
+                continue;
+            }
+            let st = probe_state.clone();
+            let inflight_ref = in_flight.clone();
+            tokio::spawn(async move {
+                let now_ms = st.read().unwrap_or_else(|e| e.into_inner()).now_ms();
+                let sample = probe_unix_status(&sock, now_ms).await;
+                let done_ms = st.read().unwrap_or_else(|e| e.into_inner()).now_ms();
+                let mut stamped = sample;
+                stamped.ts_ms = done_ms;
+                st.write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record_probe(&exit_id, stamped);
+                inflight_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&exit_id);
+            });
+        }
+    })
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     pretty_env_logger::init();
@@ -966,7 +1013,7 @@ async fn main() -> io::Result<()> {
         .into_iter()
         .map(|t| (t.exit_id, t.status_sock))
         .collect();
-    let mut scheduler = CoprimeC192Scheduler::new(exit_ids.clone(), probes_per_min);
+    let scheduler = CoprimeC192Scheduler::new(exit_ids.clone(), probes_per_min);
     let max_gap_ms = scheduler.max_per_path_gap_ms();
     let state = Arc::new(RwLock::new(ManagerState::new(
         &exit_ids,
@@ -978,28 +1025,9 @@ async fn main() -> io::Result<()> {
         cache_path,
     )));
 
-    // Spawn coprime c192 probe loop when paths are configured.
+    // Spawn non-blocking monotonic-deadline coprime c192 probe loop when paths are configured.
     if !target_map.is_empty() {
-        let probe_state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let wait_ms = scheduler.next_interval_ms();
-                if let Some((_, exit_id)) = scheduler.next_probe()
-                    && let Some(sock) = target_map.get(&exit_id)
-                {
-                    let now_ms = probe_state
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .now_ms();
-                    let sample = probe_unix_status(sock, now_ms).await;
-                    probe_state
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .record_probe(&exit_id, sample);
-                }
-                time::sleep(Duration::from_millis(wait_ms.max(1))).await;
-            }
-        });
+        drop(spawn_c192_probe_loop(scheduler, target_map, state.clone()));
     }
 
     if listen_sock.exists() {
@@ -1043,6 +1071,7 @@ mod tests {
         for n in 1..=8usize {
             let paths: Vec<String> = (0..n).map(|i| format!("exit-{i}")).collect();
             let mut sched = CoprimeC192Scheduler::new(paths.clone(), DEFAULT_PROBES_PER_MIN);
+            assert!((312..=313).contains(&sched.next_interval_ms()));
             assert!(
                 sched.max_per_path_gap_ms() <= 2505,
                 "n={n}: max_gap_ms={} exceeds 2505ms",
@@ -1199,6 +1228,82 @@ mod tests {
         }
 
         srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hung_path_sockets_do_not_stall_c192_probes_to_healthy_paths() {
+        let dir = std::env::temp_dir().join(format!("wt_mgr_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_sock = dir.join("good.sock");
+        let hung_sock = dir.join("hung.sock");
+        let good_listener = UnixListener::bind(&good_sock).unwrap();
+        let hung_listener = UnixListener::bind(&hung_sock).unwrap();
+
+        let good_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = good_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let body = "{\"healthyStreams\":1,\"poolRttMs\":18.0,\"rekeysCompleted\":1}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let hung_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let Ok((s, _)) = hung_listener.accept().await else {
+                    break;
+                };
+                // Accept and never reply (forces 500ms probe timeout).
+                held.push(s);
+            }
+        });
+
+        let exit_ids = vec!["good-1".to_string(), "hung-1".to_string()];
+        let mut target_map = HashMap::new();
+        target_map.insert("good-1".to_string(), good_sock);
+        target_map.insert("hung-1".to_string(), hung_sock);
+
+        // 1200 probes/min = 50ms tick (100ms per-path cadence) while hung socket blocks for 500ms!
+        let sched = CoprimeC192Scheduler::new(exit_ids.clone(), 1200);
+        let st = Arc::new(RwLock::new(ManagerState::new(
+            &exit_ids,
+            1200,
+            100,
+            DEFAULT_FRESHNESS_TTL_MS,
+            DEFAULT_TARGET_RTT_MS,
+            None,
+            None,
+        )));
+        let loop_task = spawn_c192_probe_loop(sched, target_map, st.clone());
+        time::sleep(Duration::from_millis(450)).await;
+        loop_task.abort();
+        good_srv.abort();
+        hung_srv.abort();
+
+        let guard = st.read().unwrap();
+        let good = &guard.indicators["good-1"];
+        // If probes were serial, hung-1's 500ms timeout would have restricted good-1 to <= 1 sample!
+        assert!(
+            good.samples_total >= 3,
+            "hung socket stalled healthy path probes (only {} samples in 450ms)",
+            good.samples_total
+        );
+        let sum = good.summary_at(guard.now_ms(), PolicyAuthStatus::Allowed);
+        assert_eq!(sum.freshness, FreshnessStatus::Fresh);
+        assert_eq!(sum.availability, AvailabilityStatus::Replied);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

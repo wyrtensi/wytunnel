@@ -523,11 +523,18 @@ grep -q 'set active_grants6 {' "${TMP_DIR}/ds_bridge.sh"
 grep -q 'ip -6 rule add pref' "${TMP_DIR}/ds_bridge.sh"
 grep -q 'tcp flags syn tcp option maxseg size set rt mtu' "${TMP_DIR}/ds_bridge.sh"
 grep -q 'packet-too-big' "${TMP_DIR}/ds_bridge.sh"
-grep -q 'th dport { 53, 853 }' "${TMP_DIR}/ds_bridge.sh"
+grep -q 'meta l4proto { tcp, udp } th dport { 53, 853 }' "${TMP_DIR}/ds_bridge.sh"
 grep -q 'iifname "tun\*"' "${TMP_DIR}/ds_bridge.sh"
 grep -q 'table inet wt_node {' "${TMP_DIR}/ds_node.sh"
 grep -q 'snat ip6 to 2001:db8:113::11' "${TMP_DIR}/ds_node.sh"
 grep -q 'ip -6 route replace fd00:250::2/128 dev wl3_nl1a' "${TMP_DIR}/ds_node.sh"
-echo "  PASS: Dual-Stack render-bridge/render-node, DNS6 (53/853), MSS clamping, and resolve --dst6 verified"
+# Validate rendered nftables transactions directly against the kernel with nft -c -f!
+awk '/^cat > "\$\{NFT_TMP\}" <<'\''NFT_EOF'\''$/{flag=1;next}/^NFT_EOF$/{flag=0}flag' "${TMP_DIR}/ds_bridge.sh" \
+  | sed 's/__WT_REM_TTL__/600/g' > "${TMP_DIR}/ds_bridge.nft"
+awk '/^cat > "\$\{NFT_TMP\}" <<'\''NFT_EOF'\''$/{flag=1;next}/^NFT_EOF$/{flag=0}flag' "${TMP_DIR}/ds_node.sh" \
+  | sed 's/__WT_REM_TTL__/600/g' > "${TMP_DIR}/ds_node.nft"
+ip netns exec "${NS_BR}" nft -c -f "${TMP_DIR}/ds_bridge.nft"
+ip netns exec "${NS_NL}" nft -c -f "${TMP_DIR}/ds_node.nft"
+echo "  PASS: Dual-Stack render-bridge/render-node, DNS6 (53/853), MSS clamping, nft -c, and resolve --dst6 verified"
 
 echo "ALL 13 PERSONAL L3 ROUTING LIFECYCLE SCENARIOS PASSED"

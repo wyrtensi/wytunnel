@@ -31,15 +31,14 @@ const fn has_l4_ports(proto: u8) -> bool {
     matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_SCTP)
 }
 
-/// Computes a deterministic non-zero (`1..=u32::MAX`) FNV-1a 5-tuple flow hash over an inner
-/// IPv4 or IPv6 packet.
+/// Computes a deterministic, direction-symmetric, non-zero (`1..=u32::MAX`) FNV-1a 5-tuple flow
+/// hash over an inner IPv4 or IPv6 packet so forward (`client -> remote`) and return
+/// (`remote -> client`) packets of the same flow produce the exact same hash.
 ///
-/// - IPv4 (`version == 4`, `len >= 20`, valid `ihl`): hashes `(4, src, dst, proto)` and appends
-///   L4 `(sport, dport)` when `proto` is TCP/UDP/SCTP, `ihl + 4 <= len`, and the packet is not
-///   fragmented (`MF == 0 && frag_offset == 0`, so all fragments of a datagram share the same
-///   3-tuple hash).
-/// - IPv6 (`version == 6`, `len >= 40`): hashes `(6, src, dst, next_hdr)` and appends L4
-///   `(sport, dport)` when `next_hdr` is TCP/UDP/SCTP and `40 + 4 <= len`.
+/// - IPv4 (`version == 4`, `len >= 20`, valid `ihl`): canonically orders `(src, sport)` vs
+///   `(dst, dport)` (using `0` ports for fragments or non-port protocols so fragments share a
+///   symmetric 3-tuple hash).
+/// - IPv6 (`version == 6`, `len >= 40`): canonically orders `(src6, sport)` vs `(dst6, dport)`.
 /// - Truncated, empty, or unrecognized packets fall back to hashing the raw bytes so callers
 ///   always receive a deterministic value in `1..=u32::MAX`.
 pub fn inner_l3_flow_hash(pkt: &[u8]) -> u32 {
@@ -59,26 +58,53 @@ pub fn inner_l3_flow_hash(pkt: &[u8]) -> u32 {
             let frag_field = u16::from_be_bytes([pkt[6], pkt[7]]);
             // Mask out DF (0x4000) and reserved bit (0x8000); non-zero means MF=1 or offset!=0.
             let is_fragment = (frag_field & 0x3fff) != 0;
+            let has_ports = !is_fragment && has_l4_ports(proto) && ihl + 4 <= pkt.len();
+            let (sport, dport) = if has_ports {
+                (&pkt[ihl..ihl + 2], &pkt[ihl + 2..ihl + 4])
+            } else {
+                (&[0u8, 0u8][..], &[0u8, 0u8][..])
+            };
+            let src_ip = &pkt[12..16];
+            let dst_ip = &pkt[16..20];
+            let (a_ip, a_port, b_ip, b_port) = if (src_ip, sport) <= (dst_ip, dport) {
+                (src_ip, sport, dst_ip, dport)
+            } else {
+                (dst_ip, dport, src_ip, sport)
+            };
 
             h = fnv1a_update_byte(h, 4);
-            h = fnv1a_update_slice(h, &pkt[12..16]); // src IPv4
-            h = fnv1a_update_slice(h, &pkt[16..20]); // dst IPv4
+            h = fnv1a_update_slice(h, a_ip);
+            h = fnv1a_update_slice(h, b_ip);
             h = fnv1a_update_byte(h, proto);
-
-            if !is_fragment && has_l4_ports(proto) && ihl + 4 <= pkt.len() {
-                h = fnv1a_update_slice(h, &pkt[ihl..ihl + 4]); // sport + dport
+            if has_ports {
+                h = fnv1a_update_slice(h, a_port);
+                h = fnv1a_update_slice(h, b_port);
             }
             nonzero_hash(h)
         }
         6 if pkt.len() >= 40 => {
             let next_hdr = pkt[6];
-            h = fnv1a_update_byte(h, 6);
-            h = fnv1a_update_slice(h, &pkt[8..24]); // src IPv6
-            h = fnv1a_update_slice(h, &pkt[24..40]); // dst IPv6
-            h = fnv1a_update_byte(h, next_hdr);
+            let has_ports = has_l4_ports(next_hdr) && 40 + 4 <= pkt.len();
+            let (sport, dport) = if has_ports {
+                (&pkt[40..42], &pkt[42..44])
+            } else {
+                (&[0u8, 0u8][..], &[0u8, 0u8][..])
+            };
+            let src_ip = &pkt[8..24];
+            let dst_ip = &pkt[24..40];
+            let (a_ip, a_port, b_ip, b_port) = if (src_ip, sport) <= (dst_ip, dport) {
+                (src_ip, sport, dst_ip, dport)
+            } else {
+                (dst_ip, dport, src_ip, sport)
+            };
 
-            if has_l4_ports(next_hdr) && 40 + 4 <= pkt.len() {
-                h = fnv1a_update_slice(h, &pkt[40..44]); // sport + dport
+            h = fnv1a_update_byte(h, 6);
+            h = fnv1a_update_slice(h, a_ip);
+            h = fnv1a_update_slice(h, b_ip);
+            h = fnv1a_update_byte(h, next_hdr);
+            if has_ports {
+                h = fnv1a_update_slice(h, a_port);
+                h = fnv1a_update_slice(h, b_port);
             }
             nonzero_hash(h)
         }
@@ -187,6 +213,35 @@ mod tests {
         assert_ne!(h1, inner_l3_flow_hash(&p_diff_sport));
         assert_ne!(h1, inner_l3_flow_hash(&p_udp));
         assert_ne!(inner_l3_flow_hash(&p_udp), 0);
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_flow_hash_is_direction_symmetric() {
+        let v4_fwd = make_ipv4_pkt(
+            [10, 240, 0, 2],
+            [198, 51, 100, 10],
+            IPPROTO_TCP,
+            0,
+            5,
+            51234,
+            443,
+        );
+        let v4_rev = make_ipv4_pkt(
+            [198, 51, 100, 10],
+            [10, 240, 0, 2],
+            IPPROTO_TCP,
+            0,
+            5,
+            443,
+            51234,
+        );
+        assert_eq!(inner_l3_flow_hash(&v4_fwd), inner_l3_flow_hash(&v4_rev));
+
+        let v6_a = [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let v6_b = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10];
+        let v6_fwd = make_ipv6_pkt(v6_a, v6_b, IPPROTO_UDP, 40000, 53);
+        let v6_rev = make_ipv6_pkt(v6_b, v6_a, IPPROTO_UDP, 53, 40000);
+        assert_eq!(inner_l3_flow_hash(&v6_fwd), inner_l3_flow_hash(&v6_rev));
     }
 
     #[test]
