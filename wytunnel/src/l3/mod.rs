@@ -62,6 +62,7 @@ pub struct L3Config {
     pub shared_budget_path: Option<PathBuf>,
     pub diag_events_path: Option<PathBuf>,
     pub ingress_budget_pps: Option<u32>,
+    pub persist_tun: bool,
 }
 
 /// Computes a risk-bounded [`wytunnel_proto::InboundGrant`] for an advertised ingress PPS budget.
@@ -91,7 +92,7 @@ pub fn compute_l3_ingress_grant(
 }
 
 /// CLI arguments for L3 TUN mode (shared by `wytunnel_client` and `wytunnel_server`).
-pub fn args() -> [Arg; 36] {
+pub fn args() -> [Arg; 37] {
     [
         Arg::new("l3_tun")
             .long("l3-tun")
@@ -302,6 +303,11 @@ pub fn args() -> [Arg; 36] {
             .default_value("0")
             .value_parser(value_parser!(u32))
             .help("Optional ingress PPS budget advertised to peers via TransportPong InboundGrant (0 = disabled; also reads WYTUNNEL_INGRESS_BUDGET_PPS)"),
+        Arg::new("l3_persist_tun")
+            .long("l3-persist-tun")
+            .required(false)
+            .action(ArgAction::SetTrue)
+            .help("Mark the dedicated L3 TUN persistent via TUNSETPERSIST (IFF_PERSIST) so routes and nftables bindings survive restarts"),
     ]
 }
 
@@ -637,6 +643,8 @@ impl L3Config {
             }
         };
 
+        let persist_tun = matches.get_flag("l3_persist_tun");
+
         Ok(Some(Self {
             tun_name: tun_name.clone(),
             local_ip,
@@ -652,6 +660,7 @@ impl L3Config {
             shared_budget_path,
             diag_events_path,
             ingress_budget_pps,
+            persist_tun,
         }))
     }
 }
@@ -1018,5 +1027,24 @@ mod tests {
 
         let grant_hi_rtt = compute_l3_ingress_grant(5000, 200, 1);
         assert!(grant_hi_rtt.rate_pps < 5000 && grant_hi_rtt.rate_pps >= 4000);
+        assert!(!c_default.persist_tun);
+
+        let m_persist = make_cmd()
+            .try_get_matches_from([
+                "test",
+                "--l3-tun",
+                "wl3t",
+                "--l3-local",
+                "10.240.0.1",
+                "--l3-peer",
+                "10.240.0.2",
+                "--l3-allow-all",
+                "--l3-persist-tun",
+            ])
+            .unwrap();
+        let c_persist = L3Config::from_matches(&m_persist, &esp, false)
+            .unwrap()
+            .unwrap();
+        assert!(c_persist.persist_tun);
     }
 }

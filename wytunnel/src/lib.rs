@@ -8,6 +8,7 @@ pub mod keepalive;
 pub mod l3;
 pub mod metrics;
 pub mod mux;
+pub mod netlink_raw;
 pub mod offload;
 pub mod pool;
 pub mod session;

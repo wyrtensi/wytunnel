@@ -17,7 +17,6 @@ use crate::metrics::Metrics;
 use crate::transport::packet_io::{OutboundPacket, PacketIo};
 use crate::utils::assign_address_checked;
 use log::{debug, info, warn};
-use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::future::Future;
 use std::io;
@@ -29,6 +28,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::time::Instant;
 
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const L3_TUN_BUF_LEN: usize = 2048;
@@ -44,13 +44,6 @@ struct IfreqFlags {
     _pad: [u8; 22],
 }
 
-#[repr(C)]
-struct IfreqMtu {
-    ifr_name: [u8; libc::IFNAMSIZ],
-    ifr_mtu: libc::c_int,
-    _pad: [u8; 20],
-}
-
 /// Role of the L3 endpoint (controls which IP field is checked against `allow_cidrs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum L3Role {
@@ -62,7 +55,11 @@ pub enum L3Role {
     Server,
 }
 
-fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, String)> {
+fn open_l3_tun_fd(
+    requested_name: &str,
+    mtu: usize,
+    persist: bool,
+) -> io::Result<(OwnedFd, String)> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -88,6 +85,12 @@ fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, Stri
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
+    if persist {
+        let rc_p = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, 1 as libc::c_ulong) };
+        if rc_p < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
 
     let actual_name = {
         let end = ifr
@@ -103,51 +106,7 @@ fn open_l3_tun_fd(requested_name: &str, mtu: usize) -> io::Result<(OwnedFd, Stri
 }
 
 fn configure_tun_mtu_and_up(ifname: &str, mtu: usize) -> io::Result<()> {
-    let ctrl_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    if ctrl_fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let c_name = CString::new(ifname)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TUN interface name"))?;
-    let mut name_buf = [0u8; libc::IFNAMSIZ];
-    let c_bytes = c_name.as_bytes();
-    let copy_len = c_bytes.len().min(libc::IFNAMSIZ - 1);
-    name_buf[..copy_len].copy_from_slice(&c_bytes[..copy_len]);
-
-    let mut ifr_mtu = IfreqMtu {
-        ifr_name: name_buf,
-        ifr_mtu: mtu as libc::c_int,
-        _pad: [0; 20],
-    };
-    let rc_mtu = unsafe { libc::ioctl(ctrl_fd, libc::SIOCSIFMTU as _, &mut ifr_mtu) };
-    if rc_mtu < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(ctrl_fd) };
-        return Err(err);
-    }
-
-    let mut ifr_flags = IfreqFlags {
-        ifr_name: name_buf,
-        ifr_flags: 0,
-        _pad: [0; 22],
-    };
-    let rc_get = unsafe { libc::ioctl(ctrl_fd, libc::SIOCGIFFLAGS as _, &mut ifr_flags) };
-    if rc_get < 0 {
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(ctrl_fd) };
-        return Err(err);
-    }
-    ifr_flags.ifr_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
-    let rc_set = unsafe { libc::ioctl(ctrl_fd, libc::SIOCSIFFLAGS as _, &mut ifr_flags) };
-    let err = if rc_set < 0 {
-        Some(io::Error::last_os_error())
-    } else {
-        None
-    };
-    unsafe { libc::close(ctrl_fd) };
-    if let Some(e) = err {
-        return Err(e);
-    }
+    let _ = crate::netlink_raw::configure_link_up_mtu_txqlen(ifname, mtu as u32, None)?;
     Ok(())
 }
 
@@ -338,7 +297,40 @@ impl L3TunIo<TunFdSource> {
         rust_pacer_cfg: Option<RustPacerConfig>,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
-        let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu)?;
+        Self::open_dual_stack_with_persist(
+            tun_name,
+            local_ip,
+            peer_ip,
+            local_ip6,
+            peer_ip6,
+            mtu,
+            false,
+            role,
+            cidr_policy,
+            cidr_policy6,
+            live_policy,
+            rust_pacer_cfg,
+            metrics,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_dual_stack_with_persist(
+        tun_name: &str,
+        local_ip: Ipv4Addr,
+        peer_ip: Ipv4Addr,
+        local_ip6: Option<Ipv6Addr>,
+        peer_ip6: Option<Ipv6Addr>,
+        mtu: usize,
+        persist_tun: bool,
+        role: L3Role,
+        cidr_policy: L3CidrPolicy,
+        cidr_policy6: L3CidrPolicy6,
+        live_policy: Option<&LivePolicyConfig>,
+        rust_pacer_cfg: Option<RustPacerConfig>,
+        metrics: Arc<Metrics>,
+    ) -> io::Result<Self> {
+        let (fd, actual_name) = open_l3_tun_fd(tun_name, mtu, persist_tun)?;
         assign_address_checked(&actual_name, IpAddr::V4(local_ip), IpAddr::V4(peer_ip))?;
         if let (Some(l6), Some(p6)) = (local_ip6, peer_ip6) {
             assign_address_checked(&actual_name, IpAddr::V6(l6), IpAddr::V6(p6))?;
@@ -438,13 +430,14 @@ impl L3TunIo<TunFdSource> {
         diag_events: Option<Arc<DiagEventLogger>>,
         metrics: Arc<Metrics>,
     ) -> io::Result<Self> {
-        let mut tun = Self::open_dual_stack(
+        let mut tun = Self::open_dual_stack_with_persist(
             &cfg.tun_name,
             cfg.local_ip,
             cfg.peer_ip,
             cfg.local_ip6,
             cfg.peer_ip6,
             cfg.mtu,
+            cfg.persist_tun,
             role,
             cfg.cidr_policy.clone(),
             cfg.cidr_policy6.clone(),

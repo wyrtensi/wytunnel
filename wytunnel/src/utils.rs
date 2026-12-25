@@ -5,18 +5,6 @@ use base64::{
     },
 };
 use log::{debug, info};
-use neli::{
-    consts::{
-        nl::NlmF,
-        rtnl::{Ifa, IfaF, RtAddrFamily, RtScope, Rtm},
-        socket::NlFamily,
-    },
-    nl::{NlPayload, NlmsghdrBuilder},
-    rtnl::{IfaddrmsgBuilder, RtattrBuilder},
-    socket::synchronous::NlSocketHandle,
-    types::RtBuffer,
-    utils::Groups,
-};
 use nix::sys::socket::{
     CmsgIterator, ControlMessage, ControlMessageOwned, MsgFlags, SockaddrLike, SockaddrStorage,
     cmsg_space, sendmsg,
@@ -464,117 +452,10 @@ pub fn verify_ipv4_ptp_address(
 }
 
 /// Assigns point-to-point addresses `local` and `peer` to TUN interface `device_name`,
-/// verifies the kernel Netlink ACK, and confirms the assigned IPv4 state on the interface.
+/// verifies the kernel Netlink ACK (`RTM_NEWADDR`, with `IFA_F_NODAD` on IPv6 `/128`),
+/// and confirms the assigned state via `RTM_GETADDR` read-back.
 pub fn assign_address_checked(device_name: &str, local: IpAddr, peer: IpAddr) -> io::Result<()> {
-    let index = nix::net::if_::if_nametoindex(device_name).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("if_nametoindex('{device_name}') failed: {e}"),
-        )
-    })?;
-    let (family, prefix_len, local_bytes, peer_bytes) = match (local, peer) {
-        (IpAddr::V4(l), IpAddr::V4(p)) => (
-            RtAddrFamily::Inet,
-            32,
-            l.octets().to_vec(),
-            p.octets().to_vec(),
-        ),
-        (IpAddr::V6(l), IpAddr::V6(p)) => (
-            RtAddrFamily::Inet6,
-            128,
-            l.octets().to_vec(),
-            p.octets().to_vec(),
-        ),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{local} and {peer} are of different address families"),
-            ));
-        }
-    };
-
-    let rtnl = NlSocketHandle::connect(NlFamily::Route, None, Groups::empty())
-        .map_err(|e| io::Error::other(format!("netlink connect failed: {e}")))?;
-    let mut rtattrs = RtBuffer::new();
-    rtattrs.push(
-        RtattrBuilder::default()
-            .rta_type(Ifa::Local)
-            .rta_payload(local_bytes)
-            .build()
-            .map_err(|e| io::Error::other(format!("rtattr Local build failed: {e}")))?,
-    );
-    rtattrs.push(
-        RtattrBuilder::default()
-            .rta_type(Ifa::Address)
-            .rta_payload(peer_bytes)
-            .build()
-            .map_err(|e| io::Error::other(format!("rtattr Address build failed: {e}")))?,
-    );
-
-    let ifaddrmsg = IfaddrmsgBuilder::default()
-        .ifa_family(family)
-        .ifa_prefixlen(prefix_len)
-        .ifa_flags(IfaF::empty())
-        .ifa_scope(RtScope::Universe)
-        .ifa_index(index)
-        .rtattrs(rtattrs)
-        .build()
-        .map_err(|e| io::Error::other(format!("ifaddrmsg build failed: {e}")))?;
-    let nl_header = NlmsghdrBuilder::default()
-        .nl_type(Rtm::Newaddr)
-        .nl_flags(NlmF::REQUEST | NlmF::ACK)
-        .nl_payload(NlPayload::Payload(ifaddrmsg))
-        .build()
-        .map_err(|e| io::Error::other(format!("nlmsghdr build failed: {e}")))?;
-    rtnl.send(&nl_header)
-        .map_err(|e| io::Error::other(format!("netlink RTM_NEWADDR send failed: {e}")))?;
-
-    // Read kernel NLMSG_ERROR ACK (16B nlmsghdr + 4B signed errno).
-    let tv = libc::timeval {
-        tv_sec: 2,
-        tv_usec: 0,
-    };
-    unsafe {
-        libc::setsockopt(
-            rtnl.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_RCVTIMEO,
-            (&tv as *const libc::timeval).cast(),
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
-        );
-    }
-    let mut ack_buf = [0u8; 256];
-    let n = unsafe {
-        libc::recv(
-            rtnl.as_raw_fd(),
-            ack_buf.as_mut_ptr().cast(),
-            ack_buf.len(),
-            0,
-        )
-    };
-    if n < 20 {
-        return Err(io::Error::other(format!(
-            "incomplete netlink ACK for RTM_NEWADDR on '{device_name}' (read {n} bytes, err={})",
-            io::Error::last_os_error()
-        )));
-    }
-    let nlmsg_type = u16::from_ne_bytes([ack_buf[4], ack_buf[5]]);
-    let nl_errno = i32::from_ne_bytes([ack_buf[16], ack_buf[17], ack_buf[18], ack_buf[19]]);
-    if nlmsg_type != libc::NLMSG_ERROR as u16 {
-        return Err(io::Error::other(format!(
-            "unexpected netlink response type {nlmsg_type} for RTM_NEWADDR on '{device_name}'"
-        )));
-    }
-    if nl_errno != 0 && nl_errno != -libc::EEXIST {
-        return Err(io::Error::from_raw_os_error(-nl_errno));
-    }
-
-    if let (IpAddr::V4(l4), IpAddr::V4(p4)) = (local, peer) {
-        verify_ipv4_ptp_address(device_name, l4, p4)?;
-    } else if let (IpAddr::V6(l6), IpAddr::V6(_p6)) = (local, peer) {
-        verify_ipv6_address_present(device_name, l6)?;
-    }
-    Ok(())
+    crate::netlink_raw::assign_ptp_address_verified(device_name, local, peer)
 }
 
 /// Verifies via `/proc/net/if_inet6` that `expected_local` IPv6 address is assigned to `device_name`.
