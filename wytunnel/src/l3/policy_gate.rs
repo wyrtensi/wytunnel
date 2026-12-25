@@ -973,6 +973,10 @@ const SPARSE_GAP: Duration = Duration::from_millis(10);
 const SPARSE_INIT_PKTS: u8 = 3;
 /// Initial/reset sparse credit in bytes (admits 600B DNS and 1200B QUIC Initial).
 const SPARSE_INIT_BYTES: usize = 4096;
+/// CoDel target sojourn time for per-user Tier 1 bulk queues.
+const CODEL_TARGET_SOJOURN: Duration = Duration::from_millis(15);
+/// CoDel observation interval before shedding oldest bulk packets.
+const CODEL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug)]
 struct FlowSparseState {
@@ -994,6 +998,11 @@ struct UserQueue<T> {
     queued_bytes: usize,
     deficit: usize,
     in_round: bool,
+    /// Per-user Bulk CoDel sojourn tracking (never applied to `sparse` fast lane).
+    bulk_first_above_time: Option<Instant>,
+    bulk_dropping: bool,
+    bulk_drop_next: Option<Instant>,
+    bulk_drop_count: u32,
 }
 
 impl<T> Default for UserQueue<T> {
@@ -1004,6 +1013,10 @@ impl<T> Default for UserQueue<T> {
             queued_bytes: 0,
             deficit: 0,
             in_round: false,
+            bulk_first_above_time: None,
+            bulk_dropping: false,
+            bulk_drop_next: None,
+            bulk_drop_count: 0,
         }
     }
 }
@@ -1015,6 +1028,13 @@ impl<T> UserQueue<T> {
 
     fn is_empty(&self) -> bool {
         self.sparse.is_empty() && self.bulk.is_empty()
+    }
+
+    fn reset_bulk_codel(&mut self) {
+        self.bulk_first_above_time = None;
+        self.bulk_dropping = false;
+        self.bulk_drop_next = None;
+        self.bulk_drop_count = 0;
     }
 }
 
@@ -1211,14 +1231,13 @@ impl<T> LivePolicyTxGate<T> {
 
     /// Evicts one packet from `victim_key`, always dropping the oldest bulk packet when
     /// available and only falling back to sparse if the victim has no bulk packets queued.
-    fn evict_one_from_user(&mut self, victim_key: &str) {
-        let Some(uq) = self.user_queues.get_mut(victim_key) else {
-            return;
-        };
+    fn evict_one_from_user(&mut self, victim_key: &str) -> Option<QueuedItem<T>> {
+        let uq = self.user_queues.get_mut(victim_key)?;
         let evicted = if let Some(item) = uq.bulk.pop_front() {
             if uq.bulk.is_empty() {
                 uq.deficit = 0;
                 uq.in_round = false;
+                uq.reset_bulk_codel();
                 self.bulk_order.retain(|u| u != victim_key);
             }
             Some(item)
@@ -1230,13 +1249,97 @@ impl<T> LivePolicyTxGate<T> {
         } else {
             None
         };
-        if let Some(item) = evicted {
+        if let Some(ref item) = evicted {
             self.total_packets -= 1;
             self.total_bytes -= item.bytes;
             uq.queued_bytes -= item.bytes;
         }
         if uq.is_empty() {
             self.user_queues.remove(victim_key);
+        }
+        evicted
+    }
+
+    /// Applies Userspace Bulk CoDel Sojourn Guard to `user_key`'s Tier 1 bulk queue only.
+    ///
+    /// When the user's bulk head sojourn continuously exceeds [`CODEL_TARGET_SOJOURN`] (15 ms)
+    /// for [`CODEL_INTERVAL`] (50 ms), oldest bulk packets are shed via `dp_queue_drop_aqm`
+    /// while leaving Tier 2 sparse/interactive packets completely untouched.
+    fn apply_bulk_codel_for_user(
+        &mut self,
+        user_key: &str,
+        now_sec: u64,
+        now_inst: Instant,
+        active_ver: u64,
+        dropped_out: &mut Vec<(T, PolicyDecisionOutcome)>,
+    ) {
+        let Some(uq) = self.user_queues.get_mut(user_key) else {
+            return;
+        };
+        let max_wait = Duration::from_millis(self.limits.max_wait_ms);
+        loop {
+            let Some(front) = uq.bulk.front() else {
+                uq.deficit = 0;
+                uq.in_round = false;
+                uq.reset_bulk_codel();
+                break;
+            };
+            let sojourn = now_inst.saturating_duration_since(front.enqueued_at);
+            if sojourn >= max_wait {
+                // Leave hard max-wait expiration to the existing age-drop path so age accounting
+                // stays distinct from CoDel AQM shedding.
+                break;
+            }
+            if sojourn <= CODEL_TARGET_SOJOURN {
+                uq.reset_bulk_codel();
+                break;
+            }
+            let first_above = match uq.bulk_first_above_time {
+                Some(t) => t,
+                None => {
+                    uq.bulk_first_above_time = Some(now_inst);
+                    break;
+                }
+            };
+            if now_inst.saturating_duration_since(first_above) < CODEL_INTERVAL {
+                break;
+            }
+            if uq.bulk_dropping
+                && let Some(next_drop) = uq.bulk_drop_next
+                && now_inst < next_drop
+            {
+                break;
+            }
+            let item = uq.bulk.pop_front().expect("front checked Some");
+            self.total_packets -= 1;
+            self.total_bytes -= item.bytes;
+            uq.queued_bytes -= item.bytes;
+            self.metrics.inc_dp_queue_drop_aqm();
+            dropped_out.push((
+                item.payload,
+                PolicyDecisionOutcome {
+                    allowed: false,
+                    policy_version: active_ver,
+                    reason: "aqm_codel_sojourn",
+                    decision_epoch_sec: now_sec,
+                    expires_at: item.grant.expires_at,
+                },
+            ));
+            uq.bulk_dropping = true;
+            uq.bulk_drop_count = uq.bulk_drop_count.saturating_add(1);
+            let next_gap = Duration::from_secs_f64(
+                CODEL_INTERVAL.as_secs_f64() / f64::from(uq.bulk_drop_count).sqrt(),
+            );
+            uq.bulk_drop_next = Some(now_inst + next_gap);
+        }
+        if uq.bulk.is_empty() {
+            uq.deficit = 0;
+            uq.in_round = false;
+            uq.reset_bulk_codel();
+            self.bulk_order.retain(|u| u != user_key);
+        }
+        if uq.is_empty() {
+            self.user_queues.remove(user_key);
         }
     }
 
@@ -1350,6 +1453,28 @@ impl<T> LivePolicyTxGate<T> {
         now_sec: u64,
         now_inst: Instant,
     ) -> Result<PolicyDecisionOutcome, PolicyDecisionOutcome> {
+        let mut discarded = Vec::new();
+        self.enqueue_with_evictions(
+            ctx,
+            payload_bytes,
+            payload,
+            now_sec,
+            now_inst,
+            &mut discarded,
+        )
+    }
+
+    /// Same as [`enqueue`], also collecting any packets evicted by Longest-Queue Drop or
+    /// Userspace Bulk CoDel AQM into `evicted_out` for optional audit decision logging.
+    pub fn enqueue_with_evictions(
+        &mut self,
+        ctx: PacketRouteContext,
+        payload_bytes: usize,
+        payload: T,
+        now_sec: u64,
+        now_inst: Instant,
+        evicted_out: &mut Vec<(T, PolicyDecisionOutcome)>,
+    ) -> Result<PolicyDecisionOutcome, PolicyDecisionOutcome> {
         if self.holder.reload_if_changed(now_sec).unwrap_or(false) {
             self.metrics
                 .set_l3_policy_version(self.holder.active_version());
@@ -1420,6 +1545,11 @@ impl<T> LivePolicyTxGate<T> {
         let is_sparse =
             self.classify_sparse(&user_key, flow_hash_5tuple(&ctx), payload_bytes, now_inst);
 
+        // Shed stale bulk head packets via Userspace Bulk CoDel before admitting more bulk load.
+        if !is_sparse {
+            self.apply_bulk_codel_for_user(&user_key, now_sec, now_inst, snap_ver, evicted_out);
+        }
+
         // Enforce global memory cap via Longest-Queue Drop (evicting oldest bulk packet from the
         // user with the largest queued byte backlog so bulk users can never drop sparse neighbors).
         while self.total_packets + 1 > self.limits.max_packets
@@ -1435,7 +1565,18 @@ impl<T> LivePolicyTxGate<T> {
                     expires_at: snap_exp,
                 });
             };
-            self.evict_one_from_user(&victim_key);
+            if let Some(evicted) = self.evict_one_from_user(&victim_key) {
+                evicted_out.push((
+                    evicted.payload,
+                    PolicyDecisionOutcome {
+                        allowed: false,
+                        policy_version: snap_ver,
+                        reason: "queue_capacity_lqd",
+                        decision_epoch_sec: now_sec,
+                        expires_at: evicted.grant.expires_at,
+                    },
+                ));
+            }
             self.metrics.inc_dp_queue_drop_capacity();
         }
 
@@ -1599,8 +1740,9 @@ impl<T> LivePolicyTxGate<T> {
 
         // Tier 1: Per-user Deficit Round-Robin (DRR, quantum = 1500 bytes) over bulk queues.
         while let Some(user_key) = self.bulk_order.front().cloned() {
+            self.apply_bulk_codel_for_user(&user_key, now_sec, now_inst, active_ver, dropped_out);
             let Some(uq) = self.user_queues.get_mut(&user_key) else {
-                self.bulk_order.pop_front();
+                self.bulk_order.retain(|u| u != &user_key);
                 continue;
             };
             if uq.bulk.is_empty() {
@@ -4491,6 +4633,110 @@ mod tests {
                 .all(|(_, o)| o.reason == "policy_superseded_by_hwm")
         );
         assert_eq!(gate.len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bulk_codel_sojourn_guard_sheds_stale_bulk_and_preserves_sparse_with_audit_drops() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_l48_codel_{}_{}",
+            std::process::id(),
+            now_epoch_sec()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let now = now_epoch_sec();
+        let exp = now + 3600;
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        write_two_tier_policy(&pol_path, 1, false, false, ip1, now, exp);
+
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        let mut gate = LivePolicyTxGate::<String>::open(
+            &LivePolicyConfig {
+                policy_path: pol_path,
+                state_dir: None,
+                init_state: true,
+                exit_id: "nl-1a".to_string(),
+                expected_action: ExpectedRouteAction::ForwardL3,
+                expected_public_ip: Some(ip1),
+                expected_public_ip6: None,
+                queue_limits: PolicyQueueLimits {
+                    max_packets: 256,
+                    max_bytes: 512 * 1024,
+                    max_wait_ms: 250,
+                },
+                audit: None,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let carol = Ipv4Addr::new(10, 240, 0, 4);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+        let t0 = Instant::now();
+
+        // Exhaust Alice's 3 sparse credits, then queue 40 bulk packets at t0.
+        for i in 0..43 {
+            gate.enqueue(
+                ctx_udp_flow(alice, dst, 40001, 443),
+                1200,
+                format!("a-{i}"),
+                now,
+                t0,
+            )
+            .unwrap();
+        }
+        // Drain Alice's 3 initial sparse packets so only 40 bulk packets remain.
+        for _ in 0..3 {
+            assert!(gate.dequeue_next(now, t0).is_some());
+        }
+
+        // At t0 + 20 ms: sojourn (20 ms) > 15 ms -> marks first_above_time, no AQM drop yet.
+        let t_above = t0 + Duration::from_millis(20);
+        let mut drops = Vec::new();
+        let _ = gate.dequeue_next_with_grant_and_drops(now, t_above, &mut drops);
+        assert!(drops.is_empty(), "must not drop before 50 ms interval");
+
+        // At t0 + 75 ms (55 ms continuously above 15 ms target): CoDel drops oldest bulk packets!
+        let t_codel = t0 + Duration::from_millis(75);
+        // Carol injects a sparse packet right at t_codel: MUST bypass Alice's bulk queue untouched!
+        gate.enqueue(
+            ctx_udp_flow(carol, dst, 50053, 53),
+            600,
+            "carol-dns".to_string(),
+            now,
+            t_codel,
+        )
+        .unwrap();
+        let first_out = gate.dequeue_next(now, t_codel).unwrap();
+        assert_eq!(
+            first_out, "carol-dns",
+            "sparse packet must jump ahead of bulk"
+        );
+
+        let mut aqm_drops = Vec::new();
+        let _ = gate.dequeue_next_with_grant_and_drops(now, t_codel, &mut aqm_drops);
+        assert!(
+            !aqm_drops.is_empty(),
+            "continuous >15 ms sojourn for >=50 ms must trigger Bulk CoDel drops"
+        );
+        assert!(
+            aqm_drops
+                .iter()
+                .all(|(_, o)| o.reason == "aqm_codel_sojourn"),
+            "all CoDel drops must carry aqm_codel_sojourn reason"
+        );
+        assert!(
+            metrics.to_json().contains("\"dpQueueDropAqm\":"),
+            "metrics JSON must expose dpQueueDropAqm"
+        );
+        assert!(
+            !metrics.to_json().contains("\"dpQueueDropAqm\":0"),
+            "dpQueueDropAqm must be > 0 after bulk sojourn drop"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

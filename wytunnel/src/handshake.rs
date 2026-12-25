@@ -262,7 +262,7 @@ pub fn args() -> [Arg; 6] {
             .value_name("MODE")
             .value_parser(["none", "tls13", "http-ws", "custom"])
             .default_value("none")
-            .help("Post-FakeTCP first-packet mimicry mode (none | tls13 | http-ws | custom)"),
+            .help("Post-FakeTCP first-packet framing mode (none | tls13 | http-ws | custom)"),
         Arg::new("handshake_sni")
             .long("handshake-sni")
             .required(false)

@@ -32,6 +32,10 @@ const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
 const L3_TUN_BUF_LEN: usize = 2048;
+/// Maximum ready packets greedily drained from `/dev/net/tun` into `LivePolicyTxGate`
+/// per burst so 2-tier DRR + 5-tuple sparse-flow credit and CoDel AQM see real backlog
+/// instead of letting excess packets stall inside the kernel TUN FIFO.
+const TUN_DRAIN_BURST: usize = 64;
 
 #[repr(C)]
 struct IfreqFlags {
@@ -151,6 +155,9 @@ fn configure_tun_mtu_and_up(ifname: &str, mtu: usize) -> io::Result<()> {
 /// exercise the real [`L3TunIo::recv_outbound`] implementation with controlled synthetic sources.
 pub trait L3RawSource: Send {
     fn read_packet(&mut self, buf: &mut [u8]) -> impl Future<Output = io::Result<usize>> + Send;
+    /// Non-blocking read attempt returning `Ok(Some(n))` (`n == 0` on EOF) if a packet is
+    /// immediately available, or `Ok(None)` when the source would block.
+    fn try_read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>>;
     fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize>;
 }
 
@@ -176,6 +183,21 @@ impl L3RawSource for TunFdSource {
                 Ok(res) => return res,
                 Err(_would_block) => continue,
             }
+        }
+    }
+
+    fn try_read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+        let fd = self.inner.as_raw_fd();
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len() as libc::size_t) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        } else {
+            Ok(Some(n as usize))
         }
     }
 
@@ -214,10 +236,12 @@ pub struct L3TunIo<S: L3RawSource = TunFdSource> {
     audit_writes: Option<PolicyAuditStream>,
     diag_events: Option<Arc<DiagEventLogger>>,
     rust_pacer: Option<DualTokenPacer>,
+    pacer_is_lazy: bool,
     shared_budget: Option<Arc<ShmBudgetPool>>,
     last_applied_peer_grant: Option<[u8; 4]>,
     ingress_budget_pps: Option<u32>,
     last_grant_rtt_ms: Option<u32>,
+    source_eof: bool,
     /// Holds a dequeued packet across `tokio::select!` cancellations while pacing waits,
     /// along with its verified policy grant + real packet context + enqueue timestamp so
     /// pre-release re-authorization runs immediately before final debit and dispatch.
@@ -395,10 +419,12 @@ impl L3TunIo<TunFdSource> {
             audit_writes,
             diag_events: None,
             rust_pacer,
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         })
@@ -502,10 +528,17 @@ impl<S: L3RawSource> L3TunIo<S> {
                 let ceiling_pps = u64::from(grant.rate_pps);
                 if ceiling_pps > 0 {
                     let burst_pkts = u64::from(grant.window_pkts).max(1);
-                    let pacer = self.rust_pacer.get_or_insert_with(|| {
-                        DualTokenPacer::new_with_burst_bytes(0, 0, burst_pkts, 0)
-                    });
-                    pacer.set_dynamic_ceiling_pps(ceiling_pps);
+                    if self.rust_pacer.is_none() {
+                        self.rust_pacer =
+                            Some(DualTokenPacer::new_with_burst_bytes(0, 0, burst_pkts, 0));
+                        self.pacer_is_lazy = true;
+                    }
+                    if let Some(ref mut pacer) = self.rust_pacer {
+                        if self.pacer_is_lazy {
+                            pacer.set_burst_pkts(burst_pkts);
+                        }
+                        pacer.set_dynamic_ceiling_pps(ceiling_pps);
+                    }
                 } else if let Some(ref mut pacer) = self.rust_pacer {
                     pacer.set_dynamic_ceiling_pps(0);
                 }
@@ -579,6 +612,88 @@ impl<S: L3RawSource> L3TunIo<S> {
         }
     }
 
+    /// Validates a single raw packet in `self.buf[..n]` and enqueues it directly into
+    /// `self.tx_gate`, auditing any policy denial, LQD eviction, or CoDel AQM drop.
+    fn ingest_buf_into_tx_gate(&mut self, n: usize, check_src: bool) {
+        match validate_ip_packet(
+            &self.buf[..n],
+            self.mtu,
+            &self.cidr_policy,
+            &self.cidr_policy6,
+            check_src,
+        ) {
+            Ok(info) => {
+                self.metrics.record_l3_tx_ipv4_proto(info.proto);
+                let raw_pkt = &self.buf[..info.total_len];
+                let pkt = OutboundPacket {
+                    session_id: l3_flow_session_id(raw_pkt),
+                    payload: raw_pkt.to_vec(),
+                };
+                self.record_diag_stage(&pkt.payload, "tun_read");
+                let now_sec = (self.epoch_clock)();
+                let now_inst = Instant::now();
+                let ctx = PacketRouteContext::from_validated_ip(&info);
+                let raw_for_audit = if self.audit_decisions.is_some() {
+                    Some(pkt.payload.clone())
+                } else {
+                    None
+                };
+                let mut evicted = Vec::new();
+                let enq_res = self
+                    .tx_gate
+                    .as_mut()
+                    .expect("ingest_buf_into_tx_gate requires tx_gate")
+                    .enqueue_with_evictions(
+                        ctx,
+                        info.total_len,
+                        pkt,
+                        now_sec,
+                        now_inst,
+                        &mut evicted,
+                    );
+                for (dpkt, outcome) in evicted {
+                    self.audit_client_decision(&dpkt.payload, "deny", outcome);
+                }
+                if let Err(outcome) = enq_res {
+                    self.metrics.inc_l3_policy_drops();
+                    if let Some(raw) = raw_for_audit {
+                        self.audit_client_decision(&raw, "deny", outcome);
+                    }
+                }
+            }
+            Err(reason) => {
+                self.record_drop(reason);
+                debug!(
+                    "L3 TUN '{}' dropped outbound packet ({n}B): {:?}",
+                    self.name, reason
+                );
+            }
+        }
+    }
+
+    /// Greedily drains up to `max_pkts` immediately-readable packets from `/dev/net/tun`
+    /// straight into `LivePolicyTxGate` without blocking.
+    fn drain_tun_into_tx_gate(&mut self, max_pkts: usize, check_src: bool) -> io::Result<usize> {
+        if self.tx_gate.is_none() || self.source_eof {
+            return Ok(0);
+        }
+        let mut drained = 0usize;
+        while drained < max_pkts {
+            match self.source.try_read_packet(&mut self.buf)? {
+                Some(0) => {
+                    self.source_eof = true;
+                    break;
+                }
+                Some(n) => {
+                    self.ingest_buf_into_tx_gate(n, check_src);
+                    drained += 1;
+                }
+                None => break,
+            }
+        }
+        Ok(drained)
+    }
+
     /// Performs a single non-blocking write to a file descriptor so inbound L3 delivery
     /// never stalls the shared coordinator event loop when the local TUN queue is congested.
     fn try_write_raw_packet(&self, pkt: &[u8]) -> io::Result<usize> {
@@ -600,6 +715,9 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
         let check_src = matches!(self.role, L3Role::Client);
         loop {
             self.sync_peer_inbound_grant();
+            if self.tx_gate.is_some() && !self.source_eof {
+                let _ = self.drain_tun_into_tx_gate(TUN_DRAIN_BURST, check_src)?;
+            }
             if self.pending_paced.is_some() {
                 let pkt_len = self
                     .pending_paced
@@ -661,7 +779,31 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                         if let Some(ref mut pending) = self.pending_paced {
                             pending.delayed = true;
                         }
-                        tokio::time::sleep(w).await;
+                        if self.tx_gate.is_some() && !self.source_eof {
+                            // Keep draining incoming TUN packets into `LivePolicyTxGate` while
+                            // waiting for the pacer timer so sparse flows and CoDel/LQD engage
+                            // immediately instead of stalling inside the kernel TUN FIFO.
+                            let sleep = tokio::time::sleep(w);
+                            tokio::pin!(sleep);
+                            tokio::select! {
+                                biased;
+                                _ = &mut sleep => {}
+                                read_res = self.source.read_packet(&mut self.buf) => {
+                                    match read_res? {
+                                        0 => self.source_eof = true,
+                                        n => {
+                                            self.ingest_buf_into_tx_gate(n, check_src);
+                                            let _ = self.drain_tun_into_tx_gate(
+                                                TUN_DRAIN_BURST - 1,
+                                                check_src,
+                                            )?;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            tokio::time::sleep(w).await;
+                        }
                     } else {
                         break;
                     }
@@ -705,7 +847,30 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                             pending.delayed = true;
                         }
                         match pool.peek_wait(pkt_len as u64, now_ns) {
-                            Ok(Some(wait)) => tokio::time::sleep(wait).await,
+                            Ok(Some(wait)) => {
+                                if self.tx_gate.is_some() && !self.source_eof {
+                                    let sleep = tokio::time::sleep(wait);
+                                    tokio::pin!(sleep);
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut sleep => {}
+                                        read_res = self.source.read_packet(&mut self.buf) => {
+                                            match read_res? {
+                                                0 => self.source_eof = true,
+                                                n => {
+                                                    self.ingest_buf_into_tx_gate(n, check_src);
+                                                    let _ = self.drain_tun_into_tx_gate(
+                                                        TUN_DRAIN_BURST - 1,
+                                                        check_src,
+                                                    )?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    tokio::time::sleep(wait).await;
+                                }
+                            }
                             Ok(None) => tokio::task::yield_now().await,
                             Err(PacerError::UnreachableByteBurst { .. }) => {
                                 self.metrics.inc_l3_oversized_drops();
@@ -761,11 +926,20 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                     return Ok(Some(pkt));
                 }
             }
+            if self.source_eof {
+                return Ok(None);
+            }
             let n = self.read_raw_packet().await?;
             if n == 0 {
+                self.source_eof = true;
                 return Ok(None);
             }
             self.sync_peer_inbound_grant();
+            if self.tx_gate.is_some() {
+                self.ingest_buf_into_tx_gate(n, check_src);
+                let _ = self.drain_tun_into_tx_gate(TUN_DRAIN_BURST - 1, check_src)?;
+                continue;
+            }
             match validate_ip_packet(
                 &self.buf[..n],
                 self.mtu,
@@ -781,56 +955,16 @@ impl<S: L3RawSource> PacketIo for L3TunIo<S> {
                         payload: raw_pkt.to_vec(),
                     };
                     self.record_diag_stage(&pkt.payload, "tun_read");
-                    let now_sec = (self.epoch_clock)();
-                    let (ready_pkt, ready_grant, ready_outcome) =
-                        if let Some(ref mut gate) = self.tx_gate {
-                            let now_inst = Instant::now();
-                            let ctx = PacketRouteContext::from_validated_ip(&info);
-                            let raw_for_audit = if self.audit_decisions.is_some() {
-                                Some(pkt.payload.clone())
-                            } else {
-                                None
-                            };
-                            if let Err(outcome) =
-                                gate.enqueue(ctx, info.total_len, pkt, now_sec, now_inst)
-                            {
-                                self.metrics.inc_l3_policy_drops();
-                                if let Some(raw) = raw_for_audit {
-                                    self.audit_client_decision(&raw, "deny", outcome);
-                                }
-                                continue;
-                            }
-                            let mut dropped_items = Vec::new();
-                            let next_ready = gate.dequeue_next_with_grant_and_drops(
-                                now_sec,
-                                now_inst,
-                                &mut dropped_items,
-                            );
-                            for (dpkt, outcome) in dropped_items {
-                                self.audit_client_decision(&dpkt.payload, "deny", outcome);
-                            }
-                            match next_ready {
-                                Some((ready, grant, rctx, enqueued_at, outcome)) => {
-                                    (ready, Some((grant, rctx, enqueued_at)), Some(outcome))
-                                }
-                                None => continue,
-                            }
-                        } else {
-                            (pkt, None, None)
-                        };
                     if self.has_active_pacing() {
-                        self.record_diag_stage(&ready_pkt.payload, "pacer_in");
+                        self.record_diag_stage(&pkt.payload, "pacer_in");
                         self.pending_paced = Some(PendingPacedPacket {
-                            pkt: ready_pkt,
-                            grant: ready_grant,
+                            pkt,
+                            grant: None,
                             delayed: false,
                         });
                         continue;
                     }
-                    if let Some(outcome) = ready_outcome {
-                        self.audit_client_decision(&ready_pkt.payload, "client_allow", outcome);
-                    }
-                    return Ok(Some(ready_pkt));
+                    return Ok(Some(pkt));
                 }
                 Err(reason) => {
                     self.record_drop(reason);
@@ -1127,6 +1261,18 @@ mod tests {
             }
         }
 
+        fn try_read_packet(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
+            match self.rx.try_recv() {
+                Ok(pkt) => {
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    Ok(Some(n))
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => Ok(None),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => Ok(Some(0)),
+            }
+        }
+
         fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
             Ok(pkt.len())
         }
@@ -1217,10 +1363,12 @@ mod tests {
             audit_writes: None,
             diag_events: None,
             rust_pacer: Some(pacer),
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(std::sync::atomic::Ordering::Relaxed)),
         };
@@ -1594,6 +1742,9 @@ mod tests {
             async fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
                 Ok(0)
             }
+            fn try_read_packet(&mut self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
             fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
                 let adv = self.advance_clock_on_write.load(Ordering::Relaxed);
                 if adv > 0 {
@@ -1666,10 +1817,12 @@ mod tests {
             audit_writes: Some(wr_stream),
             diag_events: None,
             rust_pacer: None,
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(move || clock_ref.load(Ordering::Relaxed)),
         };
@@ -1742,6 +1895,9 @@ mod tests {
             async fn read_packet(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
                 Ok(0)
             }
+            fn try_read_packet(&mut self, _buf: &mut [u8]) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
             fn try_write_packet(&self, pkt: &[u8]) -> io::Result<usize> {
                 self.writes.fetch_add(1, Ordering::Relaxed);
                 Ok(pkt.len())
@@ -1809,10 +1965,12 @@ mod tests {
             audit_writes: Some(wr_stream),
             diag_events: None,
             rust_pacer: None,
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(move || {
                 let k = ci.fetch_add(1, Ordering::Relaxed);
@@ -1931,10 +2089,12 @@ mod tests {
             audit_writes: None,
             diag_events: None,
             rust_pacer: Some(DualTokenPacer::new(1000, 0, 1)),
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         };
@@ -2001,10 +2161,12 @@ mod tests {
             audit_writes: None,
             diag_events: None,
             rust_pacer: None,
+            pacer_is_lazy: false,
             shared_budget: None,
             last_applied_peer_grant: None,
             ingress_budget_pps: Some(2000),
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         };
@@ -2036,10 +2198,141 @@ mod tests {
         let _ = tun2.recv_outbound().await.unwrap().expect("pkt 12");
         let elapsed2 = t1.elapsed();
         assert_eq!(tun2.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 50);
+        assert_eq!(tun2.rust_pacer.as_ref().unwrap().burst_pkts(), 1.0);
         assert!(
             elapsed2 >= std::time::Duration::from_millis(15),
             "expected lazy pacer >=15ms spacing at 50 pps, got {elapsed2:?}"
         );
+        // Subsequent InboundGrant updates lazy pacer burst_pkts cleanly.
+        let updated = wytunnel_proto::InboundGrant {
+            rate_pps: 200,
+            window_pkts: 24,
+        };
+        metrics2.set_peer_inbound_grant(updated.to_be_bytes());
+        tun2.sync_peer_inbound_grant();
+        assert_eq!(tun2.rust_pacer.as_ref().unwrap().dynamic_ceiling_pps(), 200);
+        assert_eq!(tun2.rust_pacer.as_ref().unwrap().burst_pkts(), 24.0);
+    }
+
+    #[tokio::test]
+    async fn lab48_decoupled_tun_drain_engages_drr_sparse_and_lqd_under_pacer_backpressure() {
+        let dir = std::env::temp_dir().join(format!(
+            "wt_l48_tun_drr_{}_{}",
+            std::process::id(),
+            monotonic_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pol_path = dir.join("policy.txt");
+        let base_sec = now_epoch_sec();
+        let exp_at = base_sec + 300;
+        let ip1 = Ipv4Addr::new(203, 0, 113, 11);
+        let text = format!(
+            "meta version=1 min_grant_gen=1 issued_at={} expires_at={exp_at}\n\
+             exit id=nl-1a bridge=br-1 node=nl-1 country=NL ip={ip1} if=wl3c0 status=healthy geo=verified\n\
+             scope level=global id=* allow_countries=NL\n\
+             key id=alice-k user=alice client_ip=10.240.0.2 revoked=false grant_gen=1\n\
+             key id=carol-k user=carol client_ip=10.240.0.4 revoked=false grant_gen=1\n\
+             rule key=alice-k match=default action=pin_ip:nl-1a\n\
+             rule key=carol-k match=default action=pin_ip:nl-1a\n",
+            base_sec - 10
+        );
+        std::fs::write(&pol_path, text).unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
+        let metrics = Metrics::new("client", "l3", false, None, 1);
+        // Tight 16-packet queue cap + 50 pps (20 ms spacing) pacer to prove greedy drain
+        // fills LivePolicyTxGate, triggers LQD on Alice's flood, and prioritizes Carol's sparse packet.
+        let gate = LivePolicyTxGate::open(
+            &LivePolicyConfig {
+                policy_path: pol_path,
+                state_dir: None,
+                init_state: true,
+                exit_id: "nl-1a".to_string(),
+                expected_action: crate::l3::policy_gate::ExpectedRouteAction::ForwardL3,
+                expected_public_ip: None,
+                expected_public_ip6: None,
+                queue_limits: crate::l3::policy_gate::PolicyQueueLimits {
+                    max_packets: 16,
+                    max_bytes: 64 * 1024,
+                    max_wait_ms: 2000,
+                },
+                audit: None,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        let mut tun = L3TunIo {
+            name: "wl48_drr".to_string(),
+            source: ChannelSource { rx },
+            role: L3Role::Client,
+            mtu: 1280,
+            cidr_policy: L3CidrPolicy::AllowAll,
+            cidr_policy6: L3CidrPolicy6::DenyAll,
+            buf: [0u8; L3_TUN_BUF_LEN],
+            metrics: metrics.clone(),
+            prev_drops: metrics.l3_drop_counters(),
+            tx_gate: Some(gate),
+            egress_verifier: None,
+            audit_path_id: 0,
+            audit_decisions: None,
+            audit_writes: None,
+            diag_events: None,
+            rust_pacer: Some(DualTokenPacer::new_with_burst_bytes(50, 0, 1, 0)),
+            pacer_is_lazy: false,
+            shared_budget: None,
+            last_applied_peer_grant: None,
+            ingress_budget_pps: None,
+            last_grant_rtt_ms: None,
+            source_eof: false,
+            pending_paced: None,
+            epoch_clock: Arc::new(move || base_sec),
+        };
+
+        let alice = Ipv4Addr::new(10, 240, 0, 2);
+        let carol = Ipv4Addr::new(10, 240, 0, 4);
+        let dst = Ipv4Addr::new(198, 51, 100, 10);
+
+        // Flood 40 Alice packets into the TUN channel (exceeding 16-pkt cap -> forces LQD!),
+        // then inject Carol's sparse packet AFTER all 40 Alice packets!
+        for seq in 1..=40u32 {
+            tx.send(make_ipv4_udp_pkt(alice, dst, seq, 400))
+                .await
+                .unwrap();
+        }
+        tx.send(make_ipv4_udp_pkt(carol, dst, 9999, 160))
+            .await
+            .unwrap();
+        drop(tx);
+
+        // First two outbound deliveries MUST include Carol's sparse packet jumping ahead of Alice's
+        // bulk queue (slot 1 is Alice's first sparse credit, slot 2 is Carol's sparse packet)!
+        let mut seen_carol_pos = None;
+        for idx in 0..5 {
+            let pkt = tun.recv_outbound().await.unwrap().expect("expected pkt");
+            let src_ip = Ipv4Addr::new(
+                pkt.payload[12],
+                pkt.payload[13],
+                pkt.payload[14],
+                pkt.payload[15],
+            );
+            if src_ip == carol {
+                seen_carol_pos = Some(idx);
+                break;
+            }
+        }
+        assert!(
+            seen_carol_pos.is_some_and(|p| p <= 1),
+            "Carol sparse packet must jump ahead of Alice bulk backlog (seen at idx {seen_carol_pos:?})"
+        );
+        // Greedy TUN drain MUST have engaged LQD capacity drops on Alice's flood!
+        let status_json = metrics.to_json();
+        assert!(
+            !status_json.contains("\"dpQueueDropCapacity\":0"),
+            "expected dpQueueDropCapacity > 0 under flood, got {status_json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -2073,10 +2366,12 @@ mod tests {
             audit_writes: None,
             diag_events: None,
             rust_pacer: None,
+            pacer_is_lazy: false,
             shared_budget: Some(pool.clone()),
             last_applied_peer_grant: None,
             ingress_budget_pps: None,
             last_grant_rtt_ms: None,
+            source_eof: false,
             pending_paced: None,
             epoch_clock: Arc::new(now_epoch_sec),
         };

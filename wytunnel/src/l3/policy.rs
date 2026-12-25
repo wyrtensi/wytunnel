@@ -298,7 +298,7 @@ pub enum RouteAction {
         countries: Vec<String>,
         allow_auto_switch: bool,
     },
-    /// Local bridge egress (e.g. direct RU exit on the bridge), never fails over to a remote node.
+    /// Local bridge egress (e.g. direct local WAN exit on the bridge), never fails over to a remote node.
     PinLocalBridge { exit_id: String },
 }
 

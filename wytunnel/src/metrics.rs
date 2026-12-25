@@ -229,6 +229,7 @@ pub struct Metrics {
     dp_queue_cancelled: AtomicU64,
     dp_queue_dispatched: AtomicU64,
     dp_queue_drop_capacity: AtomicU64,
+    dp_queue_drop_aqm: AtomicU64,
     dp_queue_drop_age: AtomicU64,
     dp_queue_drop_policy: AtomicU64,
     egress_verified_packets: AtomicU64,
@@ -336,6 +337,7 @@ impl Metrics {
             dp_queue_cancelled: AtomicU64::new(0),
             dp_queue_dispatched: AtomicU64::new(0),
             dp_queue_drop_capacity: AtomicU64::new(0),
+            dp_queue_drop_aqm: AtomicU64::new(0),
             dp_queue_drop_age: AtomicU64::new(0),
             dp_queue_drop_policy: AtomicU64::new(0),
             egress_verified_packets: AtomicU64::new(0),
@@ -723,6 +725,10 @@ impl Metrics {
         self.dp_queue_drop_capacity.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn inc_dp_queue_drop_aqm(&self) {
+        self.dp_queue_drop_aqm.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn inc_dp_queue_drop_age(&self) {
         self.dp_queue_drop_age.fetch_add(1, Ordering::Relaxed);
     }
@@ -960,6 +966,7 @@ impl Metrics {
         let dp_queue_cancelled = self.dp_queue_cancelled.load(Ordering::Relaxed);
         let dp_queue_dispatched = self.dp_queue_dispatched.load(Ordering::Relaxed);
         let dp_queue_drop_capacity = self.dp_queue_drop_capacity.load(Ordering::Relaxed);
+        let dp_queue_drop_aqm = self.dp_queue_drop_aqm.load(Ordering::Relaxed);
         let dp_queue_drop_age = self.dp_queue_drop_age.load(Ordering::Relaxed);
         let dp_queue_drop_policy = self.dp_queue_drop_policy.load(Ordering::Relaxed);
         let egress_verified_packets = self.egress_verified_packets.load(Ordering::Relaxed);
@@ -1066,7 +1073,7 @@ impl Metrics {
                 "\"wireFecTxPackets\":{wire_fec_tx_packets},\"wireFecTxBytes\":{wire_fec_tx_bytes},",
                 "\"dpQueueEnqueued\":{dp_queue_enqueued},\"dpQueueDequeued\":{dp_queue_dequeued},",
                 "\"dpQueuePolicyRechecked\":{dp_queue_policy_rechecked},\"dpQueueCancelled\":{dp_queue_cancelled},",
-                "\"dpQueueDispatched\":{dp_queue_dispatched},\"dpQueueDropCapacity\":{dp_queue_drop_capacity},",
+                "\"dpQueueDispatched\":{dp_queue_dispatched},\"dpQueueDropCapacity\":{dp_queue_drop_capacity},\"dpQueueDropAqm\":{dp_queue_drop_aqm},",
                 "\"dpQueueDropAge\":{dp_queue_drop_age},\"dpQueueDropPolicy\":{dp_queue_drop_policy},",
                 "\"egressVerifiedPackets\":{egress_verified_packets},\"egressRejectedPackets\":{egress_rejected_packets},",
                 "\"rustPacerPackets\":{rust_pacer_packets},\"rustPacerBytes\":{rust_pacer_bytes},\"rustPacerDelayed\":{rust_pacer_delayed},",
@@ -1158,6 +1165,7 @@ impl Metrics {
             dp_queue_cancelled = dp_queue_cancelled,
             dp_queue_dispatched = dp_queue_dispatched,
             dp_queue_drop_capacity = dp_queue_drop_capacity,
+            dp_queue_drop_aqm = dp_queue_drop_aqm,
             dp_queue_drop_age = dp_queue_drop_age,
             dp_queue_drop_policy = dp_queue_drop_policy,
             egress_verified_packets = egress_verified_packets,

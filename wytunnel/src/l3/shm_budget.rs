@@ -319,21 +319,34 @@ impl ShmBudgetPool {
                 continue;
             }
             if now_ns <= prev_ns {
+                // Guard against monotonic clock rewind if a persistent shm file survived reboot
+                // (> 60s backwards cannot be normal cross-thread timestamp skew).
+                const REWIND_RESET_THRESHOLD_NS: u64 = 60_000_000_000;
+                if prev_ns.saturating_sub(now_ns) > REWIND_RESET_THRESHOLD_NS {
+                    if layout
+                        .last_refill_ns
+                        .compare_exchange_weak(prev_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    continue;
+                }
                 return;
             }
             let dt_ns = u128::from(now_ns - prev_ns);
-            let add_pps = if rate_pps > 0 {
-                ((u128::from(rate_pps) * u128::from(TOKEN_SCALE) * dt_ns) / NS_PER_SEC)
-                    .min(u128::from(max_pps_milli)) as u64
+            let raw_add_pps = if rate_pps > 0 {
+                (u128::from(rate_pps) * u128::from(TOKEN_SCALE) * dt_ns) / NS_PER_SEC
             } else {
                 0
             };
-            let add_bps = if rate_bps > 0 {
-                ((u128::from(rate_bps) * u128::from(TOKEN_SCALE) * dt_ns) / NS_PER_SEC)
-                    .min(u128::from(max_bps_milli)) as u64
+            let raw_add_bps = if rate_bps > 0 {
+                (u128::from(rate_bps) * u128::from(TOKEN_SCALE) * dt_ns) / NS_PER_SEC
             } else {
                 0
             };
+            let add_pps = raw_add_pps.min(u128::from(max_pps_milli)) as u64;
+            let add_bps = raw_add_bps.min(u128::from(max_bps_milli)) as u64;
 
             // Preserve fractional time in `last_refill_ns` until every active rate axis
             // accrues at least 1 milli-token so frequent polling never drops sub-unit time.
@@ -341,9 +354,41 @@ impl ShmBudgetPool {
                 return;
             }
 
+            // Advance `last_refill_ns` by the exact time consumed by accrued milli-tokens
+            // (preserving sub-milli-token remainder across frequent refills).
+            let used_ns_pps = if rate_pps > 0 {
+                if raw_add_pps >= u128::from(max_pps_milli) {
+                    dt_ns
+                } else {
+                    (u128::from(add_pps) * NS_PER_SEC)
+                        / (u128::from(rate_pps) * u128::from(TOKEN_SCALE))
+                }
+            } else {
+                0
+            };
+            let used_ns_bps = if rate_bps > 0 {
+                if raw_add_bps >= u128::from(max_bps_milli) {
+                    dt_ns
+                } else {
+                    (u128::from(add_bps) * NS_PER_SEC)
+                        / (u128::from(rate_bps) * u128::from(TOKEN_SCALE))
+                }
+            } else {
+                0
+            };
+            let used_ns = match (rate_pps > 0, rate_bps > 0) {
+                (true, false) => used_ns_pps,
+                (false, true) => used_ns_bps,
+                (true, true) => used_ns_pps.max(used_ns_bps),
+                (false, false) => 0,
+            }
+            .min(dt_ns)
+            .max(1);
+            let next_refill_ns = prev_ns.saturating_add(used_ns as u64).min(now_ns);
+
             if layout
                 .last_refill_ns
-                .compare_exchange_weak(prev_ns, now_ns, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange_weak(prev_ns, next_refill_ns, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 if rate_pps > 0 && add_pps > 0 {
@@ -707,6 +752,45 @@ mod tests {
 
         drop(h1);
         drop(h2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refill_preserves_fractional_time_and_recovers_from_monotonic_rewind() {
+        let path = temp_shm_path("rewind_frac");
+        let _ = std::fs::remove_file(&path);
+
+        // 100 pps, burst 1 -> 10 ms per packet (10_000 ns per milli-token).
+        let pool = ShmBudgetPool::open_or_create(&path, 100, 1, 0, 0).unwrap();
+        let t0 = 500_000_000_000u64; // 500 s
+        assert!(pool.try_consume(100, t0));
+        assert!(!pool.try_consume(100, t0));
+
+        // Poll repeatedly in 15_000 ns steps (1.5 milli-tokens per step): 667 steps = 10.005 ms
+        // must accrue >= 1 full packet without losing the 0.5 milli-token remainder each step!
+        let mut t = t0;
+        let mut refilled = false;
+        for _ in 0..670 {
+            t += 15_000;
+            if pool.try_consume(100, t) {
+                refilled = true;
+                break;
+            }
+        }
+        assert!(
+            refilled,
+            "frequent non-aligned polling must preserve fractional refill time"
+        );
+
+        // Simulate host reboot: CLOCK_MONOTONIC rewinds from ~500 s back to 2 s (> 60s rewind).
+        let t_reboot = 2_000_000_000u64;
+        assert!(!pool.try_consume(100, t_reboot)); // resets last_refill_ns to t_reboot
+        assert!(
+            pool.try_consume(100, t_reboot + 10_000_000),
+            "pool must recover and refill 10 ms after monotonic clock rewind"
+        );
+
+        drop(pool);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -259,7 +259,7 @@ async fn main() -> io::Result<()> {
     let handshake_cfg = HandshakeConfig::from_matches(&matches)?;
     if handshake_cfg.spec.mode_name() != "none" || handshake_cfg.filter_handshake {
         info!(
-            "Handshake mimicry: mode={}, filter_incoming={}",
+            "Handshake framing: mode={}, filter_incoming={}",
             handshake_cfg.spec.mode_name(),
             handshake_cfg.filter_handshake
         );

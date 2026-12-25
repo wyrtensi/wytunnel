@@ -92,6 +92,15 @@ impl DualTokenPacer {
         self.burst_pkts
     }
 
+    /// Updates the packet burst ceiling (clamping currently accrued tokens if reduced).
+    pub fn set_burst_pkts(&mut self, burst_pkts: u64) {
+        let bp = burst_pkts.max(1) as f64;
+        self.burst_pkts = bp;
+        if self.tokens_pkts > bp {
+            self.tokens_pkts = bp;
+        }
+    }
+
     pub fn burst_bytes(&self) -> f64 {
         self.burst_bytes
     }

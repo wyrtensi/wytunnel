@@ -715,7 +715,7 @@ fn render_bridge_script(
         }
 
         // 6) Catch-all default rule (uses synthetic non-country sentinel so it NEVER collides with
-        //    real country rules like US or RU).
+        //    real country rules like US or DE).
         let def_dec = snap.resolve(&RouteQuery {
             key_id: kid,
             dst_ip: None,
