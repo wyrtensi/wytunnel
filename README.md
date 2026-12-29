@@ -7,7 +7,7 @@
 - **Unified FakeTCP Engine (`oexi` + `sagan` + `b1gbr0` + `mYmNeo`):**
   - **eBPF `clsact` NIC offload + GSO/GRO batching** (with automatic userspace fallback) and `4 MiB` UDP receive buffers (`oexi/phantun`).
   - **SIMD Reed-Solomon FEC** (`--fec K:M`, `x86_64` + `aarch64`) for lossy links, zero extra latency when packets arrive intact (`oexi/phantun`).
-  - **DPI Hardening:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), customizable post-FakeTCP handshake mimicry (`--handshake-mode none|tls13|http-ws|custom` with optional `--handshake-sni` / `--handshake-path`, plus legacy `--handshake-packet` / `--handshake-packet-data` and `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
+  - **Handshake & Sequence Customization:** randomized TCP Initial Sequence Numbers (ISN) by default (`--legacy-seq` opt-out), customizable post-FakeTCP handshake packets (`--handshake-mode none|tls13|http-ws|custom` with optional `--handshake-sni` / `--handshake-path`, plus legacy `--handshake-packet` / `--handshake-packet-data` and `--filter-handshake`), and `--fwmark` policy-routing support (`sagan/phantun`).
   - **eBPF-aware Keepalive & Session Lifecycle:** generation-tracked sessions and incoming-packet-anchored keepalive probes that read BPF `last_rx_ns` / `rx` counters so active offloaded connections are never closed as idle (`b1gbr0/phantun` coordinated with `oexi` BPF maps).
   - **Multi-Client Server Safety:** ephemeral per-client UDP sockets without `SO_REUSEPORT` (`mYmNeo/phantun`), preventing 4-tuple collisions under concurrent client load.
 - **Optional Persistent Multi-Stream Pool (`--pool-size N` / `--pool-mode`):**
@@ -15,7 +15,7 @@
   - **Staggered Startup (`--pool-stagger-min-ms` / `--pool-stagger-max-ms`):** opens pool streams with `150–300 ms` random jitter (avoiding SYN-flood bursts), each with its own random TCP ISN and optional handshake packet.
   - **6-Byte Binary Client Multiplexing (`mux.rs`):** prepends a compact 6-byte header (`client_session_id` + `flags` + `version`) instead of text/base64 framing. Uses **deterministic sticky hashing** (`(client_ip, client_port) -> healthy stream`), never per-packet round-robin, avoiding packet reordering inside inner tunnels.
   - **Zero-Delay Failover & Seamless Scheduled Rotation:** if any stream drops or misses keepalives, affected clients immediately re-pin onto remaining healthy streams (`0 ms` pause) while a replacement reconnects asynchronously. `--pool-rotate-interval` (default `2700s`) proactively opens a fresh `(N+1)`th stream, migrates new traffic away, drains in-flight return packets for `--pool-rotate-drain` seconds, and closes the oldest stream cleanly so no single flow runs forever.
-  - **Bidirectional Initiation & Self-Healing Auto Mode (`--connect-mode forward|reverse|auto`):** supports classic client-initiated (`forward`), server-initiated (`reverse`, for firewalled or egress-filtered clients), and bidirectional self-healing (`auto`) pools. In `auto` mode both endpoints run active and passive FakeTCP stacks simultaneously (`Stack::split()`), enforce an optional `--allow-peer <IP>` SYN allowlist, refill via the reserve direction after `--auto-failover-delay` seconds if the preferred direction fails, and probe recovery back to `--auto-preferred` via a two-phase 30-second canary failback with exponential anti-flapping backoff (`--auto-failback-probe`, opt-out via `--no-auto-failback`). DPI handshake mimicry automatically follows the TCP SYN initiator on each stream.
+  - **Bidirectional Initiation & Self-Healing Auto Mode (`--connect-mode forward|reverse|auto`):** supports classic client-initiated (`forward`), server-initiated (`reverse`, for firewalled or egress-filtered clients), and bidirectional self-healing (`auto`) pools. In `auto` mode both endpoints run active and passive FakeTCP stacks simultaneously (`Stack::split()`), enforce an optional `--allow-peer <IP>` SYN allowlist, refill via the reserve direction after `--auto-failover-delay` seconds if the preferred direction fails, and probe recovery back to `--auto-preferred` via a two-phase 30-second canary failback with exponential anti-flapping backoff (`--auto-failback-probe`, opt-out via `--no-auto-failback`). Custom handshake packets automatically follow the TCP SYN initiator on each stream.
   - **Per-Stream FEC:** Reed-Solomon FEC operates cleanly per FakeTCP pool stream because sticky hashing keeps each client's packets ordered within one stream.
 - **Raw L3 Wire Transports (`esp`, `l2tpv3`), Independent TX/RX Selection & Optional Failover (`v0.4.0`):**
   - **IPsec ESP (`IP proto 50`, RFC 4303/7634)** and **L2TPv3 over IP (`IP proto 115`, RFC 3931)** directly over Linux `AF_INET SOCK_RAW` with kernel classic-BPF receive filters (`recvmmsg` batching) and zero TUN overhead when running pure raw routes.
@@ -23,6 +23,7 @@
   - **Optional Per-Direction Fallback & Failback (`--fallback-transport`, `--fallback-tx`, `--fallback-rx`, `--fallback-delay`, `--fallback-probe-interval`, `--no-fallback-failback`):** automatically switches to healthy fallback transports during blackouts and probes higher-priority transports for recovery (pausing symmetric FakeTCP dialing during raw failover and running single canary probes on failback).
   - **Unified Pre-Shared Key Protection (`--psk` / `--psk-file`, `--cipher chacha20poly1305|none`):** derives separate directional identifiers (`SPI`, `SessionID`/`Cookie`, `Tag`), per-boot session keys via 1-RTT challenge confirmation (restart-safe anti-replay without replay-reset spoofing), and supports both RFC 7634 ChaCha20-Poly1305 AEAD (default) and lightweight BLAKE2s-64 authentication (`--cipher none`).
   - **Policy-Routing Isolation (`--bind-ip`, `--raw-fwmark`):** supports multi-IP hosts by binding raw TX sockets and applying a dedicated `SO_MARK` independently from inner UDP `--fwmark`.
+  - **Raw TX Reliability & Automatic Backend Recovery:** attaches a drop-all classic-BPF filter to raw TX sockets so unread packets never pile up, sizes TX buffers cleanly, and automatically restarts the local UDP backend reader on `ECONNREFUSED` when a backend service restarts.
 - **Lightweight Local JSON Status Endpoint (`--metrics-listen`):**
   - Zero-dependency HTTP JSON endpoint over a Unix domain socket (`/run/wytunnel/*.sock`) or loopback TCP (`127.0.0.1:<port>`).
 
@@ -223,6 +224,7 @@ Pass `--no-nftables` if your host manages `ufw`, Docker, or custom `nftables`/`i
   "targetStreams": 10,
   "drainingStreams": 0,
   "poolRttMs": 48.20,
+  "lastRttSampleAgeMs": 120,
   "rxPackets": 125000,
   "txPackets": 124500,
   "fecRecovered": 0,
@@ -238,7 +240,21 @@ Pass `--no-nftables` if your host manages `ufw`, Docker, or custom `nftables`/`i
   "sessionsRejected": 0,
   "rxQueueDrops": 0,
   "halfOpenDrops": 0,
-  "rejectedSyn": 0
+  "rejectedSyn": 0,
+  "downlinkQueueDropsFull": 0,
+  "downlinkQueueDropsClosed": 0,
+  "rawRxQueueDropsFull": 0,
+  "rawRxQueueDropsClosed": 0,
+  "fecParityQueueDrops": 0,
+  "rawTxSendErrors": 0,
+  "rawTxEnobufs": 0,
+  "rawTxWouldBlock": 0,
+  "rawTxOversizedDrops": 0,
+  "rawTxSendMaxUs": 0,
+  "backendSendErrors": 0,
+  "backendRefusedReads": 0,
+  "backendReaderRestarts": 0,
+  "backendSessionsDenied": 0
 }
 ```
 
@@ -252,13 +268,18 @@ this. `provisionalStreams` counts server streams whose `POOL_HELLO` has not arri
 `rxQueueDrops` counts packets beyond the receive queue limits (512 packets or 2 MiB for each
 stream, 8 MiB in total), and `halfOpenDrops` counts SYNs beyond the limit of incomplete
 connections, where the oldest one makes room for a new one.
+`lastRttSampleAgeMs` tracks freshness of the last RTT sample. The `downlinkQueueDrops*`,
+`rawRxQueueDrops*`, `fecParityQueueDrops`, `rawTxSendErrors`, `rawTxEnobufs`, `rawTxWouldBlock`,
+`rawTxOversizedDrops`, `rawTxSendMaxUs`, and `backend*` counters expose internal queue drops,
+separate raw TX `ENOBUFS` vs `EAGAIN`/`WouldBlock` errors, oversized frame drops, max `send`
+latency in microseconds, and local UDP backend restarts on `ECONNREFUSED`.
 
 With FEC in direct mode, the eBPF ring buffer takes up to 32 MiB, but at most a sixth of the
 memory limit of the service (cgroup v2), such as 8 MiB with `MemoryMax=48M`.
 
 ## Roadmap: Raw Transport Rotation & Multi-SA Pools
 
-Unlike FakeTCP (which uses TCP ports and stateful streams that benefit from a persistent multi-stream pool to avoid HoL blocking and per-flow throttling), raw `esp` (`IP proto 50`) and `l2tpv3` (`IP proto 115`) have no transport ports and no TCP HoL blocking. Instead, network state tables and DPI identify raw flows by their wire headers:
+Unlike FakeTCP (which uses TCP ports and stateful streams that benefit from a persistent multi-stream pool to avoid HoL blocking and per-flow throttling), raw `esp` (`IP proto 50`) and `l2tpv3` (`IP proto 115`) have no transport ports and no TCP HoL blocking. Instead, network state tables and middleboxes identify raw flows by their wire headers:
 
 - **ESP**: 32-bit `SPI` + 32-bit `Seq` (IPsec Child SA)
 - **L2TPv3**: 32-bit `Session ID` + 64-bit `Cookie`

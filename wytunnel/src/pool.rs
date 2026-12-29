@@ -170,7 +170,7 @@ impl ClientPoolConfig {
                 .default_value("0")
                 .help(
                     "Enable persistent pre-warmed multi-stream FakeTCP pool with N tunnels \
-                     (0 = classic per-client mode; 10 recommended for bridged VPN nodes; \
+                     (0 = classic per-client mode; 10 recommended for persistent tunnel bridges; \
                      adds 6B mux header overhead so lower inner WireGuard MTU by at least 6B \
                      or 16B with FEC)",
                 ),
@@ -3880,7 +3880,7 @@ mod tests {
     /// A pool server in front of a UDP socket that stands in for the upstream UDP peer.
     struct TestServer {
         client: Stack,
-        awg: UdpSocket,
+        backend: UdpSocket,
         metrics: Arc<Metrics>,
         shutdown: CancellationToken,
     }
@@ -3894,12 +3894,12 @@ mod tests {
     impl TestServer {
         async fn start() -> Self {
             let (client, server) = stacks();
-            let awg = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let backend = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let metrics = Metrics::new("server", "pool", false, None, 0);
             let shutdown = CancellationToken::new();
             tokio::spawn(run_server_pool(
                 server,
-                awg.local_addr().unwrap(),
+                backend.local_addr().unwrap(),
                 None,
                 KeepaliveConfig::default(),
                 HandshakeSpec::None,
@@ -3911,7 +3911,7 @@ mod tests {
             ));
             Self {
                 client,
-                awg,
+                backend,
                 metrics,
                 shutdown,
             }
@@ -3927,7 +3927,7 @@ mod tests {
         async fn source_of(&self, stream: &Socket, session_id: u32) -> SocketAddr {
             send_frame(stream, session_id, FrameKind::Data, b"up").await;
             let mut buf = [0u8; 64];
-            within("uplink", self.awg.recv_from(&mut buf))
+            within("uplink", self.backend.recv_from(&mut buf))
                 .await
                 .unwrap()
                 .1
@@ -4049,7 +4049,11 @@ mod tests {
             // Waiting for each one keeps the receive queue from dropping any.
             send_frame(&stream, session_id, FrameKind::Data, b"up").await;
             let mut buf = [0u8; 64];
-            let _ = time::timeout(Duration::from_millis(500), server.awg.recv_from(&mut buf)).await;
+            let _ = time::timeout(
+                Duration::from_millis(500),
+                server.backend.recv_from(&mut buf),
+            )
+            .await;
         }
         let active = metric(&server.metrics, "activeSessions");
         assert!(active >= 1000, "only {active} sessions were opened");
@@ -4067,7 +4071,7 @@ mod tests {
     struct TestState {
         state: Arc<ServerPoolState>,
         sock: Arc<Socket>,
-        awg: UdpSocket,
+        backend: UdpSocket,
         _client: Stack,
         _server: Stack,
         _peer: Socket,
@@ -4088,7 +4092,7 @@ mod tests {
                     None,
                 ),
                 sock: Arc::new(within("accept", server.accept()).await),
-                awg: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                backend: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
                 _client: client,
                 _server: server,
                 _peer: peer,
@@ -4126,7 +4130,7 @@ mod tests {
             now_sec: u64,
         ) -> Option<Arc<ServerPeer>> {
             self.state.bind_stream(stream, None)?;
-            let remote = self.awg.local_addr().unwrap();
+            let remote = self.backend.local_addr().unwrap();
             self.state
                 .open_session(stream, session_id, remote, None, now_sec)
         }
@@ -4265,7 +4269,7 @@ mod tests {
         t.state.bind_stream(&removed, None).unwrap();
         t.state.remove_stream(&removed);
         assert!(t.open(&removed, 6, 101).is_none());
-        let remote = t.awg.local_addr().unwrap();
+        let remote = t.backend.local_addr().unwrap();
         assert!(
             t.state
                 .open_session(&removed, 6, remote, None, 101)
@@ -4504,7 +4508,7 @@ mod tests {
     struct LinkFilter {
         /// Drop SYN packets going client -> server (blocks forward connect).
         drop_fwd_syn: AtomicBool,
-        /// Drop data packets going server -> client on forward streams (simulates post-SYN TSPU blackhole).
+        /// Drop data packets going server -> client on forward streams (simulates post-SYN blackhole).
         drop_fwd_server_data: AtomicBool,
         /// Drop all packets going client -> server on forward streams after SYN/ACK.
         drop_fwd_all: AtomicBool,
@@ -4711,14 +4715,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reverse_mode_server_dials_and_exchanges_udp_with_dpi_handshake() {
+    async fn reverse_mode_server_dials_and_exchanges_udp_with_custom_handshake() {
         let (client_stack, server_stack, _filter) = filterable_stacks();
         let client_udp = Arc::new(
             crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
         );
         let client_udp_addr = client_udp.local_addr().unwrap();
-        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let awg_addr = awg.local_addr().unwrap();
+        let backend = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backend_addr = backend.local_addr().unwrap();
 
         let hs = HandshakeSpec::Tls13 {
             sni: Some("cdn.example.net".to_owned()),
@@ -4757,7 +4761,7 @@ mod tests {
 
         tokio::spawn(run_server_pool_with_config(
             server_stack,
-            awg_addr,
+            backend_addr,
             ServerPoolConfig {
                 connect_mode: ConnectMode::Reverse,
                 reverse_remote: Some(CLIENT_REVERSE_ADDR),
@@ -4798,9 +4802,11 @@ mod tests {
             .await
             .unwrap();
         let mut buf = [0u8; 64];
-        let (n, src) = within("awg recv", awg.recv_from(&mut buf)).await.unwrap();
+        let (n, src) = within("backend recv", backend.recv_from(&mut buf))
+            .await
+            .unwrap();
         assert_eq!(&buf[..n], b"hello-reverse");
-        awg.send_to(b"world-reverse", src).await.unwrap();
+        backend.send_to(b"world-reverse", src).await.unwrap();
         let (n2, _) = within("user recv", user_udp.recv_from(&mut buf))
             .await
             .unwrap();
@@ -4814,13 +4820,13 @@ mod tests {
         let (client_stack, server_stack, filter) = filterable_stacks();
         // Start with forward SYN blocked so reverse fills the pool.
         filter.drop_fwd_syn.store(true, Ordering::Relaxed);
-        // Also blackhole forward server->client data (post-SYN TSPU drop) even if SYN opens.
+        // Also blackhole forward server->client data (post-SYN drop) even if SYN opens.
         filter.drop_fwd_server_data.store(true, Ordering::Relaxed);
 
         let client_udp = Arc::new(
             crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
         );
-        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backend = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let c_metrics = Metrics::new("client", "pool", false, None, 2);
         let s_metrics = Metrics::new("server", "pool", false, None, 2);
         let shutdown = CancellationToken::new();
@@ -4855,7 +4861,7 @@ mod tests {
 
         tokio::spawn(run_server_pool_with_config(
             server_stack,
-            awg.local_addr().unwrap(),
+            backend.local_addr().unwrap(),
             ServerPoolConfig {
                 connect_mode: ConnectMode::Auto,
                 reverse_remote: Some(CLIENT_REVERSE_ADDR),
@@ -4908,7 +4914,7 @@ mod tests {
         let client_udp = Arc::new(
             crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
         );
-        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backend = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let c_metrics = Metrics::new("client", "pool", false, None, 2);
         let s_metrics = Metrics::new("server", "pool", false, None, 2);
         let shutdown = CancellationToken::new();
@@ -4943,7 +4949,7 @@ mod tests {
 
         tokio::spawn(run_server_pool_with_config(
             server_stack,
-            awg.local_addr().unwrap(),
+            backend.local_addr().unwrap(),
             ServerPoolConfig {
                 connect_mode: ConnectMode::Auto,
                 reverse_remote: Some(CLIENT_REVERSE_ADDR),
@@ -5035,7 +5041,7 @@ mod tests {
         let client_udp = Arc::new(
             crate::utils::new_udp_listener("127.0.0.1:0".parse().unwrap(), false, None).unwrap(),
         );
-        let awg = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let backend = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let c_metrics = Metrics::new("client", "pool", false, None, 2);
         let s_metrics = Metrics::new("server", "pool", false, None, 2);
         let shutdown = CancellationToken::new();
@@ -5070,7 +5076,7 @@ mod tests {
 
         tokio::spawn(run_server_pool_with_config(
             server_stack,
-            awg.local_addr().unwrap(),
+            backend.local_addr().unwrap(),
             ServerPoolConfig {
                 connect_mode: ConnectMode::Auto,
                 reverse_remote: Some(CLIENT_REVERSE_ADDR),

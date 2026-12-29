@@ -1,4 +1,4 @@
-//! Customizable post-FakeTCP first-packet DPI mimicry (`--handshake-mode`).
+//! Customizable post-FakeTCP first-packet handshake (`--handshake-mode`).
 //!
 //! Supported modes:
 //! - `none`: no extra packet after the 3-way FakeTCP handshake.
@@ -36,7 +36,7 @@ pub enum PeerRole {
 }
 
 impl PeerRole {
-    /// Selects the DPI handshake role from TCP SYN initiation: the active dialer always speaks
+    /// Selects the handshake role from TCP SYN initiation: the active dialer always speaks
     /// `Client` (ClientHello / HTTP GET), while the passive listener always speaks `Server`
     /// (ServerHello / HTTP 101), regardless of whether the process is `wytunnel_client` or
     /// `wytunnel_server`.
@@ -834,7 +834,7 @@ mod tests {
                 "--handshake-mode",
                 "http-ws",
                 "--handshake-path",
-                "/ws/awg",
+                "/ws/tunnel",
             ])
             .unwrap();
         let cfg = HandshakeConfig::from_matches(&m).unwrap();
@@ -842,7 +842,7 @@ mod tests {
             cfg.spec,
             HandshakeSpec::HttpWsUpgrade {
                 host: None,
-                path: "/ws/awg".to_owned()
+                path: "/ws/tunnel".to_owned()
             }
         );
 
